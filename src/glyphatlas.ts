@@ -7,7 +7,7 @@
 // (assets/inter-digits.woff, under the SIL Open Font License in assets/inter-license.txt); web/tsconfig.json and web/build.js build this again for the page.
 import { load, Font, bezier2Curve, mapCurve, curveDistance } from '@isopodlabs/binary_fonts';
 import { float2 } from '@isopodlabs/maths/vector';
-import type { GlyphAtlas } from '../webview/sdf';
+import type { GlyphAtlas } from '../webview/sdfViewer';
 
 export const DIGITS = '0123456789-';
 

@@ -1,7 +1,7 @@
-// Styles, Flatten in the bitmap viewer's page, in headless Chrome on the real GPU (npx tsc -b first, then
-// npx ts-node -O '{"lib":["es2022","dom"]}' test/stylepage.ts): each is shown while pointed at, at the strength the settings have, taken
-// away when the pointer leaves, and applied (as one edit, undone in one) by choosing it. A style is made by the network once, and
-// other strengths are only mixed.
+// Styles, Flatten, and Trace's pixels in the bitmap viewer's page, in headless Chrome on the real GPU (npx tsc -b first, then
+// npx ts-node -O '{"lib":["es2022","dom"]}' test/stylepage.ts): each is shown while pointed at (by the GPU, so on the screen and not in
+// the pixels), at the strength the settings have, taken away when the pointer leaves, and applied (as one edit, undone in one, at the
+// strength shown) by choosing it. A style is made by the network once, and other strengths are only mixed.
 const fs = require('fs');
 const path = require('path');
 const {openPage, pause} = require('./pagehost');
@@ -18,7 +18,7 @@ const W = 700, H = 500;
 	let ready: () => void, runs = 0;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail')) problems.push(m); },
 		host: (m: any, reply: (r: any) => void) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -29,7 +29,7 @@ const W = 700, H = 500;
 		},
 	});
 	await readyP;
-	const {page, send} = view;
+	const {page, send, shot} = view;
 	let rid = 100;
 	const raw = async () => {
 		const id = ++rid;
@@ -43,45 +43,56 @@ const W = 700, H = 500;
 	for (let y = 0; y < h; y++)
 		for (let x = 0; x < w; x++)
 			pic.set([128 + 100 * Math.sin(x / 9), 128 + 100 * Math.cos(y / 7), 90 + 5 * ((x * 7 + y * 13) % 7), 255], (y * w + x) * 4);
-	await send({command: 'load2d', image: {data: pic, width: w, height: h}});
+	await send({command: 'load', image: {data: pic, width: w, height: h}});
 	await pause(500);
 	await page.keyboard.press('Escape');
 	const original = await raw();
 	const waitFor = async (what: () => Promise<boolean>) => { for (let i = 0; i < 100 && !(await what()); i++) await pause(100); };
+	const frames = () => page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+	// the picture as the screen shows it, a sample at the middle of each of its pixels (it is drawn in the middle of the page, as big as fits)
+	const shown = async (pw = w, ph = h) => {
+		await frames();
+		const sh = await shot(), k = Math.min(W / pw, H / ph, 16), out = new Uint8ClampedArray(pw * ph * 4);
+		for (let y = 0; y < ph; y++)
+			for (let x = 0; x < pw; x++)
+				out.set(sh.at(Math.round((W - pw * k) / 2 + (x + 0.5) * k), Math.round((H - ph * k) / 2 + (y + 0.5) * k)), (y * pw + x) * 4);
+		return out;
+	};
+	const plain = await shown();
 
 	// a style shown while pointed at, and gone when the pointer is
-	await items.hover(page, ['filters', 'style', 'style:candy'], true);
-	await waitFor(async () => diff(await raw(), original) > 5);
-	const full = await raw();
-	check(diff(full, original) > 20, `a style is shown while it is pointed at (${diff(full, original).toFixed(1)} from the picture)`);
-	check(edits.length === 0, 'and is no edit');
+	await items.hover(page, ['Filters', 'Style', 'candy'], true);
+	await waitFor(async () => diff(await shown(), plain) > 5);
+	const full = await shown();
+	check(diff(full, plain) > 20, `a style is shown while it is pointed at (${diff(full, plain).toFixed(1)} from the picture)`);
+	check(edits.length === 0 && diff(await raw(), original) === 0, 'and is no edit: the pixels are as they were');
 	const fetched = runs;
 
 	// at half strength: mixed from what the network made, not made again
-	await items.turn(page, ['filters', 'style', 'style:candy'], -10);
+	await items.turn(page, ['Filters', 'Style', 'candy'], -10);
 	await pause(300);
-	const half = await raw();
-	check(diff(half, original) > 2 && diff(half, original) < diff(full, original) - 5, `a lower strength is nearer the picture (${diff(half, original).toFixed(1)}, against ${diff(full, original).toFixed(1)})`);
+	const half = await shown();
+	check(diff(half, plain) > 2 && diff(half, plain) < diff(full, plain) - 5, `a lower strength is nearer the picture (${diff(half, plain).toFixed(1)}, against ${diff(full, plain).toFixed(1)})`);
 	check(runs === fetched, 'and the network is not fetched or run again for it');
 
-	await items.hover(page, ['filters', 'style', 'style:candy'], false);
+	await items.hover(page, ['Filters', 'Style', 'candy'], false);
 	await pause(300);
-	check(diff(await raw(), original) === 0, 'the picture is as it was once the pointer leaves');
+	check(diff(await shown(), plain) < 1 && diff(await raw(), original) === 0, `the picture is as it was once the pointer leaves (${diff(await shown(), plain).toFixed(2)})`);
 
-	// chosen: one edit, which one undo takes back
-	await items.choose(page, ['filters', 'style', 'style:candy']);
+	// chosen: one edit, at the strength shown, which one undo takes back
+	await items.choose(page, ['Filters', 'Style', 'candy']);
 	await waitFor(async () => edits.at(-1) === 'Style');
 	const applied = await raw();
-	check(edits.at(-1) === 'Style' && diff(applied, original) > 2 && diff(applied, original) < diff(full, original) - 5, `chosen it is an edit called Style, at the strength set (${diff(applied, original).toFixed(1)})`);
+	check(edits.at(-1) === 'Style' && diff(applied, half) < 3, `chosen it is an edit called Style, as it was shown at the strength set (${diff(applied, half).toFixed(1)} from that)`);
 	await send({command: 'undo'});
 	await pause(300);
 	check(diff(await raw(), original) === 0, 'undone in one');
 
 	// chosen with the pointer going from the item at once (as it does when the menu closes), before the network has made anything: still applied
 	const before = edits.length;
-	await items.hover(page, ['filters', 'style', 'style:udnie'], true);
-	await items.choose(page, ['filters', 'style', 'style:udnie']);
-	await items.hover(page, ['filters', 'style', 'style:udnie'], false);
+	await items.hover(page, ['Filters', 'Style', 'udnie'], true);
+	await items.choose(page, ['Filters', 'Style', 'udnie']);
+	await items.hover(page, ['Filters', 'Style', 'udnie'], false);
 	await waitFor(async () => edits.length > before);
 	check(edits.length === before + 1 && edits.at(-1) === 'Style' && diff(await raw(), original) > 5, 'a style chosen as the pointer leaves is still applied, once');
 	await pause(1500);
@@ -92,15 +103,15 @@ const W = 700, H = 500;
 
 	// Flatten shown at the colours of the item pointed at, and applied
 	const colours = (d: Uint8ClampedArray) => new Set(Array.from({length: d.length / 4}, (_, i) => d[i * 4] << 16 | d[i * 4 + 1] << 8 | d[i * 4 + 2])).size;
-	await items.hover(page, ['filters', 'flatten'], true);
-	await waitFor(async () => colours(await raw()) < 100);
-	const flat = await raw();
+	await items.hover(page, ['Filters', 'Flatten'], true);
+	await waitFor(async () => colours(await shown()) < 100);
+	const flat = await shown();
 	check(colours(flat) <= 8 && colours(flat) >= 3, `Flatten is shown while pointed at, in ${colours(flat)} colours`);
-	check(diff(flat, original) < 60 && diff(flat, original) > 0, `and is still the picture (${diff(flat, original).toFixed(1)} from it)`);
-	await items.hover(page, ['filters', 'flatten'], false);
+	check(diff(flat, plain) < 60 && diff(flat, plain) > 0, `and is still the picture (${diff(flat, plain).toFixed(1)} from it)`);
+	await items.hover(page, ['Filters', 'Flatten'], false);
 	await pause(300);
-	check(diff(await raw(), original) === 0, 'and taken away');
-	await items.choose(page, ['filters', 'flatten']);
+	check(diff(await shown(), plain) < 1 && diff(await raw(), original) === 0, 'and taken away');
+	await items.choose(page, ['Filters', 'Flatten']);
 	await waitFor(async () => edits.at(-1) === 'Flatten');
 	check(edits.at(-1) === 'Flatten' && colours(await raw()) <= 8, 'chosen it is an edit called Flatten');
 	await send({command: 'undo'});
@@ -116,11 +127,19 @@ const W = 700, H = 500;
 			clean.set([...c, 255], (y * gw + x) * 4);
 			noisy.set([...c.map(v => v + rand() * 12), 255], (y * gw + x) * 4);
 		}
-	await send({command: 'load2d', image: {data: noisy, width: gw, height: gh}});
+	await send({command: 'load', image: {data: noisy, width: gw, height: gh}});
 	await pause(500);
 	await page.keyboard.press('Escape');
+	// (Trace with its ink lines turned off, shown while it is pointed at, and made of the pixels)
+	const off = async (id: string) => (await items.faces(page, ['Filters', 'Trace']))[id === 'gradients' ? 0 : 1].includes('off');
+	await items.choose(page, ['Filters', 'Trace', 'Ink lines']);
+	check(!await off('gradients') && await off('ink'), 'a Trace setting clicked is turned off');
+	await items.hover(page, ['Filters', 'Trace'], true);
+	await waitFor(async () => diff(await shown(gw, gh), clean) < 4);
+	check(diff(await shown(gw, gh), clean) < 4 && diff(await raw(), noisy) === 0, `Trace's gradient regions are shown while it is pointed at (${diff(await shown(gw, gh), clean).toFixed(2)} from the clean picture), and are not an edit`);
+	await items.hover(page, ['Filters', 'Trace'], false);
 	const was = edits.length;
-	await items.choose(page, ['filters', 'gradients']);
+	await items.choose(page, ['Filters', 'Trace', 'Gradients and Ink made of']);
 	await waitFor(async () => edits.length > was);
 	const graded = await raw();
 	check(edits.at(-1) === 'Gradients', `gradient regions is an edit called Gradients (${edits.at(-1)})`);
@@ -137,11 +156,15 @@ const W = 700, H = 500;
 			const v = x >= 20 && x < 22 ? 40 : x >= 70 ? 60 + (x - 70) * 3 : x >= 40 && x < 55 && y > 30 ? 30 : 235;
 			art.set([v, v, v, x >= 100 ? 120 : 255], (y * iw + x) * 4);
 		}
-	await send({command: 'load2d', image: {data: art, width: iw, height: ih}});
+	await send({command: 'load', image: {data: art, width: iw, height: ih}});
 	await pause(500);
 	await page.keyboard.press('Escape');
+	// (the gradients turned off, and the ink lines back on, at what they were)
+	await items.choose(page, ['Filters', 'Trace', 'Gradient regions']);
+	await items.choose(page, ['Filters', 'Trace', 'Ink lines']);
+	check(await off('gradients') && !await off('ink') && (await items.faces(page, ['Filters', 'Trace']))[1].includes('10'), 'and clicked again is back on at its value');
 	const seen = edits.length;
-	await items.choose(page, ['filters', 'ink']);
+	await items.choose(page, ['Filters', 'Trace', 'Gradients and Ink made of']);
 	await waitFor(async () => edits.length > seen);
 	const inked = await raw(), grey = (x: number, y: number) => inked[(y * iw + x) * 4];
 	check(edits.at(-1) === 'Ink', `ink is an edit called Ink (${edits.at(-1)})`);
@@ -150,6 +173,27 @@ const W = 700, H = 500;
 	check(inked[(10 * iw + 110) * 4 + 3] === 120 && inked[(10 * iw + 10) * 4 + 3] === 255, 'and the transparency is the picture\'s own');
 	await send({command: 'undo'});
 	await pause(300);
+
+	// both: the gradient regions, darkened under the ink lines
+	await items.choose(page, ['Filters', 'Trace', 'Gradient regions']);
+	const bothWas = edits.length;
+	await items.choose(page, ['Filters', 'Trace', 'Gradients and Ink made of']);
+	await waitFor(async () => edits.length > bothWas);
+	const both = await raw(), greyBoth = (x: number, y: number) => both[(y * iw + x) * 4];
+	check(edits.at(-1) === 'Gradients and Ink', `both is an edit called Gradients and Ink (${edits.at(-1)})`);
+	check(greyBoth(20, 10) < 120 && greyBoth(5, 10) > 220 && greyBoth(48, 45) < 60, `the line is inked over the regions, which keep their colours (${greyBoth(20, 10)}, ${greyBoth(5, 10)}, ${greyBoth(48, 45)})`);
+	await send({command: 'undo'});
+	await pause(300);
+
+	// with both turned off there is nothing to make
+	await items.choose(page, ['Filters', 'Trace', 'Gradient regions']);
+	await items.choose(page, ['Filters', 'Trace', 'Ink lines']);
+	const none = edits.length;
+	await items.choose(page, ['Filters', 'Trace', 'Gradients and Ink made of']);
+	await pause(500);
+	check(edits.length === none, 'with both off, an output makes nothing');
+	await items.choose(page, ['Filters', 'Trace', 'Gradient regions']);
+	await items.choose(page, ['Filters', 'Trace', 'Ink lines']);
 
 	console.log(problems);
 	check(!problems.length, 'nothing is reported');

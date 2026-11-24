@@ -3,29 +3,52 @@ import * as vscode from 'vscode';
 import * as bitmap from '@isopodlabs/binary_bitmaps';
 import * as webview from "@isopodlabs/vscode_utils/webview";
 import { JSX, CSP, CSPdefault, ImportMap, Nonce } from '@isopodlabs/vscode_utils/jsx-runtime';
-import type { MessageIn, MessageOut, MessageRpc, RawImage, LayerData, shaderType } from "../webview/bitmap"
-import { setActiveViewer, readShader } from './extension';
+import type { MessageIn, MessageOut, MessageRpc, RawImage, LayerData, SentPixels, ValuesInfo, shaderType } from "../webview/bitmap/bitmap"
+import { setActiveViewer, readShader, cascadeOptions } from './extension';
 import { SCHEME, embedded } from './embedded';
-import { installedFonts, glyphOutlines } from './fonts';
+import { installedFonts, glyphOutlines, fontStylesheets, fontData } from './fonts';
 import { openSvg } from './SvgViewer';
 // The neural network weights the editor's AI tools run, which are too large to ship in the extension: fetched the first
 // time one is needed (after asking), checked against a hash, and kept in the extension's global storage.
 import * as crypto from 'crypto';
+import * as v8 from 'v8';
+import * as zlib from 'zlib';
+import { promisify } from 'util';
 
+
+// The planes of a picture as the page gives it, or of the part of it from pixel `at`: its colour (bytes, or floats: 16 bits, or linear
+// light); its grey likewise; or measured values as they are (V, with what they are) and as they are seen (Y, grey through their window:
+// what a file of grey or colour is written with)
+function rawPlanes(raw: RawImage | LayerData, height: number, at = 0): bitmap.Image['planes'] {
+	const width = raw.width, n = width * height, data = raw.data instanceof Uint8ClampedArray ? new Uint8Array(raw.data.buffer, raw.data.byteOffset, raw.data.length) : raw.data;
+	const array = data instanceof Float32Array ? Float32Array : undefined, linear = raw.values?.linear;
+	if (raw.channels !== 1)
+		return {RGBA: {width, height, array, linear, getPixels: async () => data.subarray(at * 4, (at + n) * 4)}};
+	// (values with units are measured, whether or not they say so: a backup made before they could)
+	if (!raw.values?.measured && raw.values?.units === undefined)
+		return {Y: {width, height, array, linear, getPixels: async () => data.subarray(at, at + n)}};
+
+	// (a writer given them takes them as they are seen: grey through their window)
+	const values = data.subarray(at, at + n), info = raw.values;
+	return {V: {width, height, array: values instanceof Uint8Array ? Uint8Array : values instanceof Int16Array ? Int16Array : values instanceof Uint16Array ? Uint16Array : Float32Array,
+		window: info.window, units: info.units, getPixels: async () => values}};
+}
 
 class RawImage2 extends bitmap.LayerImage {
 	blocks?: bitmap.psd.LayerBlocks;
+	guides?: bitmap.psd.Guide[];		// (which PSD.save writes)
 	private layers: RawImage2[] | undefined;
+	private slices: bitmap.LayerImage[] | undefined;
 
-	constructor(raw: RawImage) {
-		super(raw.type ?? '2d', raw.width, raw.height, {
-			RGBA: {
-				width:	raw.width,
-				height: raw.height,
-				getPixels: async (options) => new Uint8Array(raw.data),
-			}
-		});
-		this.layers = raw.layers?.map(l => {
+	// With `sliced`, a texture's faces or slices (one above another) are each a layer of it, as a DDS keeps them; otherwise they
+	// are one tall picture, which is how the formats that hold one picture write them. (A layer is a picture's as the page gives it.)
+	constructor(raw: RawImage | LayerData, sliced = false) {
+		const count	= sliced && 'type' in raw && raw.type && raw.type !== '2d' ? raw.depth : undefined, height = raw.height / (count ?? 1);
+		const whole	= rawPlanes(raw, raw.height);
+		// (sliced, its values are the slices': it says what they are)
+		super('type' in raw && raw.type || '2d', raw.width, height, !count ? whole : whole.V ? {V: {...whole.V, getPixels: undefined}} : {});
+		this.slices = count ? Array.from({length: count}, (_, i) => new bitmap.LayerImage('2d', raw.width, height, rawPlanes(raw, height, i * raw.width * height))) : undefined;
+		this.layers = 'layers' in raw ? raw.layers?.map(l => {
 			const layer = new RawImage2(l);
 			layer.name		= l.name;
 			layer.left		= l.left;
@@ -42,37 +65,45 @@ class RawImage2 extends bitmap.LayerImage {
 				layer.mask = {...mask, getPixels: async () => new Uint8Array(data)};
 			}
 			return layer;
-		});
-		if (!this.depth && raw.layers)
-			this.depth = raw.layers.length;
+		}) : undefined;
+		this.depth	= count ?? ('layers' in raw ? raw.layers?.length : undefined);
+		this.guides	= 'guides' in raw ? raw.guides : undefined;
 	}
 
-	getLayer(layer: string | number) {
-		return typeof layer === 'number' ? this.layers?.[layer] : undefined;
+	getLayer(layer: string | number): bitmap.LayerImage | undefined {
+		return typeof layer === 'number' ? this.layers?.[layer] ?? this.slices?.[layer] : undefined;
 	}
 }
 
 // How an edited image is written, by file extension: a type the webview's canvas can encode, or its raw pixels for us to encode here
 interface SaveFormat {
 	type:		string;
-	encode?:	(image: RawImage, yielder: bitmap.Yielder) => Promise<Uint8Array>;
+	encode?:	(image: RawImage, yielder: bitmap.Yielder, document: BitmapDocument) => Promise<Uint8Array>;
 }
 const extension = (uri: {path: string}) => path.posix.extname(uri.path).toLowerCase();
-function savefromRaw<T extends {save: (image: bitmap.Image, yielder: bitmap.Yielder) => Promise<Uint8Array>}>(type: T): SaveFormat {
-	return {type: 'image/x-rgba', encode: (image, yielder) => type.save(new RawImage2(image), yielder)};
+function fromRaw(type: {save: (image: bitmap.Image, yielder: bitmap.Yielder) => Promise<Uint8Array>}, sliced = false) {
+	return (image: RawImage, yielder: bitmap.Yielder) => type.save(new RawImage2(image, sliced), yielder);
 }
+function savefromRaw(type: Parameters<typeof fromRaw>[0]): SaveFormat {
+	return {type: 'image/x-rgba', encode: fromRaw(type)};
+}
+const ddsFromRaw = fromRaw(bitmap.DDS, true);
+const jpegFromRaw: SaveFormat = {type: 'image/x-rgba', encode: image => bitmap.JPEG.save(new RawImage2(image))};
 const saveFormats: Record<string, SaveFormat> = {
-	'.png':		{type: 'image/png'},
-	'.jpg':		{type: 'image/jpeg'},
-	'.jpeg':	{type: 'image/jpeg'},
+	'.png':		savefromRaw(bitmap.PNG),
+	'.jpg':		jpegFromRaw,
+	'.jpeg':	jpegFromRaw,
 	'.bmp':		savefromRaw(bitmap.BMP),
 	'.gif':		savefromRaw(bitmap.GIF),
-	'.dds':		savefromRaw(bitmap.DDS),
+	'.dds':		{type: 'image/x-rgba', encode: ddsFromRaw},
 	'.psd':		savefromRaw(bitmap.PSD),
 	'.tga':		savefromRaw(bitmap.TGA),
 	'.tif':		savefromRaw(bitmap.TIFF),
 	'.tiff':	savefromRaw(bitmap.TIFF),
 	'.webp':	savefromRaw(bitmap.WebP),
+	'.exr':		{type: 'image/x-rgba', encode: (image, _yielder, doc) => bitmap.EXR.save(new RawImage2(image), {float: doc.image instanceof bitmap.EXR && doc.image.float})},
+	'.hdr':		savefromRaw(bitmap.HDR),
+	'.pfm':		savefromRaw(bitmap.PFM),
 };
 
 let untitledCount = 0;
@@ -82,7 +113,7 @@ export async function newBitmap() {
 	const size = text && parseSize(text);
 	if (size) {
 		const [width, height] = size;
-		await BitmapViewerProvider.open(`Untitled-${++untitledCount}.png`, new RawImage2({width, height, data: new Uint8Array(width * height * 4).fill(255).buffer}));
+		await BitmapViewerProvider.open(`Untitled-${++untitledCount}.png`, new RawImage2({width, height, data: new Uint8ClampedArray(width * height * 4).fill(255)}));
 	}
 }
 export function parseSize(text: string): [number, number] | undefined {
@@ -93,6 +124,50 @@ export function parseSize(text: string): [number, number] | undefined {
 
 const toBuffer = (data: bitmap.Result['pixels']) => new Uint8Array(data).buffer;
 
+// The series of a DICOMDIR (as a disc of scans has) the user chooses, as a volume of its slices (or its one image)
+async function dicomSeries(uri: vscode.Uri, data: Uint8Array) {
+	const series: bitmap.dicom.DirectoryRecord[] = [];
+	const find = (records: bitmap.dicom.DirectoryRecord[]) => records.forEach(r => r.type === 'SERIES' ? series.push(r) : find(r.children));
+	find(bitmap.DICOM.directory(data));
+	const items = series.map(r => ({
+		label:			[r.data.string('SeriesNumber'), r.data.string('SeriesDescription')].filter(s => s).join(' ') || 'Series',
+		description:	`${r.data.string('Modality') ?? ''} ${r.children.length} image${r.children.length === 1 ? '' : 's'}`,
+		files:			r.children.flatMap(c => c.file ? [c.file] : []),
+	})).filter(i => i.files.length);
+	const chosen = items.length === 1 ? items[0] : await vscode.window.showQuickPick(items, {title: `Series of ${path.basename(path.dirname(uri.fsPath))} to open`});
+	if (!chosen)
+		throw new Error('No series was chosen.');
+	const folder = vscode.Uri.joinPath(uri, '..');
+	const files = await Promise.all(chosen.files.map(f => vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder, ...f))));
+	return files.length === 1 ? bitmap.DICOM.load(files[0]) : bitmap.DICOM.volume(files);
+}
+
+// What the page is sent of an image (or of a layer): a scan's measured values (V) as they are, at their own depth, with what they are;
+// a grey one's (one whose planes are all Y) one channel; any other's colour as rgba. Grey and colour go as bytes, or as floats (1
+// white) when the file has more than 8 bits of them or they are linear light (HDR, which may go beyond 1)
+async function pixelsOf(image: bitmap.Image): Promise<SentPixels & {values?: ValuesInfo}> {
+	const names = Object.keys(image.planes) as bitmap.PlaneName[], planes = Object.values(image.planes);
+	const linear = planes.some(p => p?.linear) || undefined, deep = linear || planes.some(p => p?.array && p.array !== Uint8Array);
+	const values = image.planes.V;
+	if (values && names.every(k => k === 'V' || k === 'Y')) {
+		const {pixels, width, height} = await image.getPixels({plane: 'V', array: values.array ?? Uint8Array});
+		if (pixels instanceof Uint8Array || pixels instanceof Int16Array || pixels instanceof Uint16Array || pixels instanceof Float32Array)
+			return {
+				data: pixels as Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> | Uint16Array<ArrayBuffer> | Float32Array<ArrayBuffer>, width, height, channels: 1,
+				values:	{measured: true, window: values.window, units: values.units},
+			};
+	}
+	const grey = names.every(k => k === 'Y');
+	const {pixels, width, height} = await image.getPixels({plane: grey ? 'Y' : 'RGBA', array: deep ? Float32Array : Uint8Array});
+	return {data: pixels as Uint8Array<ArrayBuffer> | Float32Array<ArrayBuffer>, width, height, ...grey ? {channels: 1} as const : {}, ...linear ? {values: {linear}} : {}};
+}
+
+interface Backup {
+	raw:				RawImage;
+	layersNotEditable:	boolean;
+}
+const deflate = promisify(zlib.deflate), inflate = promisify(zlib.inflate);
+
 class BitmapDocument implements vscode.CustomDocument {
 	public fileWatcher: vscode.Disposable | undefined;
 	public image?: bitmap.Image;
@@ -100,11 +175,13 @@ class BitmapDocument implements vscode.CustomDocument {
 	// not read from a file: there is no file until it is saved
 	public announced = false;
 	get untitled() { return this.uri.scheme === 'untitled'; }
-	get ext() 		{ return path.extname(this.uri.fsPath).toLowerCase(); }
+	get ext() 		{ return path.basename(this.uri.fsPath).toUpperCase() === 'DICOMDIR' ? 'DICOMDIR' : path.extname(this.uri.fsPath).toLowerCase(); }
 
 	// a PSD whose layers can't be edited (they are not 8-bit RGB) is shown flat, and must not be saved over as if it were
 	public layersNotEditable = false;
+	public spacing?: [number, number, number];		// a scan's, between its voxels (which only its DICOM files and a backup keep)
 	public layers: LayerData[] | undefined;
+	public guides: bitmap.psd.Guide[] | undefined;		// lines across the picture, which a PSD keeps
 
 	// set while this writes the file, so that the watcher does not read back what was just written (which would lose the undo history)
 	private writing = false;
@@ -128,9 +205,6 @@ class BitmapDocument implements vscode.CustomDocument {
 
 	async load(uri: vscode.Uri = this.uri, ext = this.ext) {
 		const data = await vscode.workspace.fs.readFile(uri);
-		// a backup of unsaved edits is a PNG, unless the format has more than a PNG can hold
-		if (bitmap.PNG.check(data))
-			ext = '.png';
 		switch (ext) {
 			case '.bmp':
 				this.image = bitmap.BMP.load(data);
@@ -155,18 +229,18 @@ class BitmapDocument implements vscode.CustomDocument {
 
 			case '.psd': {
 				const psd = await bitmap.PSD.load(data);
-				// layers can be edited and put back if they are plain 8-bit RGB
+				this.guides = psd.guides();
+				// layers can be edited and put back if they are plain RGB (of bytes, 16 bits or floats)
 				const count = psd.psd.layerAndMaskInfo?.layerInfo?.layers.length ?? 0;
-				const editable = psd.psd.depth === 8 && psd.psd.colorMode === 'RGB';
+				const editable = [8, 16, 32].includes(psd.psd.depth) && psd.psd.colorMode === 'RGB';
 				this.layersNotEditable = count > 0 && !editable;
 				if (count && editable) {
 					this.layers = [];
 					for (let i = 0, layer: bitmap.psd.PSDLayerImage | undefined; (layer = psd.getLayer(i)); i++) {
 						const {name, left, top, opacity, visible, blendMode, clipped, blocks} = layer;
 						this.layers.push({
+							...await pixelsOf(layer),
 							name: name!, left: left!, top: top!, opacity: opacity!, visible: visible!, blend: blendMode!, clipped, blocks,
-							width: layer.width, height: layer.height,
-							data: toBuffer((await layer.getPixels({plane: 'RGBA'})).pixels),
 							mask: layer.mask && {...layer.mask, data: toBuffer(await layer.mask.getPixels())},
 							vectorMaskDensity: layer.vectorMaskDensity, vectorMaskFeather: layer.vectorMaskFeather,
 						});
@@ -188,9 +262,35 @@ class BitmapDocument implements vscode.CustomDocument {
 				this.image = bitmap.WebP.load(data);
 				break;
 
+			case '.heic':
+			case '.heif':
+				this.image = bitmap.HEIC.load(data);
+				break;
+
+			case '.exr':
+				this.image = bitmap.EXR.load(data);
+				break;
+
+			case '.hdr':
+				this.image = bitmap.HDR.load(data);
+				break;
+
+			case '.pfm':
+				this.image = bitmap.PFM.load(data);
+				break;
+
+			case '.dcm':
+				this.image = bitmap.DICOM.load(data);
+				break;
+
+			case 'DICOMDIR':
+				this.image = await dicomSeries(uri, data);
+				break;
+
 			default:
 				throw new Error(`Unsupported file type: ${ext}`);
 		}
+		this.spacing = this.image instanceof bitmap.DICOMVolume ? this.image.spacing : undefined;
 	}
 
 	// the image as the webview has it, encoded as a file
@@ -200,7 +300,7 @@ class BitmapDocument implements vscode.CustomDocument {
 		if (!result)
 			throw new Error('The image could not be read back from the editor.');
 		if ('data' in result)
-			return format.encode!(result, bitmap.Yielder(15, ()=>cancellation.isCancellationRequested));
+			return format.encode!(result, bitmap.Yielder(15, ()=>cancellation.isCancellationRequested), this);
 		return new Uint8Array(result);
 	}
 
@@ -209,7 +309,7 @@ class BitmapDocument implements vscode.CustomDocument {
 		if (!format)
 			throw new Error(`Bitmap Explorer can't save ${extension(destination) || 'this'} files; use Save As to choose another type.`);
 		if (extension(destination) === '.psd' && this.layersNotEditable)
-			throw new Error('The layers of this PSD cannot be edited (only 8-bit RGB layers can), so saving would flatten it; use Save As to write it under another name.');
+			throw new Error('The layers of this PSD cannot be edited (only RGB layers can), so saving would flatten it; use Save As to write it under another name.');
 		const bytes = await this.encode(format, cancellation);
 		this.writing = true;
 		try {
@@ -221,6 +321,21 @@ class BitmapDocument implements vscode.CustomDocument {
 		return bytes;
 	}
 
+	// A backup of unsaved edits is the image as the page gave it (which is everything it has: layers, masks, blocks, guides), with what
+	// the document knows besides, serialized as it is rather than written as a file
+	static async backup(raw: RawImage, document: BitmapDocument) {
+		const backup: Backup = {raw, layersNotEditable: document.layersNotEditable};
+		return new Uint8Array(await deflate(v8.serialize(backup), {level: 1}));
+	}
+	async restore(uri: vscode.Uri) {
+		const {raw, layersNotEditable}: Backup = v8.deserialize(await inflate(await vscode.workspace.fs.readFile(uri)));
+		// the picture the layers make (or a texture's faces or slices) is the image; the layers go to the page as a file's do
+		this.image				= new RawImage2({...raw, layers: undefined}, true);
+		this.layers				= raw.layers?.length ? raw.layers : undefined;
+		this.guides				= raw.guides;
+		this.spacing			= raw.spacing;
+		this.layersNotEditable	= layersNotEditable;
+	}
 
 	dispose(): void {
 		this.fileWatcher?.dispose();
@@ -247,19 +362,18 @@ const shaders: Record<shaderType, ShaderSource> = {
 	'levels':	{ vert: 'bitmap.vert',	frag: 'levels.frag'		},
 	'gradient':	{ vert: 'bitmap.vert',	frag: 'gradient.frag'	},
 	'mix':		{ vert: 'bitmap.vert',	frag: 'mix.frag'		},
+	'glass':	{ vert: 'glass.vert',	frag: 'glass.frag'		},
 	'convolve':	{ vert: 'bitmap.vert',	frag: 'convolve.frag'	},
 	'flatten':	{ vert: 'bitmap.vert',	frag: 'flatten.frag'	},
 	'ink':		{ vert: 'bitmap.vert',	frag: 'ink.frag'		},
 	'effect':	{ vert: 'bitmap.vert',	frag: 'effect.frag'		},
-	'textwarp':	{ vert: 'textwarp.vert',	frag: 'textwarp.frag'	},
+	'textwarp':	{ vert: 'layer.vert',	frag: 'textwarp.frag'	},
 };
 
 // the page of a webview: the shared styles, an import map for the utilities, the body and the script which runs it
 export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, uri: (name: string) => vscode.Uri, script: string, title: string, body: JSX.Element[], bodyClass?: string, stylesheets: string[] = []) {
 	const nonce = Nonce();
-	const config	= vscode.workspace.getConfiguration('bitmaps');
-	const size		= Math.max(16, Math.min(96, config.get<number>('cascadeIconSize') ?? 32));
-	const magnify	= Math.max(1, Math.min(3, config.get<number>('cascadeMagnify') ?? 1.6));
+	const opts	= cascadeOptions(webviewPanel);
 	return '<!DOCTYPE html>' + JSX.render(
 		<html lang="en">
 			<head>
@@ -267,6 +381,8 @@ export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.A
 				<meta name="viewport" content="width=device-width, initial-scale=1.0" />
 				<CSP
 					csp={[CSPdefault(assets.root), CSP.self, CSP.unsafe_inline]}
+					style={[CSPdefault(assets.root), CSP.self, CSP.unsafe_inline, vscode.Uri.parse('https://fonts.googleapis.com'), vscode.Uri.parse('https://cdn.jsdelivr.net'), vscode.Uri.parse('https://api.fontshare.com')]}
+					font={[CSPdefault(assets.root), CSP.self, vscode.Uri.parse('https://fonts.gstatic.com'), vscode.Uri.parse('https://cdn.jsdelivr.net'), vscode.Uri.parse('https://cdn.fontshare.com')]}
 					script={nonce}
 					img={[CSPdefault(assets.root), CSP.self, vscode.Uri.parse('data:')]}
 				/>
@@ -289,7 +405,7 @@ export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.A
 
 				<title>{title}</title>
 			</head>
-			<body class={bodyClass} style={`--cascade-size:${size}px;--cascade-scale:${size / 32};--cascade-magnify:${magnify}`}>
+			<body class={bodyClass} style={`--cascade-size:${opts.size}px;--cascade-scale:${opts.size / 32};--cascade-magnify:${opts.magnify};--cascade-glass:${opts.glass ? 1 : 0}`}>
 				{body}
 				<script type="module" nonce={nonce} src={uri(script)} />
 			</body>
@@ -380,13 +496,11 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 			localResourceRoots: assets.localRoots(),
 		};
 
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/bitmap.js', 'Bitmap Viewer', [
+		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/bitmap/bitmap.js', 'Bitmap Viewer', [
 			<div id="bitmap-root">
 				<div id="bitmap-main">
 					<div id="bitmap-stage">
 						<canvas id="viewport" />
-						<canvas id="overlay" class="hidden" />
-						<canvas id="transform-overlay" class="hidden" />
 					</div>
 				</div>
 			</div>,
@@ -418,6 +532,12 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 			case 'glyphOutlines':
 				return glyphOutlines(message.runs);
 
+			case 'fontData':
+				return fontData(message.family, message.bold, message.italic, message.text);
+
+			case 'loadFonts':
+				return fontStylesheets(message.families);
+
 			case 'ready':
 				this.upload();
 				break;
@@ -439,49 +559,9 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 	}
 
 	async upload() {
-		const toImage = (result: bitmap.Result): {width: number, height: number, data: Uint8ClampedArray<ArrayBuffer>, channels: 4} => ({width: result.width, height: result.height, data: result.pixels as Uint8ClampedArray<ArrayBuffer>, channels: 4});
-		const image = this.document.image;
-
-		switch (image?.type) {
-			case 'cube': {
-//				const faces = await Promise.all(Array.from({length: 6}, async (_, i) => image.getPixels({ planes: 'RGBA', layer: i })));
-				const result = await image.getPixels({ plane: 'RGBA' });
-				this.postMessage({
-					command: 'loadCube',
-					image: toImage(result)
-				});
-				break;
-			}
-			case '2d': {
-				const result = await image.getPixels({ plane: 'RGBA' });
-//				const result = await image.getPixels({ plane: 'R' });
-				this.postMessage({
-					command: 'load2d',
-					image:	toImage(result),
-					layers:	this.document.layers,
-				});
-				break;
-			}
-			case '3d': {
-				const result = await image.getPixels({ plane: 'RGBA' });
-				const depth = image.depth!;
-				this.postMessage({
-					command: 'load3d',
-					image: toImage(result),
-					depth,
-				});
-				break;
-			}
-			case '2d-array': {
-				const result = await image.getPixels({ plane: 'RGBA' });
-				this.postMessage({
-					command: 'load2dArray',
-					image: toImage(result),
-					layers: image.depth!,
-				});
-				break;
-			}
-		}
+		const image = this.document.image, {layers, guides, spacing} = this.document;
+		if (image)
+			this.postMessage({command: 'load', image: {...await pixelsOf(image), type: image.type, depth: image.depth, layers, guides, spacing}});
 	}
 }
 
@@ -530,20 +610,13 @@ export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 	}
 
 	async backupCustomDocument(document: BitmapDocument, context: vscode.CustomDocumentBackupContext, cancellation: vscode.CancellationToken) {
-		// a PNG whatever the file's own format is, so that the format need not be one that can be written; but not for
-		// layers, which a PNG would flatten, nor for a cubemap, which a PNG would turn into a tall picture of its faces
-		const ext = extension(document.uri);
-		const own = saveFormats[ext];
-		let format = saveFormats['.png'];
-		if (own?.encode) {
-			const raw = this.getEditor(document) && await this.getEditor(document)!.RPC({ command: 'getTexture', type: own.type });
-			const structured = raw && 'data' in raw && (raw.type === 'cube' || (raw.layers && ext !== '.psd'));
-			if (ext === '.psd' ? !document.layersNotEditable : structured)
-				format = own;
-		}
-		await vscode.workspace.fs.writeFile(context.destination, await document.encode(format, cancellation));
+		const editor	= this.getEditor(document);
+		const raw		= editor && await editor.RPC({command: 'getTexture', type: 'image/x-rgba'});
+		if (!raw || !('data' in raw))
+			throw new Error('The image could not be read back from the editor.');
+		await vscode.workspace.fs.writeFile(context.destination, await BitmapDocument.backup(raw, document));
 		return {
-			id: context.destination.toString(),
+			id:		context.destination.toString(),
 			delete: async () => { try { await vscode.workspace.fs.delete(context.destination); } catch {} }
 		}
 	}
@@ -553,7 +626,7 @@ export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 
 		// unsaved changes come first, if VS Code is restoring them (an untitled picture has nothing else after a restart)
 		if (openContext.backupId) {
-			await doc.load(vscode.Uri.parse(openContext.backupId));
+			await doc.restore(vscode.Uri.parse(openContext.backupId));
 		} else if (uri.scheme === 'untitled') {
 			const image = this.pending.get(uri.toString());
 			this.pending.delete(uri.toString());

@@ -1,4 +1,4 @@
-// The font viewer's page in headless Chrome: the compiled out/webview/font.js, sent what FontViewer would send it
+// The font viewer's page in headless Chrome: the compiled out/webview/font/font.js, sent what FontViewer would send it
 // (fontInfo and glyphMarkup over a font read by @isopodlabs/binary_fonts), checked for the grid, the outlines drawn
 // into it, the selection and the sample line.
 //   FONTVIEW_FILE=x.ttf   the font to use (default: Arial's, from macOS)
@@ -43,15 +43,15 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 		if (url === '/index.html') {
 			res.writeHead(200, {'content-type': 'text/html'});
 			res.end(`<!DOCTYPE html><html><head>
-				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js'}})}</script>
+				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js'}})}</script>
 				<link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/shared.css"><link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/tree.css"><link rel="stylesheet" href="/assets/bitmap.css"><link rel="stylesheet" href="/assets/pathedit.css"><link rel="stylesheet" href="/assets/font.css"><link rel="stylesheet" href="/assets/svg.css"><link rel="stylesheet" href="/assets/cascade.css">
 				<script>window.acquireVsCodeApi = () => ({postMessage: m => window.toHost(m)});</script>
 			</head><body class="tensors">
 				<div id="font-toolbar"><select id="font-face" class="hidden"></select><label>Size <input id="font-size" type="number" min="6" max="1000" value="56"> px</label><label><input id="font-unicode" type="checkbox"> Mapped only</label></div>
 				<div id="font-sample-box"><input id="font-sample" type="text" value="The quick brown fox"><div id="font-sample-out"></div></div>
-				<div id="font-body"><div id="font-side"><div id="font-detail"></div><div id="font-layers" class="hidden"><div id="font-layer-tree" class="layer-tree"></div><div id="font-layer-props" class="layer-props"></div></div><div id="font-meta"></div><div id="font-tables"></div></div><div id="font-splitter" class="splitter"></div><div id="font-grid"></div><div id="font-inspector" class="hidden"><div id="insp-bar"><span id="insp-title"></span></div><div id="insp-view"></div></div></div>
+				<div id="font-body"><div id="font-side"><div id="font-detail"></div><div id="font-layers" class="hidden"><div id="font-layer-tree" class="layer-tree"></div><div id="font-layer-props" class="layer-props"></div></div><div id="font-meta"></div><div id="font-tables"></div></div><div id="font-splitter" class="splitter"></div><div id="font-grid"></div><div id="font-inspector" class="hidden"><div id="insp-view"></div></div></div>
 				<pre id="scad-error" class="hidden"></pre>
-				<script type="module" src="/out/webview/font.js"></script></body></html>`);
+				<script type="module" src="/out/webview/fontEditor.js"></script></body></html>`);
 			return;
 		}
 		const f = path.join(ROOT, url);
@@ -67,6 +67,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 	page.on('pageerror', e => check(false, `page error: ${e.message}`));
 	let requested = 0;
 	const edits = [];
+	const spacing = [];
 	const bitmapRequests = [];
 	let status = '';			// what the page last asked to be in the status bar
 	await page.exposeFunction('toHost', m => {
@@ -81,6 +82,16 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 			edits.push(m);
 			font.setGlyph(m.id, {curve: curveOf(m.points)});
 			page.evaluate(id => window.postMessage({command: 'glyphChanged', id}, '*'), m.id);
+		} else if (m.command === 'editSpacing') {
+			spacing.push(m);
+			if (m.id < 0)
+				return;
+			if (m.bearing !== undefined) {
+				const curve = font.getGlyphCurves(m.id), min = Math.min(...curve.map(v => v.x));
+				font.setGlyph(m.id, {curve: curve.map(v => ({...v, x: v.x + m.bearing - min}))});
+			}
+			font.setAdvance(m.id, m.advance);
+			page.evaluate((id, advance) => window.postMessage({command: 'glyphChanged', id, own: true, advance}, '*'), m.id, m.advance);
 		} else if (m.command === 'getGlyphDetail')
 			page.evaluate((id, result) => window.postMessage({resultId: id, result}, '*'), m.requestId, {...glyphDetail(font, m.id), bitmap: {ppem: 100, editable: true}});
 		else if (m.command === 'editGlyphBitmap')
@@ -155,6 +166,23 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 	await page.$eval('#font-size', e => { e.value = '30'; e.dispatchEvent(new Event('input')); });
 	check((await page.$eval('#font-sample-out svg', e => e.getBoundingClientRect().width)) < sw0, 'the size field set the size');
 
+	// Alt-drag over the sample changes the spacing of every glyph: shown as it is dragged, and one edit when let go
+	{
+		const box = await page.$eval('#font-sample-out svg', e => { const r = e.getBoundingClientRect(); return {x: r.x, y: r.y + r.height / 2, w: r.width}; });
+		const at = box.x + box.w / 2;
+		await page.keyboard.down('Alt');
+		await page.mouse.move(at, box.y);
+		await page.mouse.down();
+		await page.mouse.move(at + 40, box.y, {steps: 4});
+		await pause(100);
+		check((await page.$eval('#font-sample-out svg', e => e.getBoundingClientRect().width)) > box.w + 10, 'dragging with Alt shows the spacing on the sample');
+		await page.mouse.up();
+		await page.keyboard.up('Alt');
+		await pause(200);
+		check(spacing.length === 1 && spacing[0].id === -1 && spacing[0].advance > 0, `and lets go as one edit for every glyph (${JSON.stringify(spacing)})`);
+		spacing.length = 0;
+	}
+
 	// the inspector: a glyph opened, its points and grid drawn, zoomed, stepped
 	await page.click('#font-unicode');			// all glyphs again
 	await pause(200);
@@ -169,6 +197,20 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 	check(await page.$$eval('#insp-view .insp-major', p => p.length === 1 && p[0].getAttribute('d').length > 20), 'grid drawn');
 	check(await page.$$eval('#insp-view .insp-outline', p => p.length) === 1, 'outline drawn');
 	{
+		// the grid's rulers, the left one numbered up as the font is (its numbers above the baseline are positive); and a guide dragged
+		// out of the top one (a vertical guide, which is drawn), not an edit of the font
+		const base = await page.$eval('#insp-view line.insp-base', e => +e.getAttribute('y1'));
+		const ups = await page.$$eval('#insp-view .insp-ruler-labels text[x="2"]', (ts, base) => ts.filter(t => +t.getAttribute('y') < base - 20).map(t => +t.textContent), base);
+		check(await page.$$eval('#insp-view .insp-ruler', r => r.length) === 2 && ups.length > 0 && ups.every(v => v > 0), `rulers, the left one numbered up (${ups.join(' ')})`);
+		const vb = await (await page.$('#insp-view')).boundingBox();
+		await page.mouse.move(vb.x + vb.width / 2, vb.y + 7);
+		await page.mouse.down();
+		await page.mouse.move(vb.x + vb.width / 3, vb.y + vb.height / 3, {steps: 6});
+		await page.mouse.up();
+		await pause(200);
+		check(await page.$$eval('#insp-view .insp-guide:not(.dashed)', p => p.length === 1 && /^M[\d.]+,0V/.test(p[0].getAttribute('d'))), 'a guide dragged out of the top ruler is drawn down the view');
+	}
+	{
 		// what is under the pointer goes to the status bar
 		const p0 = await page.$eval('#insp-view .insp-pt', e => { const r = e.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; });
 		await page.mouse.move(p0.x, p0.y);
@@ -176,7 +218,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 		check(/^point \d+ ·/.test(status), `hovering a point gives the status bar its details (${status})`);
 		await page.mouse.move(1, 1);
 		await pause(100);
-		check(/^glyph \d+/.test(status), `and moving off gives the glyph's (${status})`);
+		check(/\d+ points/.test(status), `and moving off gives the glyph's (${status})`);
 	}
 	const at0 = await page.$eval('#insp-view .insp-pt', e => e.getBoundingClientRect().x);
 	const box2 = await (await page.$('#insp-view')).boundingBox();
@@ -184,10 +226,10 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 	await page.mouse.wheel({deltaY: -300});
 	await pause(200);
 	check((await page.$eval('#insp-view .insp-pt', e => e.getBoundingClientRect().x)) !== at0, 'wheel zoomed');
-	const title = await page.$eval('#insp-title', e => e.textContent);
+	const title = await page.$eval('#font-grid .selected', e => e.dataset.id);
 	await page.keyboard.press('ArrowRight');
 	await pause(500);
-	check((await page.$eval('#insp-title', e => e.textContent)) !== title, 'arrow key stepped to the next glyph');
+	check((await page.$eval('#font-grid .selected', e => e.dataset.id)) !== title, 'arrow key stepped to the next glyph');
 	// a composite is decomposed from the menu, and is then edited like any other
 	// pressing a point of a glyph that cannot be edited says why
 	if (!info.editable || !await editable()) {
@@ -201,21 +243,21 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 	}
 	// a glyph with a bitmap offers it to the bitmap editor
 	{
-		const gid = +(await page.$eval('#insp-title', e => e.textContent)).replace('Glyph ', '');
+		const gid = +(await page.$eval('#font-grid .selected', e => e.dataset.id));
 		const vb = await (await page.$('#insp-view')).boundingBox();
-		await menu(['bitmap'], vb.x + 20, vb.y + 20);
+		await menu(['bitmap'], vb.x + vb.width - 20, vb.y + 30);
 		await pause(200);
 		check(bitmapRequests.length === 1 && bitmapRequests[0].id === gid, `the host is asked to open the bitmap of glyph ${gid}: ${JSON.stringify(bitmapRequests)}`);
 	}
 	if (info.editable && !await editable()) {
 		const vb = await (await page.$('#insp-view')).boundingBox();
-		await menu(['decompose'], vb.x + 20, vb.y + 20);
+		await menu(['decompose'], vb.x + vb.width - 20, vb.y + 30);
 		await pause(500);
 		check(await editable(), 'after Decompose the glyph can be edited');
 	}
 	if (info.editable && await editable()) {
 		// editing: drag a point, delete it, insert one, and the font is what the host was told
-		const gid = +(await page.$eval('#insp-title', e => e.textContent)).replace('Glyph ', '');
+		const gid = +(await page.$eval('#font-grid .selected', e => e.dataset.id));
 		const orig = glyphDetail(font, gid).points.slice();		// (after any Decompose)
 		const pt = async i => page.$$eval('#insp-view .insp-pt', (p, i) => { const r = p[i].getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; }, i);
 		if (!process.env.FONTVIEW_SNAP) {
@@ -224,7 +266,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 			await menu(['view', 'view-snap'], vb0.x + 30, vb0.y + 30);
 			await page.keyboard.press('Escape');
 		}
-		// the right button does not drag: a right-drag from a point leaves it where it is, and the menu opens
+		// a right-drag from a point leaves it where it is and moves the view (the view's navigation is under the editor), without the menu; a right click opens it
 		const r0 = await pt(2), editsBefore = edits.length;
 		await page.mouse.move(r0.x, r0.y);
 		await page.mouse.down({button: 'right'});
@@ -232,6 +274,11 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 		await page.mouse.up({button: 'right'});
 		await pause(300);
 		check(edits.length === editsBefore, 'a drag with the right button moved nothing');
+		const r1 = await pt(2);
+		check(Math.abs(r1.x - r0.x - 50) < 2 && Math.abs(r1.y - r0.y - 30) < 2, `a right drag moved the view: ${r0.x},${r0.y} to ${r1.x},${r1.y}`);
+		check(await page.$eval('.cascade', e => e.classList.contains('hidden')), 'a right drag did not open the menu');
+		await page.mouse.click(r1.x, r1.y, {button: 'right'});
+		await pause(300);
 		check(!(await page.$eval('.cascade', e => e.classList.contains('hidden'))), 'the right button opened the menu');
 		await page.keyboard.press('Escape');
 		await pause(100);
@@ -255,6 +302,35 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 		const onOutline = await page.$$eval('#insp-view .insp-hit', p => { const e = p[0], pt = e.getPointAtLength(e.getTotalLength() * 0.37), m = e.getScreenCTM(); return {x: pt.x * m.a + m.e, y: pt.y * m.d + m.f}; });
 		await menu(['edit', 'insert-here'], onOutline.x, onOutline.y);
 		check(edits.at(-1).label === 'Insert point' && (await page.$$('#insp-view .insp-pt')).length > nA && font.getGlyph(edits.at(-1).id).curve.length > curveA, `a point was inserted along the outline: ${edits.at(-1).label}, ${nA} to ${(await page.$$('#insp-view .insp-pt')).length}`);
+
+		// the advance line is dragged to change the advance, and the origin line goes with the pointer while the ink stays put
+		{
+			const id = edits.at(-1).id, advanceOf = () => font.hmtx.metrics[Math.min(id, font.hmtx.metrics.length - 1)].advance;
+			const vlines = () => page.$$eval('#insp-view line.insp-metric-line', ls => ls.filter(l => l.getAttribute('x1') === l.getAttribute('x2')).map(l => l.getBoundingClientRect().x).sort((a, b) => a - b));
+			const inkX = () => page.$eval('#insp-view .insp-pt', e => e.getBoundingClientRect().x);
+			const midY = await page.$eval('#insp-view svg', e => { const r = e.getBoundingClientRect(); return r.y + r.height / 2; });
+			const adv0 = advanceOf(), [, edge] = await vlines();
+			await page.mouse.move(edge, midY);
+			check(await page.$eval('#insp-view svg', e => e.style.cursor) === 'ew-resize', 'the advance line has a resize cursor');
+			await page.mouse.down();
+			await page.mouse.move(edge + 40, midY, {steps: 5});
+			await page.mouse.up();
+			await pause(400);
+			check(spacing.length > 0 && advanceOf() > adv0, `dragging the advance line changed the advance (${adv0} to ${advanceOf()})`);
+			check(spacing[0].continues === false && spacing.slice(1).every(m => m.continues), 'the steps of the drag are one edit');
+
+			spacing.length = 0;
+			const ink0 = await inkX(), lsb0 = Math.min(...font.getGlyphCurves(id).map(v => v.x)), [origin] = await vlines();
+			await page.mouse.move(origin, midY);
+			await page.mouse.down();
+			await page.mouse.move(origin + 30, midY, {steps: 5});
+			await page.mouse.up();
+			await pause(400);
+			const [originAfter] = await vlines();
+			check(originAfter - origin > 10 && originAfter - origin < 33, `the origin line followed the pointer, to the grid step (${originAfter - origin})`);
+			check(Math.abs((await inkX()) - ink0) < 2, `the ink stayed where it was on screen (${(await inkX()) - ink0})`);
+			check(Math.min(...font.getGlyphCurves(id).map(v => v.x)) < lsb0, 'the left side bearing became smaller');
+		}
 
 		const n0 = (await page.$$('#insp-view .insp-pt')).length;
 		await page.keyboard.press('Delete');

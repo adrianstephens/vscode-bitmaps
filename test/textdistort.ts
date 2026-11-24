@@ -8,7 +8,7 @@ let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 (async () => {
-	const view = await openPage({modules: {t: 'textedit.js?internals', s: 'shapeedit.js', v: '@isopodlabs/maths/vector'}, programs: true}), {page} = view;
+	const view = await openPage({modules: {t: 'bitmap/layers/textedit.js?internals', s: 'bitmap/layers/shapeedit.js', v: '@isopodlabs/maths/vector'}, programs: true}), {page} = view;
 
 	await page.evaluate(() => { (window as any).make = () => (window as any).t.readText((window as any).t.newTextBlocks('Hello World', (window as any).v.float2(30, 90), (window as any).t.defaultStyle('ArialMT', 40, {r: 0, g: 0, b: 0}), 0)); });
 	// the map: a mild projective one (a keystone and a shear, a little perspective)

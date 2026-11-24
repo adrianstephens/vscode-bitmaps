@@ -24,7 +24,7 @@ function entry(script, modules, programs) {
 	return `<script type="module">
 		import {handleResult} from '@isopodlabs/vscode_utils/webview/shared.js';
 		window.addEventListener('message', e => handleResult(e.data));
-		${programs ? `await (await import('/out/webview/modes.js')).loadPrograms();` : ''}
+		${programs ? `await (await import('/out/webview/bitmap/modes.js')).loadPrograms();` : ''}
 		${Object.entries(modules).map(([name, file]) => `window.${name} = await import('${file.startsWith('@') ? file : `/out/webview/${file}`}');`).join('\n')}
 		window.ready = true;
 	</script>`;
@@ -36,7 +36,7 @@ function entry(script, modules, programs) {
 const internals = js => js.replace(/^(?=(?:async function|function|const|let|class) )/gm, 'export ');
 
 // `bitmap` serves the bitmap viewer's page (its stage, overlay and menu styles) in place of the 3D viewers'
-function serve(script, width, height, bitmap, modules, programs) {
+function serve(script, width, height, bitmap, modules, programs, bodyStyle = '', body, styles = ['scad.css', 'cascade.css']) {
 	const types = {'.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css'};
 	return new Promise(resolve => {
 		const server = http.createServer((req, res) => {
@@ -59,24 +59,29 @@ function serve(script, width, height, bitmap, modules, programs) {
 						window.acquireVsCodeApi = () => ({postMessage: m => window.toHost(enc(m))});
 					</script>
 				</head><body>
-					<div id="bitmap-root"><div id="bitmap-main"><div id="bitmap-stage"><canvas id="viewport"></canvas><canvas id="overlay" class="hidden"></canvas><canvas id="transform-overlay" class="hidden"></canvas></div></div></div>
+					<div id="bitmap-root"><div id="bitmap-main"><div id="bitmap-stage"><canvas id="viewport"></canvas></div></div></div>
 					${entry(script, modules, programs)}</body></html>` : `<!DOCTYPE html><html><head>
 					<script type="importmap">${JSON.stringify({imports: {
 						'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/',
 						'@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js',
 						'@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js',
 					}})}</script>
-					<link rel="stylesheet" href="/assets/scad.css">
-					<link rel="stylesheet" href="/assets/cascade.css">
-					<style>html, body, #main { margin: 0; width: ${width}px; height: ${height}px; overflow: hidden } canvas { width: 100%; height: 100%; display: block } .hidden { display: none }</style>
+					${styles.map(s => `<link rel="stylesheet" href="${s.startsWith('/') ? s : `/assets/${s}`}">`).join('')}
+					${body ? '' : `<style>html, body, #main { margin: 0; width: ${width}px; height: ${height}px; overflow: hidden } canvas { width: 100%; height: 100%; display: block } .hidden { display: none }</style>`}
 					<script>window.acquireVsCodeApi = () => ({postMessage: m => window.toHost(m)});</script>
-				</head><body><div id="main"><canvas id="viewport"></canvas><div id="scad-tooltip" class="hidden"></div><div id="scad-info"></div><pre id="scad-error" class="hidden"></pre></div>
+				</head><body style="${bodyStyle}">${body ?? '<div id="main"><canvas id="viewport"></canvas><div id="scad-tooltip" class="hidden"></div><div id="scad-info"></div><pre id="scad-error" class="hidden"></pre></div>'}
 				<script type="module" src="/out/webview/${script}"></script></body></html>`);
 				return;
 			}
 			if (served.has(url)) {
+				const what = served.get(url);
 				res.writeHead(200, {'content-type': 'application/octet-stream'});
-				fs.createReadStream(served.get(url)).pipe(res);
+				if (Buffer.isBuffer(what)) {
+					served.delete(url);		// (a message's array, fetched once)
+					res.end(what);
+				} else {
+					fs.createReadStream(what).pipe(res);
+				}
 				return;
 			}
 			const file = path.join(ROOT, url);
@@ -92,32 +97,40 @@ function serve(script, width, height, bitmap, modules, programs) {
 	});
 }
 
-// typed arrays across page.evaluate, which only carries JSON
-const pack = v => ArrayBuffer.isView(v) ? {__typed: v.constructor.name, data: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64')}
-	: Array.isArray(v) ? v.map(pack) : v && typeof v === 'object' && !(v instanceof Map) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, pack(x)])) : v;
-function unpack(v) {
-	const un = v => v && v.__typed ? new globalThis[v.__typed](Uint8Array.from(atob(v.data), c => c.charCodeAt(0)).buffer)
-		: Array.isArray(v) ? v.map(un) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, un(x)])) : v;
-	return un(v);
-}
-const unpackInPage = new Function('v', `window.postMessage((${unpack})(v), '*');`);
-
-// files too big to cross as the page's messages do (a neural network's weights), served at a path of their own: serveFile(path, file)
+// files too big to cross as the page's messages do (a neural network's weights), served at a path of their own: serveFile(path, file);
+// and the big arrays of messages, each served once
 const served = new Map();
 const serveFile = (url, file) => served.set(url, file);
+let servedArrays = 0;
+
+// Typed arrays across page.evaluate, which only carries JSON: as base64, or (a big one, which as text in one message can be more than the
+// page takes: a PSD's layers) served for the page to fetch. Unpacking is asynchronous for that.
+const BIG = 1 << 20;
+const pack = v => ArrayBuffer.isView(v) ? (v.byteLength > BIG
+		? {__typed: v.constructor.name, url: (url => (served.set(url, Buffer.from(v.buffer, v.byteOffset, v.byteLength)), url))(`/__array/${++servedArrays}`)}
+		: {__typed: v.constructor.name, data: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('base64')})
+	: Array.isArray(v) ? v.map(pack) : v && typeof v === 'object' && !(v instanceof Map) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, pack(x)])) : v;
+function unpack(v) {
+	const un = async v => v && v.__typed ? new globalThis[v.__typed](v.url ? await (await fetch(v.url)).arrayBuffer() : Uint8Array.from(atob(v.data), c => c.charCodeAt(0)).buffer)
+		: Array.isArray(v) ? Promise.all(v.map(un)) : v && typeof v === 'object' ? Object.fromEntries(await Promise.all(Object.entries(v).map(async ([k, x]) => [k, await un(x)]))) : v;
+	return un(v);
+}
+const unpackInPage = new Function('v', `return (${unpack})(v).then(m => window.postMessage(m, '*'));`);
 
 const pause = ms => new Promise(r => setTimeout(r, ms));
 
 // host(message, reply) answers what the page asks: reply(result) for a request, or nothing for a notice (the bitmap viewer's shaders
 // are answered here). problems(msg) is told of anything the page reports or throws. With `modules` (a bitmap page), the page is
-// those modules on window, and is ready when this returns.
-async function openPage({script, width = 400, height = 300, host = () => {}, problems = m => console.log(`   page: ${m}`), bitmap = false, modules, programs = false}) {
-	const server = await serve(script, width, height, bitmap || !!modules, modules, programs);
+// those modules on window, and is ready when this returns. `bodyStyle` is the 3D viewers' page's body's style (the settings a webview's
+// page has there, such as --cascade-glass). PAGEHOST_GPU=1 draws on the machine's GPU (Metal) instead of SwiftShader, for timings;
+// PAGEHOST_STACK=1 tells problems() where in the page an error was thrown.
+async function openPage({script, width = 400, height = 300, host = () => {}, problems = m => console.log(`   page: ${m}`), bitmap = false, modules, programs = false, bodyStyle, body, styles}) {
+	const server = await serve(script, width, height, bitmap || !!modules, modules, programs, bodyStyle, body, styles);
 	const shaders = bitmap || modules ? shaderFiles() : {};
-	const browser = await require('puppeteer-core').launch({executablePath: CHROME, headless: true, args: ['--enable-unsafe-swiftshader', '--enable-webgl', '--ignore-gpu-blocklist']});
+	const browser = await require('puppeteer-core').launch({executablePath: CHROME, headless: true, args: [process.env.PAGEHOST_GPU ? '--use-angle=metal' : '--enable-unsafe-swiftshader', '--enable-webgl', '--ignore-gpu-blocklist']});
 	const page = await browser.newPage();
 	await page.setViewport({width, height});
-	page.on('pageerror', e => problems(`page error: ${e.message}`));
+	page.on('pageerror', e => problems(`page error: ${process.env.PAGEHOST_STACK ? e.stack : e.message}`));
 	page.on('console', m => (m.type() === 'error' || m.type() === 'warn') && !m.text().includes('404') && problems(`page console: ${m.text()}`));
 	// (buffers the page sent come as {__buffer: base64})
 	const decode = v => v && v.__buffer !== undefined ? Buffer.from(v.__buffer, 'base64') : Array.isArray(v) ? v.map(decode) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decode(x)])) : v;
@@ -130,7 +143,7 @@ async function openPage({script, width = 400, height = 300, host = () => {}, pro
 		page,
 		send:		message => page.evaluate(unpackInPage, pack(message)),
 		// fn run in the page on args that may hold typed arrays (page.evaluate alone carries only JSON); what it gives back is JSON
-		evaluate:	(fn, ...args) => page.evaluate(`(${fn})(...(${unpack})(${JSON.stringify(pack(args))}))`),
+		evaluate:	(fn, ...args) => page.evaluate(`(${unpack})(${JSON.stringify(pack(args))}).then(args => (${fn})(...args))`),
 		// the picture as rgba, with a lookup by pixel; kept as name.png in MESHVIEW_SHOTS when that is set
 		shot:		async name => {
 			const png = await page.screenshot({type: 'png'});

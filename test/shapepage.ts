@@ -5,7 +5,7 @@ const {openPage, pause} = require('./pagehost');
 const {menu, strips} = require('./cascadehost');
 
 // Shape layers edited in place (shapeedit.ts over LayeredMode), in headless Chrome (npx tsc -b first, then
-// TS_NODE_TRANSPILE_ONLY=1 node -r <ts-node>/register test/shapepage.ts [file.psd], default /Volumes/Public/gradshape.psd): with a shape
+// TS_NODE_TRANSPILE_ONLY=1 node -r <ts-node>/register test/shapepage.ts [file.psd], default ~/gradshape.psd): with a shape
 // layer current the path editor is over the picture and the menu is its own (fill, tools, points) with the layers after it, not the
 // paint tools; a point dragged is one edit that changes the picture and the layer's path, and undoes; another layer chosen brings the
 // tools back.
@@ -16,7 +16,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 const W = 700, H = 500;
 
 (async () => {
-	const file = process.argv[2] ?? '/Volumes/Public/gradshape.psd';
+	const file = process.argv[2] ?? path.join(require('os').homedir(), 'gradshape.psd');
 	const psd = await bitmap.PSD.load(new Uint8Array(fs.readFileSync(file)));
 	const layers: any[] = [];
 	for (let i = 0, layer: bitmap.psd.PSDLayerImage | undefined; (layer = psd.getLayer(i)); i++) {
@@ -35,7 +35,7 @@ const W = 700, H = 500;
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any, reply: (r: unknown) => void) => {
 			if ('resultId' in m)
@@ -60,7 +60,7 @@ const W = 700, H = 500;
 	};
 	const sum = (r: any) => { let s = 0; for (let i = 0; i < r.data.length; i += 4) s += r.data[i] + r.data[i + 1] + r.data[i + 2]; return s; };
 
-	await send({command: 'load2d', image: {data: new Uint8Array(composite.pixels as Uint8Array), width: psd.width, height: psd.height}, layers});
+	await send({command: 'load', image: {data: new Uint8Array(composite.pixels as Uint8Array), width: psd.width, height: psd.height, layers}});
 	await pause(1000);
 
 	const shown = () => page.$eval('.pathedit-host', (e: HTMLElement) => e.style.display !== 'none').catch(() => false);
@@ -72,7 +72,17 @@ const W = 700, H = 500;
 	await page.keyboard.press('Escape');
 	await pause(200);
 	check(['tool', 'transform', 'edit', 'view', 'layer'].every(id => ids.includes(id)) && !ids.includes('paint') && !ids.includes('brush'), `its menu has the shape's tools and the layers, not the paint tools (${ids.join(' ')})`);
-	check(ids.includes('fx'), 'and the layer style, in an fx item');
+	// (the layer style is the layer's own, in its strip in Layer)
+	const styled = async (x: number, y: number) => {
+		const current = ((await strips(page, x, y, ['layer'])).at(-1) ?? []).find((id: string) => id.startsWith('layer-'));
+		await page.keyboard.press('Escape');
+		await pause(200);
+		const own = current ? (await strips(page, x, y, ['layer', current])).at(-1) ?? [] : [];
+		await page.keyboard.press('Escape');
+		await pause(200);
+		return own.includes('fx');
+	};
+	check(!ids.includes('fx') && await styled(at.x, at.y), 'the layer style is in the layer\'s own strip, not the first');
 
 	// a point dragged
 	const points = await page.$$eval('.pathedit-host svg .insp-pt', (es: Element[]) => es.map(e => { const b = e.getBoundingClientRect(); return {x: b.x + b.width / 2, y: b.y + b.height / 2}; }));
@@ -124,15 +134,24 @@ const W = 700, H = 500;
 	}
 
 	// the grid can be shown over the picture
-	// (which is the tools' canvas's, under the shape editor, as it is for any layer)
-	const gridPath = () => page.$eval('#overlay', (c: HTMLCanvasElement) => { const d = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; return n; });
+	// (which is the grid and guides' overlay's, under the shape editor, as it is for any layer)
+	const gridPath = () => page.$eval('#guides', (svg: Element) => svg.querySelectorAll('.insp-minor, .insp-major').length);
 	const gridBefore = await gridPath();
 	await menu(page, at.x, at.y, ['view', 'grid']);
 	await pause(300);
 	const gridAfter = await gridPath();
-	check(gridAfter > 0 && gridBefore <= 0, `the shape editor's view menu shows the grid, drawn on the tools' canvas (${gridBefore} then ${gridAfter})`);
+	check(gridAfter > 0 && gridBefore <= 0, `the shape editor's view menu shows the grid, drawn on the grid's overlay (${gridBefore} then ${gridAfter})`);
 	await page.keyboard.press('Escape');
 	await pause(200);
+	// a right click on the grid's top strip (the overlay's first strip) is the guides' menu, over the shape editor
+	const stripY = await page.$eval('#guides', (svg: Element) => {
+		const r = svg.querySelector('.insp-ruler')?.getBoundingClientRect();
+		return r ? r.top + 4 : -1;
+	});
+	const stripIds = (await strips(page, W / 2, stripY, []))[0] ?? [];
+	await page.keyboard.press('Escape');
+	await pause(200);
+	check(stripIds.includes('guide-here') && stripIds.includes('guides-show'), `on the grid's strip, the guides' menu (${stripIds.join(' ')})`);
 	// its fill can be put on or taken away, whichever it has now, and each undoes
 	const fillOn = async () => (await raw()).layers?.[top]?.blocks?.vstk?.descriptor?.items?.fillEnabled?.value !== false;
 	const hasFill = ids.includes('fill');
@@ -154,7 +173,7 @@ const W = 700, H = 500;
 	// the wheel zooms the picture's view, which the editor follows
 	const z0 = (await page.$$eval('.pathedit-host svg .insp-pt', (es: Element[]) => es.map(e => e.getBoundingClientRect().x)));
 	await page.mouse.move(W / 2, H / 2);
-	await page.mouse.wheel({deltaY: -200});
+	await page.mouse.wheel({deltaY: -40});		// (the picture's own step: 1.01 to the delta)
 	await pause(300);
 	const z1 = (await page.$$eval('.pathedit-host svg .insp-pt', (es: Element[]) => es.map(e => e.getBoundingClientRect().x)));
 	check(z0.length > 1 && Math.abs((z1[1] - z1[0]) / (z0[1] - z0[0])) > 1.05, `the wheel zooms in (${(z1[1] - z1[0]).toFixed(1)} from ${(z0[1] - z0[0]).toFixed(1)})`);
@@ -194,14 +213,13 @@ const W = 700, H = 500;
 		const tools = (await strips(page, W / 2, H / 2, []))[0] ?? [];
 		await page.keyboard.press('Escape');
 		check(tools.includes('paint') && tools.includes('select'), `and the menu is the paint tools' (${tools.join(' ')})`);
-		check(tools.includes('fx'), 'with the layer style, in an fx item');
 		// the grid turned on in the shape editor is on over the picture here too, and goes with this menu's toggle
-		const inked = () => page.$eval('#overlay', (c: HTMLCanvasElement) => { const d = c.getContext('2d')!.getImageData(0, 0, c.width, c.height).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; return n; });
+		const inked = () => page.$eval('#guides', (svg: Element) => svg.childElementCount);
 		await pause(300);
 		const views = (await strips(page, W / 2, H / 2, ['view'])).at(-1) ?? [];
 		await page.keyboard.press('Escape');
 		await pause(200);
-		check(views.includes('grid') && await inked() > 0, `the grid is shown with the paint tools, its toggle in View (${await inked()} pixels; ${views.join(' ')})`);
+		check(views.includes('grid') && await inked() > 0, `the grid is shown with the paint tools, its toggle in View (${await inked()} elements; ${views.join(' ')})`);
 		await menu(page, W / 2, H / 2, ['view', 'grid']);
 		await page.keyboard.press('Escape');		// (a toggle leaves the menu open)
 		await pause(300);

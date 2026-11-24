@@ -1,6 +1,7 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
+import * as os from 'os';
 
 import { BitmapViewerProvider, newBitmap } from './BitmapViewer';
 import { GgufViewerProvider } from './GgufViewer';
@@ -9,15 +10,27 @@ import { MeshViewerProvider } from './MeshViewer';
 import { FontViewerProvider } from './FontViewer';
 import { SvgViewerProvider, newSvg } from './SvgViewer';
 import { SCHEME, embedded } from './embedded';
-import type { MessageIn } from '../webview/bitmap';
-import type { GlyphAtlas } from '../webview/sdf';
-import { findFont } from './fonts';
+import type { MessageIn } from '../webview/bitmap/bitmap';
+import type { GlyphAtlas } from '../webview/sdfViewer';
+import { findFont, addFontSource, makeFileFonts, fontFilesIn, fontsChanged, setFontStore } from './fonts';
 import { bakeCharacters, DIGITS } from './glyphatlas';
 import { FileReader } from './filereader';
 import { load, Font } from '@isopodlabs/binary_fonts';
 
 // What `use`/`include`/surface()/import() read through, without blocking the extension host (see FileReader)
 export const files = new FileReader(() => vscode.workspace.getConfiguration('scad').get<string[]>('libraryPath') ?? []);
+
+const cascadeUsers = new Set<vscode.WebviewPanel>();
+export function cascadeOptions(webviewPanel: vscode.WebviewPanel) {
+	cascadeUsers.add(webviewPanel);
+	webviewPanel.onDidDispose(() => cascadeUsers.delete(webviewPanel));
+	const config	= vscode.workspace.getConfiguration('bitmaps');
+	return {
+		size:		Math.max(16, Math.min(96, config.get<number>('cascadeIconSize') ?? 32)),
+		magnify:	Math.max(1, Math.min(3, config.get<number>('cascadeMagnify') ?? 1.6)),
+		glass:		config.get<boolean>('cascadeGlass') ?? false,
+	};
+}
 
 //-----------------------------------------------------------------------------
 // the digits for the floor's axis labels
@@ -78,11 +91,50 @@ export async function readShader(assetPath: vscode.Uri) {
 
 
 const editViewer = () => activeViewer as {postMessage(message: MessageIn): unknown} | undefined;
-const editOps	= ['fill', 'clear', 'invert', 'flipHorizontal', 'flipVertical', 'rotateClockwise', 'rotateAnticlockwise', 'crop', 'selectAll', 'deselect', 'newLayer', 'deleteLayer', 'raiseLayer', 'lowerLayer'];
+const editOps	= ['fill', 'clear', 'invert', 'flipHorizontal', 'flipVertical', 'rotateClockwise', 'rotateAnticlockwise', 'crop', 'selectAll', 'deselect', 'newLayer', 'deleteLayer', 'raiseLayer', 'lowerLayer', 'mergeDown', 'mergeVisible', 'flattenImage'];
+
+//-----------------------------------------------------------------------------
+// fonts beyond the machine's
+//-----------------------------------------------------------------------------
+
+const FONT_GLOB = '**/*.{ttf,otf,ttc,otc,woff,woff2,TTF,OTF,TTC,OTC,WOFF,WOFF2}';
+
+// The fonts of the workspace and of the folders the settings name (a folder's path may start with ~, or be the workspace's), ahead of the
+// machine's; and the fonts and lists of families fetched from the network, kept in the extension's own storage.
+function fontSources(context: vscode.ExtensionContext) {
+	const folders = () => (vscode.workspace.getConfiguration('bitmaps').get<string[]>('fontFolders') ?? []).map(folder => {
+		folder = folder.replace(/^~(?=$|[/\\])/, os.homedir());
+		return path.isAbsolute(folder) ? folder : path.join(vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? os.homedir(), folder);
+	});
+	addFontSource(makeFileFonts('workspace', false, async () => [...new Set([
+		...(await vscode.workspace.findFiles(FONT_GLOB, '**/node_modules/**', 5000)).map(uri => uri.fsPath),
+		...await fontFilesIn(folders()),
+	])]));
+
+	const dir = vscode.Uri.joinPath(context.globalStorageUri, 'fonts').fsPath;
+	setFontStore({
+		get:	key => fs.promises.readFile(path.join(dir, key)).then(b => new Uint8Array(b.buffer, b.byteOffset, b.byteLength), () => undefined),
+		set:	async (key, bytes) => {
+			await fs.promises.mkdir(dir, {recursive: true});
+			await fs.promises.writeFile(path.join(dir, key), bytes);
+		},
+	});
+
+	const watcher = vscode.workspace.createFileSystemWatcher(FONT_GLOB);
+	context.subscriptions.push(
+		watcher, watcher.onDidCreate(fontsChanged), watcher.onDidDelete(fontsChanged), watcher.onDidChange(fontsChanged),
+		vscode.workspace.onDidChangeWorkspaceFolders(fontsChanged),
+		vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('bitmaps.fontFolders'))
+				fontsChanged();
+		}),
+	);
+}
 
 export function activate(context: vscode.ExtensionContext) {
+	fontSources(context);
+
 	new BitmapViewerProvider(context);
-	context.subscriptions.push(vscode.workspace.registerFileSystemProvider(SCHEME, embedded, {isCaseSensitive: true}));
 	new GgufViewerProvider(context);
 	new ScadViewerProvider(context);
 	new MeshViewerProvider(context);
@@ -90,6 +142,13 @@ export function activate(context: vscode.ExtensionContext) {
 	new SvgViewerProvider(context);
 
 	context.subscriptions.push(
+		vscode.workspace.registerFileSystemProvider(SCHEME, embedded, {isCaseSensitive: true}),
+
+		vscode.workspace.onDidChangeConfiguration(e => {
+			if (e.affectsConfiguration('bitmaps.cascadeIconSize') || e.affectsConfiguration('bitmaps.cascadeMagnify') || e.affectsConfiguration('bitmaps.cascadeGlass'))
+				cascadeUsers.forEach(panel => panel.webview.postMessage({command: 'cascadeOptions', ...cascadeOptions(panel)}));
+		}),
+
 		vscode.commands.registerCommand('scad.openMesh', (uri?: vscode.Uri) => {
 			if (!uri) {
 				const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;

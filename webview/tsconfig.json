@@ -16,5 +16,5 @@
 			]
 		}
 	},
-	"include": ["*.ts"]
+	"include": ["*.ts", "bitmap/bitmap.ts", "bitmap/bitmapSelection.ts", "common/gradientedit.ts", "bitmap/layers/layeradj.ts", "bitmap/layers/layerfx.ts", "bitmap/layers/layers.ts", "bitmap/modes.ts", "bitmap/paint.ts", "bitmap/layers/psdblocks.ts", "bitmap/raster.ts", "common/work.ts", "bitmap/layers/shapeedit.ts", "bitmap/sheetfan.ts", "bitmap/layers/textedit.ts", "fontEditor.ts", "common/cascade.ts", "common/colour.ts", "common/gizmo.ts", "common/glass.ts", "common/guides.ts", "common/history.ts", "common/navigate.ts", "common/opengl.ts", "svgEditor.ts", "common/svgsession.ts", "common/pathedit.ts", "common/transformbox.ts", "tensorViewer.ts", "bitmap/transform.ts", "bitmap/vectorise.ts", "bitmap/neural.ts", "common/fontsynth.ts", "common/orbit.ts", "common/pan.ts"]
 }

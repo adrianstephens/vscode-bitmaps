@@ -5,6 +5,7 @@ uniform float	u_size;
 uniform vec2	u_viewport;
 uniform float	u_scale;
 uniform vec2	u_offset;
+uniform int		u_layer;	// the face drawn on, which is outlined
 out vec4		fragColor;
 
 vec4 background(vec2 frag) {
@@ -70,6 +71,14 @@ void main() {
 			color = mix(color, discs, t);
 		}
 		fragColor = blend(fragColor, color);
-	}
 
+		// the face drawn on (as array2d.frag outlines the slice drawn on)
+		ivec2 cell	= ivec2(floor(texel / u_size));
+		vec2 local	= texel - vec2(cell) * u_size;
+		if (faces[cell.y * 4 + cell.x] == u_layer) {
+			vec2 inside = min(local, u_size - local) * u_scale;
+			if (min(inside.x, inside.y) < 1.5)
+				fragColor = mix(fragColor, vec4(0.35, 0.65, 1.0, 1.0), 0.8);
+		}
+	}
 }

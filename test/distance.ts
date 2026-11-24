@@ -3,7 +3,7 @@
 const {openPage} = require('./pagehost');
 
 (async () => {
-	const view = await openPage({modules: {R: 'raster.js'}});
+	const view = await openPage({modules: {R: 'bitmap/raster.js'}});
 	const out: string[] = await view.page.evaluate(() => {
 		const {R: {distanceTo, strokeAlpha}} = window as any;
 		const log: string[] = [];

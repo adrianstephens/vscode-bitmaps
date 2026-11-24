@@ -19,6 +19,8 @@
 .layer-tree div.select { display: flex; }
 .layer-tree .select:hover { background: var(--vscode-list-hoverBackground); }
 .layer-tree .select.cursor { color: var(--vscode-list-activeSelectionForeground); background: var(--vscode-list-activeSelectionBackground); }
+/* the others selected with it (Shift-click) */
+.layer-tree .select.also { background: var(--vscode-list-inactiveSelectionBackground); }
 .layer-tree .tree-value { opacity: 0.7; }
 .layer-tree .select.cursor .tree-value { opacity: 1; }
 

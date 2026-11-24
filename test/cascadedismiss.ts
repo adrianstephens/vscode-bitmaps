@@ -7,7 +7,7 @@ let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 (async () => {
-	const view = await openPage({modules: {n: 'navigate.js', c: 'cascade.js'}}), {page} = view;
+	const view = await openPage({modules: {n: 'common/navigate.js', c: 'common/cascade.js'}}), {page} = view;
 
 	await page.evaluate(() => {
 		const w = window as any, {Input, Place} = w.n, {Cascade, svgFace} = w.c;

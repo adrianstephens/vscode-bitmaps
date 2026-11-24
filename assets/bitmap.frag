@@ -1,6 +1,14 @@
 #version 300 es
 precision highp float;
 uniform sampler2D	u_texture;
+uniform bool		u_grey;		// the texture is of values (in red), seen through u_window: black at its x, white at its y
+uniform vec2		u_window;
+uniform bool		u_mapped;	// (values) tinted by u_colours, a colour map of one texel a unit from u_hu.x for u_hu.y units, where it colours
+uniform sampler2D	u_colours;
+uniform vec2		u_hu;
+uniform bool		u_linear;	// the colour is linear light (HDR, which may go beyond 1): shown sRGB, after these
+uniform float		u_exposure;	// stops brighter it is shown
+uniform int			u_tone;		// how colour beyond white comes in: 0 clipped, 1 Reinhard (by luminance), 2 ACES (Narkowicz's fit)
 uniform vec2		u_size;
 uniform vec2		u_viewport;
 uniform float		u_scale;
@@ -18,8 +26,31 @@ vec4 background(vec2 frag) {
 		: vec4(0.12, 0.12, 0.12, 1.0);
 }
 
+vec3 srgb(vec3 c) {
+	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
+}
+vec3 shown(vec3 c) {
+	if (!u_linear)
+		return c;
+	c = max(c * exp2(u_exposure), 0.0);
+	if (u_tone == 1)
+		c /= 1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722));
+	else if (u_tone == 2)
+		c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
+	return srgb(clamp(c, 0.0, 1.0));
+}
+
 vec4 sampleTex(vec2 uv) {
-	return texture(u_texture, (floor(uv) + 0.5) / u_size);
+	vec4 c = texture(u_texture, (floor(uv) + 0.5) / u_size);
+	if (!u_grey)
+		return vec4(shown(c.rgb), c.a);
+	float grey = clamp((c.r - u_window.x) / (u_window.y - u_window.x), 0.0, 1.0);
+	if (u_mapped) {
+		// (its colour at the window's grey: one slice of a map made for 3D, where many voxels add up, is too faint by its opacities)
+		vec4 mapped = texture(u_colours, vec2((c.r - u_hu.x + 0.5) / u_hu.y, 0.5));
+		return vec4(grey * (mapped.a > 0.0 ? mapped.rgb : vec3(1.0)), 1.0);
+	}
+	return vec4(vec3(grey), 1.0);
 }
 vec3 premultiply(vec4 c) {
 	return c.rgb * c.a;

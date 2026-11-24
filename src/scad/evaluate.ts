@@ -2099,7 +2099,7 @@ const builtin_modules: Record<string, (args: argGetter, frame: Frame) => Sdf> = 
 			// a ray or a cube can divide the field by there, where one bound for the whole would be that of its steepest corner.
 			if (slope === undefined) {
 				const flat = fn;
-				const map = new SlopeMap(xr.x, xr.y, yr.x, yr.y, (x, y) => flat.lipschitz(x, y, 0), (x, y) => -flat.value(x, y, 0));
+				const map = new SlopeMap(new float2.extent(float2(xr.x, yr.x), float2(xr.y, yr.y)), (x, y) => flat.lipschitz(x, y, 0), (x, y) => -flat.value(x, y, 0));
 				fn = compileField(f.definition, f.resolver, {kind: 'height', map});
 			}
 

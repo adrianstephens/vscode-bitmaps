@@ -1,5 +1,5 @@
 {
-    "taskviewer.showLaunches": true,
+    "taskviewer.showLaunches": false,
     "taskviewer.showAll": false,
     "js/ts.tsserver.watchOptions": {
         "watchFile": "useFsEvents",

@@ -18,7 +18,7 @@ const {openPage} = require('./pagehost');
 			return {data, width: w, height: h};
 		};
 
-		const {Selection} = await import('/out/webview/bitmapSelection.js');
+		const {Selection} = await import('/out/webview/bitmap/bitmapSelection.js');
 		const {float2} = await import('@isopodlabs/maths/vector');
 		const size = float2(30, 30);
 		const box = (l, t, r, b) => float2.extent.fromSize(float2(l, t), float2(r - l, b - t));

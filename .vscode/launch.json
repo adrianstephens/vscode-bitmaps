@@ -10,7 +10,7 @@
 			"name": "Web: Bitmap Editor",
 			"type": "chrome",
 			"request": "launch",
-			"url": "http://localhost:8000/web/bitmap.html",
+			"url": "http://localhost:8000/",
 			"webRoot": "${workspaceFolder}",
 			"preLaunchTask": "web: start"
 		},
@@ -39,6 +39,7 @@
 				"${workspaceFolder}/out/src/**/*.js",
 				"${workspaceFolder}/node_modules/@isopodlabs/*/dist/**/*.js"
 			],
+			"trace": true,
 			"sourceMaps": true,
 			"preLaunchTask": "npm: watch-link",
 			"windows": {
@@ -89,7 +90,7 @@
 				"${workspaceFolder}/out/src/**/*.js",
 			],
 			"sourceMaps": true,
-			"preLaunchTask": "npm: watch",
+			"preLaunchTask": "npm: watch-link",
 			"windows": {
 				"args": [
 					"--extensionDevelopmentPath=${workspaceFolder}",

@@ -18,7 +18,7 @@ const model = path.join(__dirname, '../../../packages/binary_ml/assistant/models
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: 700, height: 700, bitmap: true,
+		script: 'bitmap/bitmap.js', width: 700, height: 700, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any, reply: (r: any) => void) => {
 			if ('resultId' in m)
@@ -48,7 +48,7 @@ const model = path.join(__dirname, '../../../packages/binary_ml/assistant/models
 
 	// white, under a red square from (30, 25) to (70, 55), which a mask shows the left half of
 	const mask = {left: 30, top: 25, width: 20, height: 30, default: 0, disabled: false, inverted: false, data: new Uint8ClampedArray(20 * 30).fill(255)};
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask})]}});
 	await pause(700);
 	let r = await raw();
 	check(r.width === 100 && r.height === 80, `the picture is 100 x 80 (${r.width} x ${r.height})`);
@@ -87,7 +87,7 @@ const model = path.join(__dirname, '../../../packages/binary_ml/assistant/models
 	mark.set([0, 0, 255, 255], 0);
 	const marked = {name: 'square', left: 30, top: 25, width: 40, height: 30, opacity: 1, visible: true, blend: 'norm', data: mark};
 	const load = async () => {
-		await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), marked]});
+		await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), marked]}});
 		await pause(500);
 		r = await raw();
 	};
@@ -121,7 +121,7 @@ const model = path.join(__dirname, '../../../packages/binary_ml/assistant/models
 
 	await load();
 	await page.evaluate(`(async () => {
-		const {mode} = await import('/out/webview/modes.js'), {Selection} = await import('/out/webview/bitmapSelection.js'), {float2} = await import('@isopodlabs/maths/vector');
+		const {mode} = await import('/out/webview/bitmap/modes.js'), {Selection} = await import('/out/webview/bitmap/bitmapSelection.js'), {float2} = await import('@isopodlabs/maths/vector');
 		mode.select(new Selection(new float2.extent(float2(20, 15), float2(60, 45))), 'Select');
 	})()`);
 	await items.run(page, 'crop'); await pause(300); r = await raw();

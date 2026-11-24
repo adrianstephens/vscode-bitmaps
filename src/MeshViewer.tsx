@@ -6,9 +6,9 @@ import * as path from 'path';
 import * as fs from 'fs';
 import * as bin from '@isopodlabs/binary';
 import { STL, type Model } from '@isopodlabs/binary_meshes';
-import { buildIndex } from './fonts';
+import { localFonts } from './fonts';
 import { MeshModel, renderData } from './meshmodel';
-import type { MessageIn, MessageOut } from '../webview/mesh';
+import type { MessageIn, MessageOut } from '../webview/meshEditor';
 
 import { setActiveViewer, readShader, digitAtlas } from './extension';
 import { webviewPage } from './BitmapViewer';
@@ -95,7 +95,7 @@ class MeshViewer extends webview.Panel<MessageOut, MessageIn> {
 		super(webviewPanel, assets);
 
 		webviewPanel.webview.options = {enableScripts: true, localResourceRoots: assets.localRoots()};
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/mesh.js', `Mesh · ${path.basename(document.uri.fsPath)}`, [
+		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/meshEditor.js', `Mesh · ${path.basename(document.uri.fsPath)}`, [
 			<div id="main">
 				<canvas id="viewport" />
 				<div id="scad-tooltip" class="hidden" />
@@ -114,34 +114,56 @@ class MeshViewer extends webview.Panel<MessageOut, MessageIn> {
 		this.postMessage({command: 'model', ...await renderData(this.document.meshes.model!, this.document.ext)});
 	}
 
+	// A drag makes a result after result, which are one change: it is made an undo step once the results stop coming, from the
+	// tolerance it began at to the one it reached.
+	private simplifying?: {from: number, to: number, timer: ReturnType<typeof setTimeout>};
+	private simplified(from: number, to: number) {
+		const s = this.simplifying;
+		if (s)
+			clearTimeout(s.timer);
+		const begin = s?.from ?? from;
+		const timer = setTimeout(() => {
+			this.simplifying = undefined;
+			if (begin !== to)
+				this.changed('Simplify', () => this.setTolerance(begin), () => this.setTolerance(to));
+		}, 1000);
+		this.simplifying = {from: begin, to, timer};
+	}
+
 	// the tolerance set from outside the page (undo, redo, revert)
 	setTolerance(maxError: number) {
 		this.document.meshes.tolerance = maxError;
 		this.postMessage({command: 'tolerance', maxError});
 	}
 
-	async command(message: MessageOut) {
+	async command(message: MessageOut, cancelled?: () => boolean) {
 		switch (message.command) {
 			case 'getShaders': {
+				if (message.type === 'glass')
+					return {vert: await readShader(this.localUri('assets/glass.vert')), frag: await readShader(this.localUri('assets/glass.frag'))};
 				const floor = await readShader(this.localUri('assets/floor.frag'));
 				return {
 					vert:		await readShader(this.localUri('assets/mesh.vert')),
 					frag:		await readShader(this.localUri('assets/mesh.frag')),
+					beadVert:	await readShader(this.localUri('assets/bead.vert')),
+					beadFrag:	await readShader(this.localUri('assets/bead.frag')),
 					floorVert:	await readShader(this.localUri('assets/sdf.vert')),
 					floorFrag:	(await readShader(this.localUri('assets/meshfloor.frag'))).replace('//@floor', floor),
 				};
 			}
+			
 			case 'getGlyphs':
 				return digitAtlas();
+
 			case 'simplify': {
 				const meshes0 = this.document.meshes;
 				const model = meshes0.model;
 				// given up if the file is read again meanwhile
-				const meshes = await meshes0.simplify(message.maxError, () => meshes0.model !== model);
+				const meshes = await meshes0.simplify(message.maxError, () => meshes0.model !== model || !!cancelled?.());
 				const before = meshes0.tolerance, after = message.maxError;
-				if (model && meshes0.model === model && before !== after) {
+				if (model && meshes0.model === model && !cancelled?.() && before !== after) {
 					meshes0.tolerance = after;
-					this.changed('Simplify', () => this.setTolerance(before), () => this.setTolerance(after));
+					this.simplified(before, after);
 				}
 				return meshes;
 			}
@@ -216,7 +238,7 @@ export class MeshViewerProvider implements vscode.CustomEditorProvider<MeshDocum
 
 	async resolveCustomEditor(document: MeshDocument, webviewPanel: vscode.WebviewPanel) {
 		// the floor's numbers are drawn in a font found among those installed
-		await buildIndex();
+		await localFonts();
 		const editor = new MeshViewer(webviewPanel, this.assets, document, (label, undo, redo) => this.changeEmitter.fire({
 			document, label, undo, redo
 		}));

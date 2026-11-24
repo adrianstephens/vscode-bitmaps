@@ -1,4 +1,4 @@
-// The SVG editor's page in headless Chrome: the compiled out/webview/svg.js, sent what SvgViewer would send it (the text, and
+// The SVG editor's page in headless Chrome: the compiled out/webview/svg/svg.js, sent what SvgViewer would send it (the text, and
 // shapes read into points by its shapePoints), checked for what is drawn and left out of it, selecting, moving points and
 // whole elements, fill and gradients, and the structural edits. The text it sends back after each edit is parsed to check it.
 //   SVGVIEW_SHOT=x.png   keeps a picture of the end; SVGVIEW_SHOTS=dir keeps pictures of the stages
@@ -37,7 +37,7 @@ const SAMPLE = fs.readFileSync(path.join(__dirname, 'svgfiles', 'sample.svg'), '
 				<div id="svg-body"><div id="svg-side"><div id="svg-tree" class="layer-tree"></div><div id="svg-props" class="layer-props"></div></div><div id="svg-splitter" class="splitter"></div>
 				<div id="svg-main"><div id="insp-view"></div></div></div>
 				<pre id="scad-error" class="hidden"></pre>
-				<script type="module" src="/out/webview/svg.js"></script></body></html>`);
+				<script type="module" src="/out/webview/svgEditor.js"></script></body></html>`);
 			return;
 		}
 		const f = path.join(ROOT, url);
@@ -549,6 +549,30 @@ const SAMPLE = fs.readFileSync(path.join(__dirname, 'svgfiles', 'sample.svg'), '
 		await page.keyboard.press('Enter');
 		await pause(400);
 		check(edits.at(-1) === 'Simplify' && await pts() < all / 2, `Enter keeps it as one edit: ${edits.at(-1)}, ${await pts()} points`);
+	}
+
+	//--- the right button drags the view (the editor's own stack has the view's navigation under it), and a right click that has not moved is the menu
+	{
+		const where = async () => page.$eval('.svg-doc path, .svg-doc rect, .svg-doc circle', e => { const r = e.getBoundingClientRect(); return {x: r.x, y: r.y}; });
+		const view = await page.$eval('#insp-view', e => { const r = e.getBoundingClientRect(); return {x: r.right - 70, y: r.bottom - 70}; });
+		const open = () => page.$$eval('.cascade:not(.hidden)', c => c.length);
+		await page.keyboard.press('Escape');
+		await pause(200);
+		const was = await where(), editsBefore = edits.length;
+		await page.mouse.move(view.x, view.y);
+		await page.mouse.down({button: 'right'});
+		await page.mouse.move(view.x - 40, view.y - 25, {steps: 6});
+		await page.mouse.up({button: 'right'});
+		await pause(300);
+		const now = await where();
+		check(Math.abs(now.x - was.x + 40) < 2 && Math.abs(now.y - was.y + 25) < 2, `a right drag moves the view: ${was.x},${was.y} to ${now.x},${now.y}`);
+		check(await open() === 0, 'a right drag does not open the menu');
+		check(edits.length === editsBefore, 'a right drag is not an edit');
+		await page.mouse.click(view.x, view.y, {button: 'right'});
+		await pause(400);
+		check(await open() > 0, 'a right click that has not moved opens the menu');
+		await page.keyboard.press('Escape');
+		await pause(200);
 	}
 
 	if (process.env.SVGVIEW_SHOT)

@@ -20,7 +20,7 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	for (const [name, file] of Object.entries(files))
 		serveFile(`/${name}`, path.join(models, file));
 	const view = await openPage({
-		script: 'bitmap.js', width: 700, height: 500, bitmap: true, programs: true,
+		script: 'bitmap/bitmap.js', width: 700, height: 500, bitmap: true, programs: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail')) problems.push(m); },
 		host: (m: any) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -36,12 +36,13 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	await browser.defaultBrowserContext().overridePermissions(new URL(page.url()).origin, ['clipboard-read', 'clipboard-write', 'clipboard-sanitized-write']);
 	await page.bringToFront();
 	// the custom styles' items, and the one taken last
-	const customs = async () => (await items.ids(page, ['filters', 'style'])).filter(id => id.startsWith('custom:'));
+	// (by their places in the strip, as they all have the caption of the picture they were taken from)
+	const customs = async () => (await items.captions(page, ['Filters', 'Style'])).flatMap((c, i) => /^(mosaic|candy|rain-princess|udnie|pointilism|Custom style)/.test(c) ? [] : [i]);
 	const taken = async () => {
 		const before = await customs();
-		await items.choose(page, ['filters', 'style', 'addStyle']);
+		await items.choose(page, ['Filters', 'Style', 'Custom style']);
 		await waitFor(async () => (await customs()).length > before.length, 50);
-		return (await customs()).find(id => !before.includes(id));
+		return (await customs()).find(i => !before.includes(i));
 	};
 	let rid = 100;
 	const raw = async () => {
@@ -68,7 +69,7 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	for (let y = 0; y < h; y++)
 		for (let x = 0; x < w; x++)
 			pic.set([90 + x * 0.3 + 20 * Math.sin(y / 15), 120 + y * 0.3, 90 + 25 * Math.cos(x / 20), 255], (y * w + x) * 4);
-	await send({command: 'load2d', image: {data: pic, width: w, height: h}});
+	await send({command: 'load', image: {data: pic, width: w, height: h}});
 	await pause(500);
 	await page.keyboard.press('Escape');
 	const original = await shownPixels(w, h);
@@ -87,8 +88,23 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 
 	// taken from the clipboard, it is an item of its own
 	const id = await taken();
-	check(!!id, `a style taken from the clipboard is an item of the styles (${id})`);
-	check((await items.faces(page, ['filters', 'style'])).some(f => f.includes('<img src="data:image/png')), 'its icon is a small copy of the picture');
+	check(id !== undefined, `a style taken from the clipboard is an item of the styles (${id})`);
+	const icon = (await items.faces(page, ['Filters', 'Style'])).find(f => f.includes('<img src="data:image/png'));
+	check(!!icon, 'its icon is a small copy of the picture');
+	// (the whole picture made 40 across, so a row of it crosses the stripes about 13 times, where a corner of it at full size would cross them 3 times)
+	const crossings = !icon ? undefined : await page.evaluate(`(async () => {
+		const img = new Image();
+		img.src = ${JSON.stringify(/src="([^"]*)"/.exec(icon)![1])};
+		await img.decode();
+		const g = new OffscreenCanvas(img.width, img.height).getContext('2d');
+		g.drawImage(img, 0, 0);
+		const row = g.getImageData(0, img.height >> 1, img.width, 1).data;
+		let n = 0;
+		for (let x = 1; x < img.width; x++)
+			n += (row[x * 4] > row[x * 4 + 2]) !== (row[x * 4 - 4] > row[x * 4 - 2]) ? 1 : 0;
+		return [img.width, img.height, n];
+	})()` as any) as number[] | undefined;
+	check(!!crossings && crossings[0] === 40 && crossings[1] === 40 && crossings[2] >= 10, `the icon is all of the picture, made small (${crossings?.join(' x ').replace(/ x (\d+)$/, ', $1 stripe edges')})`);
 
 	// what the busy indication over the picture says, each time it changes ('on Styling 40%', 'off ...')
 	const watchBusy = () => page.evaluate(`window.busySeen = []; new MutationObserver(() => {
@@ -102,7 +118,7 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	// pointed at, the picture is shown in it: its colours go towards the stripes' red and blue
 	await watchBusy();
 	const t0 = Date.now();
-	await items.hover(page, ['filters', 'style', id!], true);
+	await items.hover(page, ['Filters', 'Style', id!], true);
 	let shown = original;
 	await waitFor(async () => { shown = await shownPixels(w, h); return mean(shown).some((v, c) => Math.abs(v - mean(original)[c]) > 10); });
 	const m0 = mean(original), m1 = mean(shown);
@@ -115,12 +131,12 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	check(percents.length >= 3 && percents.every((p, i) => !i || p >= percents[i - 1]) && percents.at(-1)! >= 90, `with how far it has got, as the GPU gets on (${percents.join(' ')})`);
 
 	// the scale: smaller is finer, larger is bolder
-	await items.hover(page, ['filters', 'style', id!], false);
+	await items.hover(page, ['Filters', 'Style', id!], false);
 	const at = async (n: number) => {
-		await items.hover(page, ['filters', 'style', id!, `${n}%`], true);
+		await items.hover(page, ['Filters', 'Style', id!, `as big as at ${n}%`], true);
 		let p = original;
 		await waitFor(async () => { p = await shownPixels(w, h); return detail(p, w) !== detail(original, w) && mean(p).some((v, c) => Math.abs(v - m0[c]) > 10); });
-		await items.hover(page, ['filters', 'style', id!, `${n}%`], false);
+		await items.hover(page, ['Filters', 'Style', id!, `as big as at ${n}%`], false);
 		await pause(200);
 		return p;
 	};
@@ -133,7 +149,7 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	check(detail(fine, w) > detail(bold, w), 'the smaller scale is the finer');
 
 	// chosen: one edit, undone in one
-	await items.choose(page, ['filters', 'style', id!]);
+	await items.choose(page, ['Filters', 'Style', id!]);
 	await waitFor(async () => edits.at(-1) === 'Style');
 	check(edits.at(-1) === 'Style', `applied as an edit called Style (${edits.at(-1)})`);
 	await send({command: 'undo'});
@@ -144,16 +160,16 @@ const files: Record<string, string> = {'adain-vgg': 'vgg_normalised.pth', 'adain
 	// a layer copied (all of it, without a selection) and taken as a style
 	const filled = (lw: number, lh: number, f: (x: number, y: number) => number[]) => { const d = new Uint8ClampedArray(lw * lh * 4); for (let y = 0; y < lh; y++) for (let x = 0; x < lw; x++) d.set(f(x, y), (y * lw + x) * 4); return d; };
 	const layer = (name: string, data: Uint8ClampedArray) => ({name, left: 0, top: 0, width: w, height: h, opacity: 1, visible: true, blend: 'norm', data});
-	await send({command: 'load2d', image: {data: pic, width: w, height: h}, layers: [
+	await send({command: 'load', image: {data: pic, width: w, height: h, layers: [
 		layer('dots', filled(w, h, (x, y) => (x % 16 < 6 && y % 16 < 6) ? [250, 210, 20, 255] : [20, 20, 60, 255])),
 		layer('picture', pic),
-	]});
+	]}});
 	await pause(700);
-	await items.choose(page, ['layer', 'layer-0']);
+	await items.choose(page, ['Layer', 'dots']);
 	await page.evaluate(`document.dispatchEvent(new ClipboardEvent('copy', {bubbles: true, cancelable: true}))` as any);
 	await pause(300);
 	const second = await taken();
-	check(!!second && second !== id, `taken, it is a style of its own (${second})`);
+	check(second !== undefined && second !== id, `taken, it is a style of its own (${second})`);
 
 	check(problems.length === 0, `nothing is reported ${problems.join('; ')}`);
 	console.log(bad ? `${bad} failed` : 'all ok');

@@ -35,7 +35,7 @@ const SAMPLE = fs.readFileSync(path.join(__dirname, 'svgfiles', 'sample.svg'), '
 				<div id="svg-body"><div id="svg-side"><div id="svg-tree" class="layer-tree"></div><div id="svg-props" class="layer-props"></div></div><div id="svg-splitter" class="splitter"></div>
 				<div id="svg-main"><div id="insp-view"></div></div></div>
 				<pre id="scad-error" class="hidden"></pre>
-				<script type="module" src="/out/webview/svg.js"></script></body></html>`);
+				<script type="module" src="/out/webview/svgEditor.js"></script></body></html>`);
 			return;
 		}
 		const f = path.join(ROOT, url);

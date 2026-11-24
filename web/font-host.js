@@ -1,8 +1,8 @@
-// Stands in for the extension on a plain web page, for the font viewer (see host.js): a font opened by picker, drop, paste or ?src=url
+// Stands in for the extension on a plain web page, for the font viewer (see bitmap-host.js): a font opened by picker, drop, paste or ?src=url
 // is held by a FontModel (src/fontmodel.ts, the model the extension's FontDocument is built on), and the page is given what it asks of it
 // by src/fontmodel.ts, as it is by the extension. Edits are kept as steps for undo and redo (Ctrl+Z, Ctrl+Shift+Z), and Ctrl+S downloads the
 // font in the format of its name. Opening a glyph's bitmap in the bitmap editor is not available on the web yet.
-import {send, download, installHost, openers, shapePoints, takeHandoff} from './common.js';
+import {send, download, installHost, openers, shapePoints, takeHandoff, saveControls} from './common.js';
 
 const {FontModel, fontInfo, clean, glyphMarkup, glyphDetail, children} = await import('../out/web/fontmodel.js');
 const status = document.getElementById('web-status');
@@ -19,7 +19,7 @@ class WebFont extends FontModel {
 		if (change.kind === 'reload')
 			show();
 		else
-			send({command: 'glyphChanged', id: change.id, own: change.own});
+			send({command: 'glyphChanged', id: change.id, own: change.own, advance: change.advance});
 	}
 }
 
@@ -78,13 +78,22 @@ async function command(message) {
 		case 'getTable':
 			return children(model.fonts[face], message.path);
 		case 'editGlyph':
-			try { model.edit(message.id, message.points, message.label, message.continues); } catch (error) { refused(error); }
+			try { model.edit(message.id, message.points, message.label, message.continues, message.stems); } catch (error) { refused(error); }
+			break;
+		case 'editZones':
+			try { model.editZones(message.id, message.zones, message.label, message.continues); } catch (error) { refused(error); }
+			break;
+		case 'editSpacing':
+			try {
+				if (message.id < 0) model.editTracking(message.advance ?? 0);
+				else model.editSpacing(message.id, message.advance, message.bearing, message.label, message.continues);
+			} catch (error) { refused(error); }
 			break;
 		case 'editGlyphSvg':
 			try { model.editSvg(message.id, message.text, message.label, message.continues); } catch (error) { refused(error); }
 			break;
 		case 'convertFont':
-			if (confirm('Edit this font?\n\nIts CFF outlines are converted to TrueType (quadratic) outlines, and hinting is lost. Saving writes the TrueType font. The conversion can be undone until then.'))
+			if (confirm('Convert this font to TrueType outlines?\n\nIts CFF outlines are converted to TrueType (quadratic) outlines, and its stem hints and alignment zones are lost. Saving writes the TrueType font. The conversion can be undone until then.'))
 				await model.convert().catch(refused);
 			break;
 		case 'editGlyphBitmap':
@@ -102,17 +111,24 @@ async function command(message) {
 
 installHost(command);
 
+async function save() {
+	if (!model)
+		return;
+	try {
+		download(new Blob([await model.encode(model.name)]), model.name);
+	} catch (error) {
+		refused(error);
+	}
+}
+saveControls(save);
+
 addEventListener('keydown', async e => {
 	if (!model || !(e.metaKey || e.ctrlKey) || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')
 		return;
 	const key = e.key.toLowerCase();
 	if (key === 's') {
 		e.preventDefault();
-		try {
-			download(new Blob([await model.encode(model.name)]), model.name);
-		} catch (error) {
-			refused(error);
-		}
+		save();
 	} else if (key === 'z' && !e.shiftKey) {
 		e.preventDefault();
 		const step = done.pop();
@@ -130,4 +146,4 @@ addEventListener('keydown', async e => {
 	}
 });
 
-await import('../out/webview/font.js');
+await import('../out/webview/fontEditor.js');

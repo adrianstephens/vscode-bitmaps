@@ -5,7 +5,7 @@ import * as bitmap from '@isopodlabs/binary_bitmaps';
 
 // The layer styles of gradshape.psd's top layer (a gradient overlay and a stroke, on a shape that has only a stroke of its own), made in
 // Chrome and put over the layer's own pixels, and compared with the picture the file keeps of all the layers.
-const file = process.argv[2];
+const file = process.argv[2] ?? path.join(require('os').homedir(), 'gradshape.psd');		// (then the layer's index, by default the top one)
 const ROOT = path.join(__dirname, '..');
 const {openPage} = require('./pagehost');
 
@@ -14,12 +14,15 @@ const plain = (v: unknown) => JSON.parse(JSON.stringify(v, (k, x) => k === '_' ?
 
 (async () => {
 	const psd = await bitmap.PSD.load(new Uint8Array(fs.readFileSync(file)));
-	const view = await openPage({modules: {fx: 'layerfx.js'}}), {page} = view;
+	const view = await openPage({modules: {fx: 'bitmap/layers/layerfx.js'}}), {page} = view;
 	await page.evaluate(() => { const c = document.createElement('canvas'); c.id = 'c'; c.width = c.height = 64; document.body.appendChild(c); });
 
 	const W = psd.width, H = psd.height;
 	const composite = (await psd.getPixels({plane: 'RGBA'})).pixels as Uint8Array;
-	const index = Number(process.argv[3] ?? 3);
+	let count = 0;
+	while (psd.getLayer(count))
+		count++;
+	const index = Number(process.argv[3] ?? count - 1);
 	const layer = psd.getLayer(index)!;
 	const raster = (await layer.getPixels({plane: 'RGBA'})).pixels as Uint8Array;
 	const timing: number[] = await page.evaluate((blocks: unknown, w: number, h: number) => {

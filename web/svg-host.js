@@ -1,7 +1,7 @@
-// Stands in for the extension on a plain web page, for the SVG editor (see host.js): the drawing is opened by picker, drop, paste or
+// Stands in for the extension on a plain web page, for the SVG editor (see bitmap-host.js): the drawing is opened by picker, drop, paste or
 // ?src=url, edits are kept as the text the page sends back (which is what undo and redo go back through, as VS Code does for the
 // extension), and Ctrl/Cmd+S downloads it.
-import {send, download, installHost, openers, shapePoints, takeHandoff} from './common.js';
+import {send, download, installHost, openers, shapePoints, takeHandoff, saveControls} from './common.js';
 
 let current = 'drawing.svg';
 let text = '';
@@ -80,14 +80,16 @@ async function command(message) {
 
 installHost(command);
 
+const save = () => { if (text) download(new Blob([text], {type: 'image/svg+xml'}), current); };
+saveControls(save);
+
 addEventListener('keydown', e => {
 	if (!(e.metaKey || e.ctrlKey) || e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT')
 		return;
 	const key = e.key.toLowerCase();
 	if (key === 's') {
 		e.preventDefault();
-		if (text)
-			download(new Blob([text], {type: 'image/svg+xml'}), current);
+		save();
 	} else if (key === 'z' && !e.shiftKey) {
 		e.preventDefault();
 		step(done, undone, 'before');
@@ -97,4 +99,4 @@ addEventListener('keydown', e => {
 	}
 });
 
-await import('../out/webview/svg.js');
+await import('../out/webview/svgEditor.js');

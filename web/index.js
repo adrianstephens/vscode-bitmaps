@@ -1,27 +1,29 @@
 // The start page: a file dropped, pasted or chosen here is handed to the editor page for its type.
 import {openers, handOff} from './common.js';
 
-// the editor of each kind of file, by extension; `page` is missing for an editor that has no web page yet
-const editors = [
-	{name: 'Bitmap editor',	page: 'bitmap.html',	extensions: 'png jpg jpeg gif webp bmp dds psd tga tif tiff'},
-	{name: 'SVG editor',	page: 'svg.html',		extensions: 'svg'},
-	{name: 'Font viewer',	page: 'font.html',		extensions: 'ttf otf woff woff2 ttc otc'},
-	{name: 'Mesh viewer',	page: 'mesh.html',		extensions: 'stl obj ply glb gltf 3mf off amf dxf dwg'},
-	{name: 'SCAD viewer',	page: 'scad.html',		extensions: 'scad'},
-];
+// the web page of each editor (by its custom editor's viewType in package.json); `page` is missing for an editor that has no web page yet.
+// The file names each one opens are that editor's selectors in package.json, the same list the extension uses
+const pages = {'bitmap.viewer': 'bitmap.html', 'svg.viewer': 'svg.html', 'font.viewer': 'font.html', 'mesh.viewer': 'mesh.html', 'scad.viewer': 'scad.html'};
+const editors = (await (await fetch('../package.json')).json()).contributes.customEditors.map(e => ({
+	name:		e.displayName,
+	page:		pages[e.viewType],
+	patterns:	e.selector.map(s => s.filenamePattern.toLowerCase()),
+}));
+// a pattern is '*.ext' or a whole name (DICOMDIR)
+const matches = (pattern, name) => pattern.startsWith('*') ? name.endsWith(pattern.slice(1)) : name === pattern;
 const editorFor = name => {
-	const ext = name.slice(name.lastIndexOf('.') + 1).toLowerCase();
-	return editors.find(e => e.extensions.split(' ').includes(ext));
+	name = name.toLowerCase();
+	return editors.find(e => e.patterns.some(p => matches(p, name)));
 };
 
-document.getElementById('types').textContent = editors.filter(e => e.page).map(e => `${e.name}: ${e.extensions.replace(/ /g, ', ')}`).join('   ·   ');
+document.getElementById('types').textContent = editors.filter(e => e.page).map(e => `${e.name}: ${e.patterns.map(p => p.replace(/^\*\./, '')).join(', ')}`).join('   ·   ');
 
-const welcome = openers('Drop a file here, paste one, or', 'Open file…', '', async file => {
+const welcome = openers('Drop a file here, paste one, or', 'Open file…', '', async (file, files) => {
 	const editor = editorFor(file.name);
 	if (!editor)
 		return welcome.message(`${file.name}: not a type any editor here opens`);
 	if (!editor.page)
 		return welcome.message(`${file.name}: the ${editor.name.toLowerCase()} is not available on the web yet`);
-	await handOff(file);
+	await handOff(file, files);
 	location.href = `./${editor.page}?handoff`;
 }, file => !!editorFor(file.name) || file.type.startsWith('image/'));

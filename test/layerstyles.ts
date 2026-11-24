@@ -7,7 +7,7 @@ const ROOT = path.join(__dirname, '..');
 const {openPage} = require('./pagehost');
 
 (async () => {
-	const view = await openPage({modules: {gl: 'opengl.js', fx: 'layerfx.js', R: 'raster.js', V: '@isopodlabs/maths/vector'}}), {page} = view;
+	const view = await openPage({modules: {gl: 'common/opengl.js', fx: 'bitmap/layers/layerfx.js', R: 'bitmap/raster.js', V: '@isopodlabs/maths/vector'}}), {page} = view;
 	await page.evaluate(() => { const c = document.createElement('canvas'); c.id = 'c'; c.width = c.height = 64; document.body.appendChild(c); });
 
 	const code = {vert: fs.readFileSync(path.join(ROOT, 'assets/bitmap.vert'), 'utf8'), frag: fs.readFileSync(path.join(ROOT, 'assets/effect.frag'), 'utf8')};

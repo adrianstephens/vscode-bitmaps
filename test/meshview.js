@@ -1,4 +1,4 @@
-// The mesh viewer's page for real, in headless Chrome: the compiled out/webview/mesh.js, sent what the extension would
+// The mesh viewer's page for real, in headless Chrome: the compiled out/webview/meshEditor.js, sent what the extension would
 // send it (renderData over models read by @isopodlabs/binary_meshes), and the picture it draws checked pixel by pixel --
 // colours, textures the right way up, instances, the floor -- its picker asked what is where, and its camera moved.
 //   MESHVIEW_FILES=a.stl:b.3mf...  draws those files instead, reporting how long each took
@@ -6,12 +6,12 @@
 const fs = require('fs');
 const path = require('path');
 const zlib = require('zlib');
-// (renderData is the mesh viewer's, which needs vscode only to be loaded: anything stands in for it)
+// (renderData is the mesh model's, src/meshmodel.ts; vscode, where something it loads asks for it, is only stood in for)
 const Module = require('module');
 const loadModule = Module._load;
 const anything = new Proxy(function () {}, {get: (_, k) => k === '__esModule' ? true : anything, apply: () => anything, construct: () => anything});
 Module._load = function (request, ...rest) { return request === 'vscode' ? anything : loadModule.call(this, request, ...rest); };
-const { renderData } = require('../out/src/MeshViewer.js');
+const { renderData } = require('../out/src/meshmodel.js');
 const meshes = require('@isopodlabs/binary_meshes');
 const { openPage, asset, pause } = require('./pagehost.js');
 
@@ -47,9 +47,9 @@ function png2x2() {
 	let ready;
 	const readyPromise = new Promise(r => ready = r);
 	// the extension's side: the shaders assembled as MeshViewer's getShaders does
-	const view = await openPage({script: 'mesh.js', width: W, height: H, problems: m => check(false, m), host: (m, reply) => {
+	const view = await openPage({script: 'meshEditor.js', width: W, height: H, problems: m => check(false, m), host: (m, reply) => {
 		if (m.command === 'getShaders')
-			return reply({vert: asset('mesh.vert'), frag: asset('mesh.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag').replace('//@floor', asset('floor.frag'))});
+			return reply({vert: asset('mesh.vert'), frag: asset('mesh.frag'), beadVert: asset('bead.vert'), beadFrag: asset('bead.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag').replace('//@floor', asset('floor.frag'))});
 		if (m.command === 'getGlyphs')
 			return reply(undefined);
 		if (m.command === 'ready')
@@ -74,7 +74,7 @@ function png2x2() {
 			const model = await meshes.formatOf(ext).read(new Uint8Array(fs.readFileSync(file)), {file: n => fs.existsSync(path.resolve(dir, n)) ? new Uint8Array(fs.readFileSync(path.resolve(dir, n))) : undefined});
 			const t1 = Date.now();
 			const {message, info} = await show(model, ext, path.basename(file), true);
-			const bytes = message.meshes.reduce((n, m) => n + [m.positions, m.colors, m.faces, m.normals, m.uvs, m.lines].reduce((k, a) => k + (a?.byteLength ?? 0), 0), 0);
+			const bytes = message.meshes.reduce((n, m) => n + [m.positions, m.colors, m.faces, m.normals, m.uvs, m.lines, m.beads?.ends, m.beads?.sizes, m.beads?.colors].reduce((k, a) => k + (a?.byteLength ?? 0), 0), 0);
 			console.log(`${path.basename(file)}: read ${t1 - t0} ms, prepared and drawn ${Date.now() - t1} ms, ${(bytes / 1e6).toFixed(1)} MB sent; ${info}`);
 		}
 		if (process.env.MESHVIEW_FILES)
@@ -162,6 +162,22 @@ function png2x2() {
 			}));
 			check(greenIn(0, width / 2) && greenIn(width / 2, width), 'both inserts should be drawn');
 			console.log(`DXF: ${info}`);
+		}
+
+		//--- G-code: three layers of top infill zigzagging over a square, each move drawn as its bead in the feature's colour ---
+		{
+			const zigzag = z => [';LAYER_CHANGE', `G1 Z${z}`, 'G1 X0 Y0', ...[...Array(25)].flatMap((_, i) => [`G1 X${i % 2 ? 0 : 10} Y${i * 0.4} E0.5`, `G1 Y${(i + 1) * 0.4} E0.02`])];
+			const gcode = ['G28', 'M83', ';TYPE:Top solid infill', ';WIDTH:0.45', ';HEIGHT:0.2', ...zigzag(0.2), ...zigzag(0.4), ...zigzag(0.6)].join('\n');
+			const {at, width, height, info} = await show(meshes.GCode.read(encode(gcode)), '.gcode', 'gcode', true);
+			const [r, g, b] = at(width >> 1, height >> 1);
+			check(r > 1.6 * g && r > 1.6 * b, `the middle should be top infill red, not ${[r, g, b]}`);
+			check(/GCODE · 1 mesh · 150 extruded moves/.test(info) && /line segments/.test(info) && /millimeter/.test(info), `info: ${info}`);
+			const tip = await view.tooltipAt(W / 2, H / 2);
+			check(/move \d+: material Top solid infill/.test(tip) && /layer 3/.test(tip), `the tooltip should say the move, its feature and the top layer: ${JSON.stringify(tip)}`);
+			// the top layer's beads are 0.4 to 0.6 high, rounded, so what is seen from above is within them
+			const z = Number(/^\(([^)]*)\)/.exec(tip)?.[1].split(',')[2]);
+			check(z > 0.4 && z <= 0.6 + 1e-4, `the bead under the cursor should be in the top layer: z ${z}`);
+			console.log(`G-code: ${info}`);
 		}
 	} finally {
 		await view.close();

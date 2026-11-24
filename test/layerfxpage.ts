@@ -19,7 +19,7 @@ const W = 700, H = 500;
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any, reply: (r: unknown) => void) => {
 			if ('resultId' in m)
@@ -48,8 +48,8 @@ const W = 700, H = 500;
 	const at = 350, bt = 250;		// where the menu is brought up
 
 	// white, under a red square from (30, 25) to (70, 55)
-	await send({command: 'load2d', image: {data: filled(100, 80, () => [255, 255, 255, 255]), width: 100, height: 80},
-		layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]});
+	await send({command: 'load', image: {data: filled(100, 80, () => [255, 255, 255, 255]), width: 100, height: 80,
+		layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]}});
 	await pause(700);
 
 	let r = await raw();
@@ -66,7 +66,7 @@ const W = 700, H = 500;
 
 	// the opacity turned is one edit; an undo straight after it undoes it, and nothing is recorded later
 	for (let i = 0; i < 4; i++) {
-		await items.turn(page, ['layer', 'layer-1', 'opacity'], -2);
+		await items.turn(page, ['Layer', 'square', 'Opacity'], -2);
 		await pause(30);
 	}
 	r = await raw();
@@ -84,7 +84,7 @@ const W = 700, H = 500;
 	await pause(300);
 
 	// hidden, as an edit
-	await choose(['layer', 'layer-1', 'visible']);
+	await choose(['Layer', 'square', 'Visible']);
 	check(square() === '255,255,255' && edits[edits.length - 1] === 'Hide Layer', `the Visible toggle hides the layer (${square()}; ${edits[edits.length - 1]})`);
 	await send({command: 'undo'});
 	await pause(300);
@@ -93,20 +93,20 @@ const W = 700, H = 500;
 
 	// a blend mode is seen while the pointer is on it, taken back when it moves to another, and an edit only when chosen
 	edits.length = 0;
-	const blend = (mode: string) => ['layer', 'layer-1', 'blend', 'blend-comparative', mode];
-	await items.hover(page, blend('blend-diff'), true);
+	const blend = (mode: string) => ['Layer', 'square', 'Blend mode', 'Comparative', mode];
+	await items.hover(page, blend('Difference'), true);
 	r = await raw();
 	check(square() === '0,255,255', `difference is previewed (${square()})`);
-	await items.hover(page, blend('blend-diff'), false);
-	await items.hover(page, blend('blend-fdiv'), true);
+	await items.hover(page, blend('Difference'), false);
+	await items.hover(page, blend('Divide'), true);
 	r = await raw();
 	check(square() === '255,255,255', `then divide, in its place (${square()})`);
 	check(!edits.length, `previews are not edits (${edits.join(', ')})`);
-	await items.hover(page, blend('blend-fdiv'), false);
+	await items.hover(page, blend('Divide'), false);
 	await pause(300);
 	r = await raw();
 	check(square() === '255,0,0', `the pointer gone, the layer's own mode is back (${square()})`);
-	await choose(blend('blend-diff'));
+	await choose(blend('Difference'));
 	check(square() === '0,255,255' && r.layers?.[1]?.blend === 'diff' && edits.join() === 'Layer Blend Mode', `chosen, it is one edit (${square()}; ${edits.join(', ')})`);
 	await send({command: 'undo'});
 	await pause(300);
@@ -114,10 +114,10 @@ const W = 700, H = 500;
 	check(square() === '255,0,0' && r.layers?.[1]?.blend === 'norm', `undone, it is normal again (${square()})`);
 	edits.length = 0;
 
-	const fx = await items.ids(page, ['layer', 'layer-1', 'fx']);
-	check(['fx-drop', 'fx-inner-shadow', 'fx-outer-glow', 'fx-inner-glow', 'fx-bevel', 'fx-colour', 'fx-gradient', 'fx-stroke'].every(id => fx.includes(id)), `the style lists its effects (${fx.join(' ')})`);
+	const fx = await items.captions(page, ['Layer', 'square', 'Layer style']);
+	check(['Drop shadow', 'Inner shadow', 'Outer glow', 'Inner glow', 'Bevel & emboss', 'Colour overlay', 'Gradient overlay', 'Stroke'].every(c => fx.some(f => f.startsWith(c))), `the style lists its effects (${fx.join(' ')})`);
 
-	await choose(['layer', 'layer-1', 'fx', 'fx-drop']);
+	await choose(['Layer', 'square', 'Layer style', 'Drop shadow']);
 	check(shade()[0] < 240, `a drop shadow added from the menu falls beneath the square (${shade()})`);
 	check(!!r.layers?.[1]?.blocks?.lfx2, 'and is kept in the layer\'s blocks, to be saved');
 	check(edits.filter(e => e === 'Layer Style').length === 1, `as one edit (${edits.join(', ')})`);
@@ -131,12 +131,25 @@ const W = 700, H = 500;
 	r = await raw();
 	check(shade()[0] < 240, `redone, it is back (${shade()})`);
 
-	await choose(['layer', 'layer-1', 'fx', 'fx-drop']);
+	await choose(['Layer', 'square', 'Layer style', 'Drop shadow']);
 	check(shade()[0] === 255, `clicked again, it is turned off (${shade()})`);
+
+	// a second drop shadow: once there is one, an item adds another, and the two are kept as a list
+	await choose(['Layer', 'square', 'Layer style', 'Drop shadow']);
+	check((await items.captions(page, ['Layer', 'square', 'Layer style'])).some(c => c.startsWith('Add another drop shadow')), 'with one drop shadow there is an item to add another');
+	await choose(['Layer', 'square', 'Layer style', 'Add another drop shadow']);
+	await pause(300);
+	r = await raw();
+	const fx2 = await items.captions(page, ['Layer', 'square', 'Layer style']);
+	check(fx2.filter(c => c.startsWith('Drop shadow')).length === 2 && fx2.some(c => c.startsWith('Add another drop shadow')), `then there are two (${fx2.join(' ')})`);
+	check(JSON.stringify(r.layers?.[1]?.blocks?.lfx2).includes('dropShadowMulti'), 'and they are kept as a list in the layer\'s blocks');
+	await send({command: 'undo'});
+	await send({command: 'undo'});
+	await pause(300);
 
 	// adjustment layers, above the current one
 	edits.length = 0;
-	await items.choose(page, ['layer', 'new-adjustment', 'new-nvrt']);
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Invert']);
 	await pause(300);
 	r = await raw();
 	check(r.layers?.length === 3 && !!r.layers[2].blocks?.nvrt && r.layers[2].name === 'Invert 1', `a new invert layer (${r.layers?.map((l: any) => l.name)})`);
@@ -147,12 +160,12 @@ const W = 700, H = 500;
 	check(r.layers?.length === 2 && px(r, 5, 5)[0] === 255, 'undone, it is gone');
 
 	// a solid colour fill layer covers what is below it, and has its colour and a layer style in its menu
-	await items.choose(page, ['layer', 'new-adjustment', 'new-SoCo']);
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Solid Colour']);
 	await pause(300);
 	r = await raw();
 	check(!!r.layers?.[2]?.blocks?.SoCo?.descriptor && px(r, 50, 40).slice(0, 3).join() === '255,255,255', `a new solid colour layer covers the square in white (${px(r, 50, 40)})`);
-	const fill = await items.ids(page, ['layer', 'layer-2']);
-	check(fill.includes('fill') && !fill.includes('adjustment'), `and its layer menu has the fill, and no second one (${fill.join(' ')})`);
+	const fill = await items.captions(page, ['Layer', 'Solid Colour']);
+	check(fill.some(c => c.startsWith('Fill')) && !fill.some(c => c.startsWith('Adjustment')), `and its layer menu has the fill, and no second one (${fill.join(' ')})`);
 
 	// the shape editor is over it, not the paint tools: with no contours it fills all, and drawing one gives it a vector mask
 	const editing = () => page.$eval('.pathedit-host', (e: HTMLElement) => e.style.display !== 'none').catch(() => false);
@@ -160,7 +173,7 @@ const W = 700, H = 500;
 	const top = (await strips(page, at, bt, []))[0] ?? [];
 	await page.keyboard.press('Escape');
 	await pause(200);
-	check(top.includes('fx') && top.includes('fill') && !top.includes('adjustment'), `its menu has the shape editor's fill and the style, and no second fill (${top.join(' ')})`);
+	check(top.includes('fill') && !top.includes('adjustment'), `its menu has the shape editor's fill, and no second fill (${top.join(' ')})`);
 	// a stroke can be added to it, and taken away (a shape's own; one a file had is kept, turned off)
 	const stroked = async () => ((await raw()).layers?.[2]?.blocks?.vstk?.descriptor?.items?.strokeEnabled?.value);
 	await menu(page, at, bt, ['stroke-add']);
@@ -221,28 +234,28 @@ const W = 700, H = 500;
 	await pause(300);
 
 	// and so does a gradient one, which is made black to white and can be edited from its menu
-	await items.choose(page, ['layer', 'new-adjustment', 'new-GdFl']);
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Gradient']);
 	await pause(300);
 	r = await raw();
 	const grad = [px(r, 50, 2)[0], px(r, 50, r.height - 3)[0]];
 	check(!!r.layers?.[2]?.blocks?.GdFl?.descriptor && grad[0] !== grad[1], `a new gradient layer shades across the picture (${grad})`);
-	const gfill = [await items.ids(page, ['layer', 'layer-2'])];
+	const gfill = [await items.captions(page, ['Layer', 'Gradient'])];
 	await pause(200);
-	check(gfill[gfill.length - 1].includes('fill') && !gfill[gfill.length - 1].includes('adjustment'), `and its layer menu has the fill, and no second one (${gfill[gfill.length - 1].join(' ')})`);
+	check(gfill[gfill.length - 1].some(c => c.startsWith('Fill')) && !gfill[gfill.length - 1].some(c => c.startsWith('Adjustment')), `and its layer menu has the fill, and no second one (${gfill[gfill.length - 1].join(' ')})`);
 	await send({command: 'undo'});
 	await pause(300);
 
-	await items.choose(page, ['layer', 'new-adjustment', 'new-thrs']);
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Threshold']);
 	await pause(300);
 	r = await raw();
 	check(px(r, 5, 5).slice(0, 3).join() === '255,255,255' && px(r, 50, 40).slice(0, 3).join() === '0,0,0', `a threshold at 128 makes white white and red black (${px(r, 5, 5)} ${px(r, 50, 40)})`);
 
 	// its level turned down by the wheel, past red's luminance
 	edits.length = 0;
-	const thr = await items.ids(page, ['layer', 'layer-2', 'adjustment']);
-	check(thr.includes('thrs-level'), `a threshold layer has its level (${thr})`);
+	const thr = await items.captions(page, ['Layer', 'Threshold', 'Adjustment']);
+	check(thr.some(c => c.startsWith('Threshold level')), `a threshold layer has its level (${thr})`);
 	for (let i = 0; i < 12; i++) {
-		await items.turn(page, ['layer', 'layer-2', 'adjustment', 'thrs-level'], -4);
+		await items.turn(page, ['Layer', 'Threshold', 'Adjustment', 'Threshold level'], -4);
 		await pause(30);
 	}
 	await pause(800);
@@ -251,6 +264,52 @@ const W = 700, H = 500;
 	check(level < 128, `the wheel lowers the level (${level})`);
 	check(level < 70 ? px(r, 50, 40)[0] === 255 : true, `and red, brighter than it, turns white (${px(r, 50, 40)})`);
 	check(edits.length === 1 && edits[0] === 'Adjustment', `the turning is one edit (${edits.join(', ')})`);
+
+	// hue/saturation: its ranges and colorize (red square on white; a layer above it has the original colours below it)
+	await send({command: 'undo'});
+	await send({command: 'undo'});
+	await pause(300);
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Hue/Saturation']);
+	await pause(300);
+	r = await raw();
+	const hueIds = await items.captions(page, ['Layer', 'Hue/Saturation', 'Adjustment']);
+	check(hueIds.some(i => i.startsWith('Reds')) && hueIds.length > 4, `hue/saturation has its ranges (${hueIds.join(' ')})`);
+	check(px(r, 50, 40).slice(0, 3).join() === '255,0,0', `new, it changes nothing (${px(r, 50, 40)})`);
+	// (the turning is shown as it is made, and is settled by the next whole edit: the toggle)
+	for (let i = 0; i < 20; i++) {
+		await items.turn(page, ['Layer', 'Hue/Saturation', 'Adjustment', 'Reds', 'Saturation'], -4);
+		await pause(20);
+	}
+	await pause(800);
+	await items.choose(page, ['Layer', 'Hue/Saturation', 'Adjustment', 'Colorize']);
+	await pause(400);
+	r = await raw();
+	const col = px(r, 50, 40);
+	check(col[0] > col[1] && col[0] > col[2] && col[1] === col[2] && col[1] > 0, `colorized, it is one hue at the picture's own lightness (${col})`);
+	await items.choose(page, ['Layer', 'Hue/Saturation', 'Adjustment', 'Colorize']);
+	await pause(400);
+	r = await raw();
+	const sat = px(r, 50, 40);
+	check(sat[1] > 60 && sat[0] < 255, `not colorized, the reds range's saturation lowered greys the red square (${sat}); white is as it was (${px(r, 5, 5)})`);
+
+	// black and white over it: grey, and tinted, the tint's colour at the grey's lightness (and the layer's icon is the tint)
+	await items.choose(page, ['Layer', 'New adjustment layer', 'Black & White']);
+	await pause(300);
+	r = await raw();
+	const grey = px(r, 50, 40);
+	check(grey[0] === grey[1] && grey[1] === grey[2], `black and white makes it grey (${grey})`);
+	await items.choose(page, ['Layer', 'Black & White', 'Adjustment', 'Tint']);
+	await pause(400);
+	r = await raw();
+	const tinted = px(r, 50, 40), lum = (c: number[]) => 0.3 * c[0] + 0.59 * c[1] + 0.11 * c[2];
+	check(tinted[0] > tinted[1] && tinted[1] > tinted[2] && Math.abs(lum(tinted) - grey[0]) <= 2, `tinted, it is sepia at the grey's lightness (${grey} -> ${tinted})`);
+	check(px(r, 5, 5).slice(0, 3).join() === '255,255,255', `and white stays white (${px(r, 5, 5)})`);
+	const face = (await items.faces(page, ['Layer']))[(await items.captions(page, ['Layer'])).findIndex(c => c.startsWith('Black & White'))];
+	check(face.includes('cascade-thumb'), 'and its icon is the tint');
+	await items.choose(page, ['Layer', 'Black & White', 'Adjustment', 'Tint']);
+	await pause(400);
+	r = await raw();
+	check(px(r, 50, 40).join() === grey.join(), `the tint off, it is grey again (${px(r, 50, 40)})`);
 
 	check(!problems.length, `no page problems (${problems.slice(0, 3).join(' | ')})`);
 	check(!errors.length, `no errors (${errors.join(' | ')})`);

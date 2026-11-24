@@ -6,7 +6,7 @@ precision highp float;
 precision highp int;
 uniform sampler2D	u_image;		// rgba, not premultiplied: the image as it was
 uniform sampler2D	u_selection;	// the selection's coverage over its box, in r (when u_masked)
-uniform vec4		u_selected;		// the selection's box: corner and size (everything, without a selection)
+uniform ivec4		u_selected;		// the selection's box: its least corner, and the one past its greatest (everything, without a selection)
 uniform float		u_masked;		// 1: the box has u_selection's coverage, 0: all of it is selected
 uniform vec4		u_line;			// where the gradient starts, and how far it goes
 uniform vec4		u_from;			// the colour at its start, 0..1
@@ -17,9 +17,9 @@ out vec4			fragColor;
 void main() {
 	ivec2 p		= ivec2(gl_FragCoord.xy);
 	vec4 d		= texelFetch(u_image, p, 0);
-	ivec2 s		= p - ivec2(u_selected.xy);
+	ivec2 s		= p - u_selected.xy;
 	float len2	= dot(u_line.zw, u_line.zw);
-	if (len2 == 0.0 || any(lessThan(s, ivec2(0))) || any(greaterThanEqual(s, ivec2(u_selected.zw)))) {
+	if (len2 == 0.0 || any(lessThan(p, u_selected.xy)) || any(greaterThanEqual(p, u_selected.zw))) {
 		fragColor = d;
 		return;
 	}

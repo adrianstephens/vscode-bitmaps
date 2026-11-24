@@ -17,7 +17,7 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any) => {
 			if ('resultId' in m)
@@ -51,7 +51,7 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	// the square's left half and its right half, as the picture shows them
 	const halves = () => `${px(40, 40) === RED ? 'red' : px(40, 40) === WHITE ? 'white' : px(40, 40)}/${px(60, 40) === RED ? 'red' : px(60, 40) === WHITE ? 'white' : px(60, 40)}`;
 	const step = async (ids: string[]) => {
-		await items.choose(page, ['layer', 'layer-1', ...ids]);
+		await items.choose(page, ['Layer', 'square', ...ids]);
 		await pause(300);
 		r = await raw();
 	};
@@ -61,7 +61,7 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 
 	// white, under a red square from (30, 25) to (70, 55)
 	const back = lay('back', 0, 0, 100, 80, [255, 255, 255, 255]);
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]}});
 	await pause(700);
 	r = await raw();
 	check(halves() === 'red/red', `the square shows (${halves()})`);
@@ -70,22 +70,22 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	// a mask added, turned off and on, inverted, deleted
 	//-------------------------------------------------------------------------
 
-	await step(['mask', 'mask-hide']);
+	await step(['Add mask', 'Hide all']);
 	check(halves() === 'white/white' && r.layers?.[1]?.mask?.default === 0 && last() === 'Add Layer Mask', `a mask that hides all hides it, as one edit (${halves()}; ${last()})`);
 	await undo();
 	check(halves() === 'red/red' && !r.layers?.[1]?.mask, `undone, there is no mask (${halves()})`);
 	await redo();
 	check(halves() === 'white/white', `redone, it is hidden again (${halves()})`);
 
-	await step(['mask', 'mask-invert']);
+	await step(['Mask', 'Inverted']);
 	check(halves() === 'red/red' && r.layers?.[1]?.mask?.inverted && last() === 'Invert Layer Mask', `inverted, the mask shows all (${halves()}; ${last()})`);
 	await undo();
-	await step(['mask', 'mask-on']);
+	await step(['Mask', 'Mask']);
 	check(halves() === 'red/red' && r.layers?.[1]?.mask?.disabled && last() === 'Disable Layer Mask', `turned off, it hides nothing (${halves()}; ${last()})`);
 	await undo();
 	check(halves() === 'white/white', `undone, it hides all again (${halves()})`);
 
-	await step(['mask', 'mask-delete']);
+	await step(['Mask', 'Delete mask']);
 	check(halves() === 'red/red' && !r.layers?.[1]?.mask && last() === 'Delete Layer Mask', `deleted (${halves()}; ${last()})`);
 
 	//-------------------------------------------------------------------------
@@ -93,20 +93,20 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	//-------------------------------------------------------------------------
 
 	const leftHalf = {left: 30, top: 25, width: 20, height: 30, default: 0, disabled: false, inverted: false, data: new Uint8ClampedArray(20 * 30).fill(255)};
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]}});
 	await pause(700);
 	r = await raw();
 	check(halves() === 'red/white', `a file's mask of the left half shows only that (${halves()})`);
 
 	edits.length = 0;
-	await step(['mask', 'mask-select']);
+	await step(['Mask', 'Load as selection']);
 	check(last() === 'Load Selection', `the mask is made the selection (${edits.join(', ')})`);
-	await step(['mask', 'mask-delete']);
+	await step(['Mask', 'Delete mask']);
 	check(halves() === 'red/red', `the mask deleted, it all shows (${halves()})`);
-	await step(['mask', 'mask-selection']);
+	await step(['Add mask', 'From selection']);
 	check(halves() === 'red/white' && last() === 'Add Layer Mask', `a mask from the selection shows the left half again (${halves()}; ${last()})`);
 
-	await step(['mask', 'mask-apply']);
+	await step(['Mask', 'Apply to the layer']);
 	const square = r.layers?.[1];
 	check(halves() === 'red/white' && !square?.mask && last() === 'Apply Layer Mask', `applied, the picture is the same and the mask is gone (${halves()}; ${last()})`);
 	check(!!square && square.width <= 21, `the layer's pixels are only the left half now (${square?.left}, ${square?.width} wide)`);
@@ -132,12 +132,12 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	await page.keyboard.press('Escape');		// (what was selected from the mask would keep the strokes to the left half)
 	// (choosing the layer makes its pixels what is drawn on, and choosing its mask makes that, as a layer is chosen)
 	await step([]);
-	await step(['mask']);
+	await step(['Mask']);
 	check(halves() === 'red/white', `the mask chosen to be painted changes nothing yet (${halves()})`);
-	check(await items.active(page, ['layer', 'layer-1', 'mask']), 'and its icon is marked, as what is drawn on');
-	let top = await items.ids(page);
-	check(top.includes('mask-density') && top.includes('mask-feather'), `the menu itself has the mask's density and feather (${top.join(' ')})`);
-	await items.turn(page, ['mask-density'], -2);
+	check(await items.active(page, ['Layer', 'square', 'Mask']), 'and its icon is marked, as what is drawn on');
+	let top = await items.captions(page);
+	check(top.some(c => c.startsWith('Mask density')) && top.some(c => c.startsWith('Mask feather')), `the menu itself has the mask's density and feather (${top.join(' ')})`);
+	await items.turn(page, ['Mask density'], -2);
 	await pause(300);
 	r = await raw();
 	check(r.layers?.[1]?.mask?.density < 255, `turned there, the mask's density changes (${r.layers?.[1]?.mask?.density})`);
@@ -162,8 +162,8 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	await step([]);
 	await stroke(36, 30, 44, 30);
 	check(px(40, 30) === '0,0,0' && maskValue(40, 30) === 255, `the layer chosen, the pencil draws on its pixels again (${px(40, 30)}; ${maskValue(40, 30)})`);
-	top = await items.ids(page);
-	check(!top.includes('mask-density'), `and the menu has the mask's settings no more (${top.join(' ')})`);
+	top = await items.captions(page);
+	check(!top.some(c => c.startsWith('Mask density')), `and the menu has the mask's settings no more (${top.join(' ')})`);
 	await undo();
 
 	//-------------------------------------------------------------------------
@@ -177,43 +177,43 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 		{selector: 0, count: 4, operation: 1, shape: 0, reserved: new Uint8Array(18)},
 		knot(30, 25), knot(50, 25), knot(50, 55), knot(30, 55),
 	]});
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {blocks: {vmsk: vmsk(0)}})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {blocks: {vmsk: vmsk(0)}})]}});
 	await pause(700);
 	r = await raw();
 	check(halves() === 'red/white', `a vector mask hides what is outside its path (${halves()})`);
 
-	await step(['vector-mask', 'vector-mask-invert']);
+	await step(['Vector mask', 'Inverted']);
 	check(halves() === 'white/red' && (r.layers?.[1]?.blocks?.vmsk?.flags & 1) === 1 && last() === 'Invert Vector Mask', `inverted, it hides what is inside (${halves()}; ${last()})`);
 	await undo();
-	await step(['vector-mask', 'vector-mask-on']);
+	await step(['Vector mask', 'Vector mask']);
 	check(halves() === 'red/red' && (r.layers?.[1]?.blocks?.vmsk?.flags & 4) === 4, `turned off, it hides nothing (${halves()})`);
 	await undo();
 	check(halves() === 'red/white', `undone, it hides the right half again (${halves()})`);
 
 	// with a mask as well, which hides the top of the square: each hides what it hides
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {
 		blocks: {vmsk: vmsk(0)}, mask: {left: 0, top: 35, width: 100, height: 45, default: 0, disabled: false, inverted: false, data: new Uint8ClampedArray(100 * 45).fill(255)},
-	})]});
+	})]}});
 	await pause(700);
 	r = await raw();
 	const quarters = () => [px(40, 30), px(40, 45), px(60, 45)].map(c => c === RED ? 'red' : c === WHITE ? 'white' : c).join('/');
 	check(quarters() === 'white/red/white', `with a mask too, only what both show shows (${quarters()})`);
-	await step(['vector-mask', 'vector-mask-rasterize']);
+	await step(['Vector mask', 'Rasterize']);
 	check(quarters() === 'white/red/white' && !r.layers?.[1]?.blocks?.vmsk && !!r.layers?.[1]?.mask && last() === 'Rasterize Vector Mask', `rasterized into the mask, the picture is the same (${quarters()}; ${last()})`);
 	await undo();
 	check(quarters() === 'white/red/white' && !!r.layers?.[1]?.blocks?.vmsk, `undone, the vector mask is back (${quarters()})`);
-	await step(['vector-mask', 'vector-mask-delete']);
+	await step(['Vector mask', 'Delete vector mask']);
 	check(quarters() === 'white/red/red' && !r.layers?.[1]?.blocks?.vmsk && last() === 'Delete Vector Mask', `deleted, only the mask hides (${quarters()}; ${last()})`);
 
 	//-------------------------------------------------------------------------
 	// a vector mask added, which shows all until a path is drawn in the shape editor, and then what is inside it
 	//-------------------------------------------------------------------------
 
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]}});
 	await pause(700);
 	const editorShown = () => page.$eval('.pathedit-host', (e: HTMLElement) => e.style.display !== 'none').catch(() => false);
 	const knots = () => ((r.layers?.[1]?.blocks?.vmsk?.paths ?? []) as any[]).filter(k => k.anchor).length;
-	await step(['vector-mask-add']);
+	await step(['Add vector mask']);
 	check(halves() === 'red/red' && !!r.layers?.[1]?.blocks?.vmsk && last() === 'Add Vector Mask', `a vector mask added hides nothing (${halves()}; ${last()})`);
 	check(await editorShown(), 'and its path is edited at once, with the shape editor');
 
@@ -237,10 +237,10 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	check(!(await editorShown()) && halves() === 'red/white', 'the path no longer edited, the editor goes, and the mask stays');
 	await stroke(36, 30, 44, 30);
 	check(px(40, 30) === '0,0,0' && last() === 'Pencil', `and the tools draw on the layer again (${px(40, 30)}; ${last()})`);
-	await step(['vector-mask']);
+	await step(['Vector mask']);
 	check(await editorShown(), 'the vector mask chosen, its path is edited again');
-	const editorTop = await items.ids(page);		// (the editor's menu has the picture's)
-	check(editorTop.includes('vector-mask-density') && editorTop.includes('vector-mask-feather'), `and the editor's menu has its density and feather (${editorTop.join(' ')})`);
+	const editorTop = await items.captions(page);		// (the editor's menu has the picture's)
+	check(editorTop.some(c => c.startsWith('Vector Mask density')) && editorTop.some(c => c.startsWith('Vector Mask feather')), `and the editor's menu has its density and feather (${editorTop.join(' ')})`);
 	await step([]);
 	check(!(await editorShown()), 'and the layer chosen, it is not');
 
@@ -248,28 +248,28 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	// the masks seen: a badge on the layer's icon, and over the picture (a red veil over what they hide) or alone (in grey)
 	//-------------------------------------------------------------------------
 
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]}});
 	await pause(700);
 	// (the layers' faces, top first, as the layer strip has them: a thumbnail, with a second picture for the badge)
-	const badges = async () => (await items.faces(page, ['layer'])).filter(f => f.includes('<img')).map(f => f.split('<img').length - 1).join();
+	const badges = async () => (await items.faces(page, ['Layer'])).filter(f => f.includes('<img')).map(f => f.split('<img').length - 1).join();
 	check(await badges() === '2,1', `the masked layer's icon has a badge, the other none (${await badges()})`);
 
 	const seen = async (x: number, y: number) => (await view.shot()).at(...screen(x, y).map(Math.round) as [number, number]).join();
 	const plain = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	// (in the View item, for the current layer)
 	const viewStep = async (id: string) => {
-		await items.choose(page, ['view', id]);
+		await items.choose(page, ['View', id]);
 		await pause(300);
 		r = await raw();
 	};
-	await viewStep('mask-over');
+	await viewStep('Show the masks over');
 	const over = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	const pink = (c: string) => { const [r, g, b] = c.split(',').map(Number); return r > 240 && g > 100 && g < 160 && b > 100 && b < 160; };
 	check(over[0] === RED && pink(over[1]) && pink(over[2]), `over the picture, what the mask hides is veiled in red (${plain.join(' ')} -> ${over.join(' ')})`);
-	await viewStep('mask-alone');
+	await viewStep('Show the masks alone');
 	const alone = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	check(alone.join(' ') === '255,255,255 0,0,0 0,0,0', `alone, it is white where it shows the layer and black elsewhere (${alone.join(' ')})`);
-	await viewStep('mask-alone');
+	await viewStep('Show the masks alone');
 	const after = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	check(after.join(' ') === plain.join(' '), `seen no more, the picture is as it was (${after.join(' ')})`);
 	check(!r.layers?.[1]?.mask?.disabled && edits.length === edits.filter(e => e).length, 'seeing the mask is not an edit');
@@ -278,30 +278,30 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	// a mask's density and feather, turned by the wheel; and a vector mask not linked to its layer, which stays where it is as it moves
 	//-------------------------------------------------------------------------
 
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: leftHalf})]}});
 	await pause(700);
 	const turn = async (ids: string[], steps: number) => {
-		await items.turn(page, ['layer', 'layer-1', ...ids], steps);
+		await items.turn(page, ['Layer', 'square', ...ids], steps);
 		await pause(300);
 		r = await raw();
 	};
 	const between = (c: string) => { const [red, g, b] = c.split(',').map(Number); return red > 240 && g > 10 && g < 245 && g === b; };
 
 	edits.length = 0;
-	await turn(['mask', 'mask-density'], -4);
+	await turn(['Mask', 'Mask density'], -4);
 	const density = r.layers?.[1]?.mask?.density;
 	check(density !== undefined && density < 255 && between(px(60, 40)) && px(40, 40) === RED, `the density turned down, what the mask hides partly shows (${density}; ${px(60, 40)})`);
 	check(edits.join() === 'Mask Density', `as one edit (${edits.join(', ')})`);
 	await undo();
 	check(r.layers?.[1]?.mask?.density === undefined && px(60, 40) === WHITE, `undone, it hides all of it again (${px(60, 40)})`);
 
-	await turn(['mask', 'mask-feather'], 2);
+	await turn(['Mask', 'Mask feather'], 2);
 	const feather = r.layers?.[1]?.mask?.feather;
 	check(feather > 0 && between(px(50, 40)) && between(px(49, 40)) && px(40, 40) === RED, `feathered, the mask's edge is soft (${feather}; ${px(49, 40)} ${px(50, 40)})`);
 	await undo();
 
 	// the vector mask over the left half, not linked: the layer carried 10 pixels to the right shows only where the mask still is
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80}, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {blocks: {vmsk: vmsk(2)}})]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {blocks: {vmsk: vmsk(2)}})]}});
 	await pause(700);
 	const carry = async () => {
 		await menu(page, at, bt, ['transform', 'transform-layer']);
@@ -321,11 +321,46 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	const paths = () => JSON.stringify(((r.layers?.[1]?.blocks?.vmsk?.paths ?? []) as any[]).filter(k => k.anchor).map(k => k.anchor));
 	check(px(35, 40) === WHITE && px(45, 40) === RED && px(55, 40) === WHITE, `not linked, the mask stays as the layer moves (${px(35, 40)} ${px(45, 40)} ${px(55, 40)})`);
 	await undo();
-	await step(['vector-mask', 'vector-mask-linked']);
+	await step(['Vector mask', 'Linked to the layer']);
 	check(last() === 'Link Vector Mask' && !(r.layers?.[1]?.blocks?.vmsk?.flags & 2), `linked from the menu (${last()})`);
 	const before = paths();
 	await carry();
 	check(px(35, 40) === WHITE && px(45, 40) === RED && px(55, 40) === RED && paths() !== before, `linked, it goes with the layer (${px(35, 40)} ${px(45, 40)} ${px(55, 40)})`);
+
+	// the same for a pixel mask, as a PSD says it with its unlinked flag: it stays as the layer moves, until it is linked from the menu
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {mask: {...leftHalf, unlinked: true}})]}});
+	await pause(700);
+	await carry();
+	check(px(35, 40) === WHITE && px(45, 40) === RED && px(55, 40) === WHITE, `a pixel mask not linked stays as the layer moves (${px(35, 40)} ${px(45, 40)} ${px(55, 40)})`);
+	await undo();
+	await step(['Mask', 'Linked to the layer']);
+	check(last() === 'Link Layer Mask' && !r.layers?.[1]?.mask?.unlinked, `linked from the menu (${last()})`);
+	await carry();
+	check(px(35, 40) === WHITE && px(45, 40) === RED && px(55, 40) === RED, `linked, it goes with the layer (${px(35, 40)} ${px(45, 40)} ${px(55, 40)})`);
+
+	//-------------------------------------------------------------------------
+	// a vector mask's path snaps to the picture's guides (the shape editor is given them; it has none of its own)
+	//-------------------------------------------------------------------------
+
+	const rightEdge = () => Math.max(...((r.layers?.[1]?.blocks?.vmsk?.paths ?? []) as any[]).filter(k => k.anchor).map(k => k.anchor.horiz ?? k.anchor.x)) * 100;
+	const drawn = async (guides: {at: number, horizontal: boolean}[]) => {
+		await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])], guides}});
+		await pause(700);
+		await step(['Add vector mask']);
+		await menu(page, at, bt, ['tool', 'rect']);
+		await pause(200);
+		await page.mouse.move(...corner(30, 25));
+		await page.mouse.down();
+		await page.mouse.move(...corner(50, 55), {steps: 4});
+		await page.mouse.up();
+		await pause(400);
+		r = await raw();
+		return rightEdge();
+	};
+	const snapped = await drawn([{at: 50.6, horizontal: false}]);		// (the pointer is at 50, and the path is rounded to whole pixels)
+	check(Math.abs(snapped - 51) < 0.05, `the rectangle's right edge went to a guide near it, and was rounded (${snapped})`);
+	const free = await drawn([]);
+	check(Math.abs(free - 50) < 0.05, `and without the guide it was where it was drawn (${free})`);
 
 	check(!problems.length && !errors.length, `no problems (${[...problems, ...errors].join('; ')})`);
 	await view.close();

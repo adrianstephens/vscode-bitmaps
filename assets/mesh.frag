@@ -19,7 +19,18 @@ uniform float	u_wire;			// 0 solid, 1 solid with the edges drawn over it, 2 the 
 uniform float	u_plain;		// 1 to ignore the file's colours and textures
 uniform float	u_backs;		// 0 tint faces seen from behind, 1 draw them as they are
 uniform float	u_mirrored;		// 1 when the instance's transform turns the winding inside out
+uniform float	u_near;			// how far in front of the camera the clip plane is; 0 for none
+uniform float	u_band;			// how thick, behind the plane, the glow where it cuts the surfaces is
 out vec4		fragColor;
+
+// where the clip plane cuts a surface: whatever lies within the band behind the plane glows
+vec3 cutGlow(vec3 c) {
+	if (u_near <= 0.0)
+		return c;
+	float depth	= dot(v_world - u_origin, -u_basis[2]);
+	float glow	= 1.0 - smoothstep(0.0, u_band, depth - u_near);
+	return mix(c, vec3(0.2, 0.95, 1.0), glow * 0.85);
+}
 
 void main() {
 	if (u_pick > 1.5 && u_pick < 2.5) {
@@ -58,7 +69,7 @@ void main() {
 			c = mix(c, vec3(0.03, 0.04, 0.06), edge * 0.85);
 		// the wireframe alone is as opaque as the edge is near, so its lines blend into what is behind
 		float a = u_wire > 1.5 && u_lit > 0.5 ? base.a * edge : base.a;
-		fragColor = vec4(c * a, a);
+		fragColor = vec4(cutGlow(c) * a, a);
 		return;
 	}
 	// the file's normal where it has one, else the face's own from how the position changes across the pixel
@@ -78,5 +89,5 @@ void main() {
 	float	spec	= 0.25 * pow(max(dot(n, normalize(key + view)), 0.0), 40.0);
 	vec3	colour	= base.rgb * diffuse + vec3(spec);
 	colour = mix(colour, vec3(0.03, 0.04, 0.06), edge * 0.85);
-	fragColor = vec4(colour * base.a, base.a);
+	fragColor = vec4(cutGlow(colour) * base.a, base.a);
 }

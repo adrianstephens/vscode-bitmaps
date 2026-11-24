@@ -9,7 +9,7 @@ let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 (async () => {
-	const view = await openPage({modules: {n: 'navigate.js'}}), {page} = view;
+	const view = await openPage({modules: {n: 'common/navigate.js'}}), {page} = view;
 
 	// an element, a stack over it, and what each layer has been given
 	await page.evaluate(() => {
@@ -58,12 +58,12 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	await page.mouse.click(70, 70);
 	l = await log();
 	check(l.length === 1 && l[0] === 'view end click', `a press handed down to the view's place goes past the tools (${l})`);
-	await run('offGate()');
+	await run('offGate.remove()');
 
 	// a transform over the tools holds the picture: they are told, and told again when it has gone
 	await run(`window.offXf = stack.add({holds: true, ...layer('xf', [0], {hover: () => 'move', key: e => e.key === 'Enter' && (log.push('xf key'), true)})}, Place.transform);`);
 	l = await log();
-	check(l.length === 1 && l[0] === `tools covered ${4}`, `the tools are told a transform holds the picture (${l})`);
+	check(l.length === 1 && l[0] === `tools covered ${5}`, `the tools are told a transform holds the picture (${l})`);
 	await page.mouse.move(110, 100);
 	check(await page.$eval('#stage', (e: HTMLElement) => e.style.cursor) === 'move', 'the cursor is the transform\'s');
 
@@ -86,13 +86,13 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	l = await log();
 	check(l[0] === 'view move 150' && l.at(-1) === 'view end drag' && !l.some((s: string) => /^(xf|tools)/.test(s)), `while Space is held a drag is the view's (${l})`);
 	check(await page.$eval('#stage', (e: HTMLElement) => e.style.cursor) === 'grab', 'and the cursor is the hand');
-	await run('offSeen()');
-	await run('offPan()');
+	await run('offSeen.remove()');
+	await run('offPan.remove()');
 	await page.mouse.click(100, 100);
 	l = await log();
 	check(l.length === 1 && l[0] === 'xf end click', `let go of Space, the transform has the press again (${l})`);
 
-	await run('offXf()');
+	await run('offXf.remove()');
 	l = await log();
 	check(l.length === 1 && l[0] === 'tools covered undefined', `the tools are told it has gone (${l})`);
 	check(await page.$eval('#stage', (e: HTMLElement) => e.style.cursor) === 'crosshair', 'and the cursor is theirs again, without the pointer moving');

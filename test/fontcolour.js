@@ -46,7 +46,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 		if (url === '/index.html') {
 			res.writeHead(200, {'content-type': 'text/html'});
 			res.end(`<!DOCTYPE html><html><head>
-				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js'}})}</script>
+				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js'}})}</script>
 				<link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/shared.css"><link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/tree.css"><link rel="stylesheet" href="/assets/bitmap.css"><link rel="stylesheet" href="/assets/pathedit.css"><link rel="stylesheet" href="/assets/font.css"><link rel="stylesheet" href="/assets/svg.css"><link rel="stylesheet" href="/assets/cascade.css">
 				<script>window.acquireVsCodeApi = () => ({postMessage: m => window.toHost(m)});</script>
 			</head><body class="tensors">
@@ -54,7 +54,7 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 				<div id="font-sample-box"><input id="font-sample" type="text" value="ab"><div id="font-sample-out"></div></div>
 				<div id="font-body"><div id="font-side"><div id="font-detail"></div><div id="font-layers" class="hidden"><div id="font-layer-tree" class="layer-tree"></div><div id="font-layer-props" class="layer-props"></div></div><div id="font-meta"></div><div id="font-tables"></div></div><div id="font-splitter" class="splitter"></div><div id="font-grid"></div><div id="font-inspector" class="hidden"><div id="insp-bar"><span id="insp-title"></span></div><div id="insp-view"></div></div></div>
 				<pre id="scad-error" class="hidden"></pre>
-				<script type="module" src="/out/webview/font.js"></script></body></html>`);
+				<script type="module" src="/out/webview/fontEditor.js"></script></body></html>`);
 			return;
 		}
 		const f = path.join(ROOT, url);
@@ -128,7 +128,10 @@ const pause = ms => new Promise(r => setTimeout(r, ms));
 
 	// a point moved
 	const n = edits.length;
-	const p0 = await page.$eval('#insp-view .insp-pt', e => { const r = e.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; });
+	// (the first in the view clear of its rulers, a press on which is theirs: the top ruler is as wide as the view, the left as high)
+	const [top, left] = await page.$$eval('#insp-view .insp-ruler', rs => rs.map(r => r.getBoundingClientRect()).filter(b => b.width && b.height).map(b => ({x: b.x, y: b.y, w: b.width, h: b.height})));
+	const p0 = (await page.$$eval('#insp-view .insp-pt', ps => ps.map(e => { const r = e.getBoundingClientRect(); return {x: r.x + r.width / 2, y: r.y + r.height / 2}; })))
+		.find(p => p.x > left.x + left.w + 6 && p.x < top.x + top.w - 6 && p.y > top.y + top.h + 6 && p.y < left.y + left.h - 6);
 	await page.mouse.move(p0.x, p0.y);
 	await page.mouse.down();
 	await page.mouse.move(p0.x + 25, p0.y + 15, {steps: 5});

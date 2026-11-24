@@ -20,9 +20,9 @@ const {openPage} = require('./pagehost');
 		const same = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 		const RED = [255, 0, 0, 255], BLUE = [0, 0, 255, 255];
 
-		const R = await import('/out/webview/raster.js');
-		const W = await import('/out/webview/transformbox.js');
-		const {Selection} = await import('/out/webview/bitmapSelection.js');
+		const R = await import('/out/webview/bitmap/raster.js');
+		const W = await import('/out/webview/common/transformbox.js');
+		const {Selection} = await import('/out/webview/bitmap/bitmapSelection.js');
 		const {float2, float3, float3x3} = await import('@isopodlabs/maths/vector');
 		const box = (x, y, w, h) => float2.extent.fromSize(float2(x, y), float2(w, h));
 
@@ -96,7 +96,7 @@ const {openPage} = require('./pagehost');
 			check(same(px(im, 3, 3), BLUE), 'the picture is not changed');
 
 			// carried 4 across and 3 down: the square is there, and its old place is open
-			const moved = R.warpSelected(im, square, float3x3.translate(float2(4, 3)), R.warpCPU);
+			const moved = await R.warpSelected(im, square, float3x3.translate(float2(4, 3)), R.warpCPU);
 			check(same(px(moved, 7, 6), BLUE) && same(px(moved, 6, 5), BLUE), `the selected part is where it was carried (${px(moved, 7, 6)})`);
 			check(px(moved, 3, 3)[3] === 0, 'and where it was is open');
 			check(same(px(moved, 0, 0), RED) && same(px(moved, 9, 0), RED), 'the rest is as it was');
@@ -104,7 +104,7 @@ const {openPage} = require('./pagehost');
 			check(same(px(moved, 6, 5), BLUE) && px(moved, 6, 5)[3] === 255, 'laid over, not mixed in');
 
 			// carried off the edge, what is off it is lost
-			const off = R.warpSelected(im, square, float3x3.translate(float2(7, 0)), R.warpCPU);
+			const off = await R.warpSelected(im, square, float3x3.translate(float2(7, 0)), R.warpCPU);
 			check(same(px(off, 9, 2), BLUE) && off.width === 10, 'carried partly off the picture, what is on it is kept');
 
 			// a partly selected pixel is partly carried

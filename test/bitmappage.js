@@ -5,7 +5,7 @@
 const fs = require('fs');
 const path = require('path');
 const {openPage, pause} = require('./pagehost');
-const {menu} = require('./cascadehost');
+const {menu} = require('./menuitems');
 
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };
@@ -17,7 +17,7 @@ const W = 700, H = 500;
 	let ready;
 	const readyP = new Promise(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		// (reading a layered picture's composite for the tooltip is a known complaint of the GPU; it does not stop anything)
 		problems: m => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m, reply) => {
@@ -43,7 +43,7 @@ const W = 700, H = 500;
 	};
 	const px = (r, x, y) => Array.from(r.data.subarray((y * r.width + x) * 4, (y * r.width + x) * 4 + 4));
 	// what is drawn over the picture: the tools' (selection, brush) and a transform's box
-	const ink = () => page.$$eval('#overlay, #transform-overlay', cs => { let n = 0; for (const c of cs) { const d = c.getContext('2d', {willReadFrequently: true}).getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; } return n; });
+	const ink = () => page.$$eval('#paint, #transform', cs => { let n = 0; for (const c of cs) { const d = c.getContext('2d', {willReadFrequently: true}).getImageData(0, 0, c.width, c.height).data; for (let i = 3; i < d.length; i += 4) if (d[i]) n++; } return n; });
 	const cursor = () => page.$eval('#viewport', e => e.style.cursor);
 	const filled = (w, h, f) => { const d = new Uint8ClampedArray(w * h * 4); for (let i = 0; i < w * h; i++) d.set(f(i % w, Math.floor(i / w)), i * 4); return d; };
 	// where a point of a picture w x h, fitted, is on the screen
@@ -60,10 +60,10 @@ const W = 700, H = 500;
 
 	// a plain image: a transform is entered at the first click, and its handles show under the cursor
 	{
-		await load({command: 'load2d', image: {data: filled(100, 80, () => ORANGE), width: 100, height: 80}});
+		await load({command: 'load', image: {data: filled(100, 80, () => ORANGE), width: 100, height: 80}});
 		const at = where(100, 80);
 		check(await ink() === 0, 'no tools are drawn before a transform');
-		await menu(page, 350, 250, ['transform', 'transform-image']);
+		await menu(page, 350, 250, ['Transform', 'Free Transform']);
 		check(await ink() > 0, 'a transform is entered by the first click (its box is drawn)');
 		await page.mouse.move(...at(0, 0));
 		await pause(100);
@@ -79,10 +79,10 @@ const W = 700, H = 500;
 	// a selection carried: the selected part moves, its place is left open, the rest is as it was, and it is one edit
 	{
 		const at = where(100, 80);
-		await menu(page, 350, 250, ['select', 'marquee']);
+		await menu(page, 350, 250, ['Select', 'Rectangular Marquee']);
 		await drag(at(20, 10), at(60, 50));
 		check(await ink() > 0, 'a rectangular selection is drawn');
-		await menu(page, 350, 250, ['transform', 'transform-image']);
+		await menu(page, 350, 250, ['Transform', 'Free Transform']);
 		await drag(at(20, 10), at(30, 20));
 		await page.keyboard.press('Enter');
 		await pause(400);
@@ -101,8 +101,8 @@ const W = 700, H = 500;
 	// a picture of layers: flipped with its canvas, each layer where it should be
 	{
 		const lay = (name, left, top, w, h, c) => ({name, left, top, width: w, height: h, opacity: 1, visible: true, blend: 'norm', data: filled(w, h, () => c)});
-		await load({command: 'load2d', image: {data: filled(100, 80, () => [255, 255, 255, 255]), width: 100, height: 80},
-			layers: [lay('back', 0, 0, 100, 80, [0, 0, 255, 255]), lay('small', 10, 8, 40, 30, [255, 0, 0, 255]), lay('top', 60, 40, 20, 20, [0, 255, 0, 255])]}, 700);
+		await load({command: 'load', image: {data: filled(100, 80, () => [255, 255, 255, 255]), width: 100, height: 80,
+			layers: [lay('back', 0, 0, 100, 80, [0, 0, 255, 255]), lay('small', 10, 8, 40, 30, [255, 0, 0, 255]), lay('top', 60, 40, 20, 20, [0, 255, 0, 255])]}}, 700);
 		let r = await raw();
 		check(r.layers && r.layers.length === 3 && r.layers[1].left === 10 && r.layers[1].width === 40, 'three layers are saved as three, where they were');
 		await send({command: 'imageOp', op: 'flipHorizontal'});
@@ -121,7 +121,7 @@ const W = 700, H = 500;
 		check(r.width === 100 && r.layers[1].left === 10, 'both undone, they are where they were');
 
 		// a transform of the current layer is entered at the first click, too
-		await menu(page, 350, 250, ['transform', 'transform-layer']);
+		await menu(page, 350, 250, ['Transform', 'Transform Image']);
 		check(await ink() > 0, 'a layer is carried from the first click');
 		await page.keyboard.press('Escape');
 		await pause(150);
@@ -136,9 +136,9 @@ const W = 700, H = 500;
 
 	// an array of slices: a slice is carried from the first click
 	{
-		await load({command: 'load2dArray', image: {data: filled(64, 48 * 3, (x, y) => [60 + 40 * Math.floor(y / 48), 100 + x * 2, 50 + (y % 48) * 3, 255]), width: 64, height: 48 * 3}, layers: 3}, 700);
+		await load({command: 'load', image: {data: filled(64, 48 * 3, (x, y) => [60 + 40 * Math.floor(y / 48), 100 + x * 2, 50 + (y % 48) * 3, 255]), width: 64, height: 48 * 3, depth: 3, type: '2d-array'}}, 700);
 		check((await raw()).type === '2d-array', 'it is saved as an array');
-		await menu(page, 350, 250, ['transform', 'transform-layer']);
+		await menu(page, 350, 250, ['Transform', 'Transform Image']);
 		check(await ink() > 0, 'a slice is carried from the first click');
 		await page.keyboard.press('Escape');
 		await pause(150);
@@ -146,17 +146,17 @@ const W = 700, H = 500;
 
 	// a cubemap, and a plain image made into one
 	{
-		await load({command: 'loadCube', image: {data: filled(64, 64 * 6, (x, y) => [40 * Math.floor(y / 64) + 20, 100 + x * 2, 50 + (y % 64) * 3, 255]), width: 64, height: 64 * 6}}, 800);
+		await load({command: 'load', image: {data: filled(64, 64 * 6, (x, y) => [40 * Math.floor(y / 64) + 20, 100 + x * 2, 50 + (y % 64) * 3, 255]), width: 64, height: 64 * 6, type: 'cube'}}, 800);
 		check((await raw()).type === 'cube', 'it is saved as a cube');
-		await menu(page, 350, 250, ['transform', 'transform-layer']);
+		await menu(page, 350, 250, ['Transform', 'Transform Image']);
 		check(await ink() > 0, 'a face is carried from the first click');
 		await page.keyboard.press('Escape');
 		await pause(150);
 
 		// a stroke across the edge between two faces paints both, as one edit
 		{
-			await load({command: 'loadCube', image: {data: filled(64, 64 * 6, () => [255, 255, 255, 255]), width: 64, height: 64 * 6}}, 800);
-			await menu(page, 350, 250, ['fold']);
+			await load({command: 'load', image: {data: filled(64, 64 * 6, () => [255, 255, 255, 255]), width: 64, height: 64 * 6, type: 'cube'}}, 800);
+			await menu(page, 350, 250, ['Fold']);
 			await pause(800);
 			await page.keyboard.press('b');
 			edits.length = 0;
@@ -174,7 +174,7 @@ const W = 700, H = 500;
 		}
 
 		// a cross of 4 x 3 faces, as a plain image, is made into a cubemap
-		await load({command: 'load2d', image: {data: filled(256, 192, (x, y) => [x, y, 128, 255]), width: 256, height: 192}});
+		await load({command: 'load', image: {data: filled(256, 192, (x, y) => [x, y, 128, 255]), width: 256, height: 192}});
 		errors.length = 0;
 		await send({command: 'imageOp', op: 'toCubemap'});
 		await pause(800);
@@ -186,10 +186,10 @@ const W = 700, H = 500;
 	// as one edit that undoes
 	{
 		const BLUE = [40, 80, 200, 255];
-		await load({command: 'load2d', image: {data: filled(100, 80, (x, y) => y < 40 ? ORANGE : BLUE), width: 100, height: 80}});
+		await load({command: 'load', image: {data: filled(100, 80, (x, y) => y < 40 ? ORANGE : BLUE), width: 100, height: 80}});
 		edits.length = 0;
 		const at = where(100, 80);
-		await menu(page, 350, 250, ['transform', 'transform-image', 'warp']);
+		await menu(page, 350, 250, ['Transform', 'Free Transform', 'Warp']);
 		check(await ink() > 0, 'a warp shows its grid');
 		await page.mouse.move(...at(0, 0));
 		await pause(100);

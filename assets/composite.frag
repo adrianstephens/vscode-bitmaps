@@ -8,24 +8,16 @@ precision highp float;
 precision highp int;
 uniform sampler2D	u_backdrop;
 uniform sampler2D	u_layer;
-uniform vec2		u_origin;		// where the layer's first pixel is on the canvas
-uniform vec2		u_size;			// of the layer, in pixels
+uniform ivec4		u_rect;			// where the layer is on the canvas: left, top, right, bottom
 uniform float		u_opacity;
 uniform float		u_mode;			// which blend mode: see BLEND_MODES in layers.ts
-uniform sampler2D	u_mask;			// the layer's mask, one channel, if it has one (u_maskSize is zero if not)
-uniform vec2		u_maskOrigin;
-uniform vec2		u_maskSize;
-uniform float		u_maskDefault;	// what it is outside its rectangle, 0..1
-uniform float		u_maskInvert;
-uniform float		u_maskDensity;	// how much it hides of what it hides, 0..1 (its feather is in its pixels already)
-uniform float		u_hasMask;
+
+uniform sampler2D	u_mask;			// the layer's mask, one channel
+uniform ivec4		u_maskRect;		// where the mask is, on the canvas: left, top, right, bottom
+uniform vec4		u_maskParams;	// what it is outside there (0..1), whether it is inverted, whether there is one (one with no pixels is an empty rectangle but is still its outside everywhere), and its density (0..1; its feather is in its pixels already)
 uniform sampler2D	u_vmask;		// its vector mask, drawn, in the same way
-uniform vec2		u_vmaskOrigin;
-uniform vec2		u_vmaskSize;
-uniform float		u_vmaskDefault;
-uniform float		u_vmaskInvert;
-uniform float		u_vmaskDensity;
-uniform float		u_hasVmask;
+uniform ivec4		u_vmaskRect;
+uniform vec4		u_vmaskParams;
 uniform float		u_clip;			// the layer is clipped to what it goes over: its alpha is not added to that, which stays as it is
 uniform float		u_through;		// the layer is what a group passing through made over this same backdrop, shown as much as its opacity and masks say
 uniform int			u_adjust;		// an adjustment layer, which has no pixels but is what it does to the backdrop's colours: 1 a table, 2 a threshold, 3 hue/saturation, 4 black and white, 5 colour balance
@@ -37,7 +29,11 @@ uniform vec3		u_bal2;
 uniform float		u_preserve;		// and whether the lightness stays
 uniform vec3		u_bw0;			// black and white: what red, yellow and green come out as
 uniform vec3		u_bw1;			// and cyan, blue and magenta
-uniform vec3		u_hsl;			// hue/saturation: the hue in degrees, then the saturation and the lightness, -1..1
+uniform vec4		u_tint;			// and the colour it is tinted (w 1), as the colour blend mode puts it on the grey
+uniform float		u_colorize;		// hue/saturation colorizes: the colour's hue (0..1 round the circle), saturation and lightness (-1..1) in u_hsl, and the lightness of the pixel kept
+uniform vec4		u_hrBounds[6];	// hue/saturation's ranges: as turns (0..1 round the hue circle), where each starts rising, is full from, is full to and ends
+uniform vec3		u_hrDelta[6];	// and what each adds to the hue (turns), saturation and lightness (-1..1) where it holds
+uniform vec3		u_hsl;			// hue/saturation: the hue shift in turns (0..1 round the circle), then the saturation and the lightness, -1..1
 out vec4			fragColor;
 
 float lum(vec3 c) {
@@ -121,11 +117,11 @@ vec3 toHsl(vec3 c) {
 	if (d <= 0.0)
 		return vec3(0.0, 0.0, l);
 	float s = l < 0.5 ? d / (hi + lo) : d / (2.0 - hi - lo);
-	float h = hi == c.r ? (c.g - c.b) / d + (c.g < c.b ? 6.0 : 0.0) : hi == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0;
-	return vec3(h / 6.0, s, l);
+	float h = hi == c.r ? (c.g - c.b) / d : hi == c.g ? (c.b - c.r) / d + 2.0 : (c.r - c.g) / d + 4.0;	// (in sixths of the circle, negative below red)
+	return vec3(fract(h / 6.0), s, l);
 }
 vec3 fromHsl(vec3 c) {
-	vec3 k = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+	vec3 k = clamp(abs(fract(c.x + vec3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
 	return c.z + c.y * (1.0 - abs(2.0 * c.z - 1.0)) * (k - 0.5);
 }
 
@@ -159,38 +155,53 @@ vec3 adjusted(vec3 c) {
 			first = u_bw1.y;
 			second = c.r >= c.g ? u_bw1.z : u_bw1.x;
 		}
-		return vec3(clamp(lo + (hi - mid) * first + (mid - lo) * second, 0.0, 1.0));
+		float grey = clamp(lo + (hi - mid) * first + (mid - lo) * second, 0.0, 1.0);
+		return u_tint.w > 0.5 ? clamp(setLum(u_tint.rgb, grey), 0.0, 1.0) : vec3(grey);
 	}
 	if (u_adjust == 3) {
 		vec3 h = toHsl(c);
-		h.x = fract(h.x + u_hsl.x / 360.0);
-		h.y = u_hsl.y < 0.0 ? h.y * (1.0 + u_hsl.y) : h.y + (1.0 - h.y) * u_hsl.y;
-		h.z = u_hsl.z < 0.0 ? h.z * (1.0 + u_hsl.z) : h.z + (1.0 - h.z) * u_hsl.z;
+		if (u_colorize > 0.5) {
+			float l = clamp(lum(c), 0.0, 1.0), z = u_hsl.z;
+			l = z < 0.0 ? l * (1.0 + z) : l + (1.0 - l) * z;
+			return clamp(fromHsl(vec3(fract(u_hsl.x), u_hsl.y, l)), 0.0, 1.0);
+		}
+		vec3 d = u_hsl;
+		for (int i = 0; i < 6; i++) {
+			vec4 b = u_hrBounds[i];
+			float x = fract(h.x - b.x), rise = fract(b.y - b.x), full = fract(b.z - b.x), end = fract(b.w - b.x);
+			float w = x < rise ? x / max(rise, 0.00001) : x <= full ? 1.0 : x < end ? 1.0 - (x - full) / max(end - full, 0.00001) : 0.0;
+			d += w * step(0.001, h.y) * u_hrDelta[i];
+		}
+		h.x = fract(h.x + d.x);
+		h.y = d.y < 0.0 ? h.y * (1.0 + max(d.y, -1.0)) : h.y + (1.0 - h.y) * min(d.y, 1.0);
+		h.z = d.z < 0.0 ? h.z * (1.0 + max(d.z, -1.0)) : h.z + (1.0 - h.z) * min(d.z, 1.0);
 		return clamp(fromHsl(h), 0.0, 1.0);
 	}
 	if (u_adjust == 2)
 		return vec3(dot(c, vec3(0.299, 0.587, 0.114)) * 255.0 >= u_level - 0.5 ? 1.0 : 0.0);
 	vec3 v;
 	for (int i = 0; i < 3; i++) {
-		float channel = texelFetch(u_lut, ivec2(int(c[i] * 255.0 + 0.5), i + 1), 0).r;
+		// (the table is of 0..1: a float picture's colour beyond it, or below, takes its ends)
+		float channel = texelFetch(u_lut, ivec2(clamp(int(c[i] * 255.0 + 0.5), 0, 255), i + 1), 0).r;
 		v[i] = texelFetch(u_lut, ivec2(int(channel * 255.0 + 0.5), 0), 0).r;
 	}
 	return v;
 }
 
 // how much of the layer a mask leaves at a pixel of the canvas: inverted if it says so, and what it hides made less by its density
-float masked(sampler2D mask, ivec2 p, vec2 origin, vec2 size, float outside, float invert, float density) {
-	ivec2 m	= p - ivec2(origin);
-	float v	= any(lessThan(m, ivec2(0))) || any(greaterThanEqual(m, ivec2(size))) ? outside : texelFetch(mask, m, 0).r;
-	return 1.0 - (1.0 - (invert > 0.5 ? 1.0 - v : v)) * density;
+float masked(sampler2D mask, ivec2 canvas, ivec4 rect, vec4 params) {
+	if (params.z < 0.5)
+		return 1.0;
+	float v	= any(lessThan(canvas, rect.xy)) || any(greaterThanEqual(canvas, rect.zw)) ? params.x : texelFetch(mask, canvas - rect.xy, 0).r;
+	return 1.0 - (1.0 - (params.y > 0.5 ? 1.0 - v : v)) * params.w;
 }
 
 void main() {
 	ivec2 p		= ivec2(gl_FragCoord.xy);
 	vec4 below	= texelFetch(u_backdrop, p, 0);
 
-	ivec2 q		= p - ivec2(u_origin);
-	if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, ivec2(u_size)))) {
+	ivec2 q		= p - u_rect.xy;
+	if (any(lessThan(p, u_rect.xy)) || any(greaterThanEqual(p, u_rect.zw))) {
 		fragColor = below;
 		return;
 	}
@@ -198,10 +209,7 @@ void main() {
 	vec4 layer	= u_adjust > 0 ? vec4(adjusted(below.rgb), 1.0) : texelFetch(u_layer, q, 0);
 	int mode	= int(u_mode + 0.5);
 	float shown	= u_opacity;
-	if (u_hasMask > 0.5)
-		shown *= masked(u_mask, p, u_maskOrigin, u_maskSize, u_maskDefault, u_maskInvert, u_maskDensity);
-	if (u_hasVmask > 0.5)
-		shown *= masked(u_vmask, p, u_vmaskOrigin, u_vmaskSize, u_vmaskDefault, u_vmaskInvert, u_vmaskDensity);
+	shown		*= masked(u_mask, p, u_maskRect, u_maskParams) * masked(u_vmask, p, u_vmaskRect, u_vmaskParams);
 	if (u_through > 0.5) {
 		// (mixed premultiplied, as the backdrop and what was made over it may differ in alpha)
 		float alpha	= mix(below.a, layer.a, shown);

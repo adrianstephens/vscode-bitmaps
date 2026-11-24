@@ -16,6 +16,7 @@ const shim = name => path.join(__dirname, 'shims', name);
 const bundles = {
 	scad: 'src/scad/render.ts',
 	mesh: 'src/meshmodel.ts',
+	fonts: 'src/fonts.ts',
 };
 
 (async () => {

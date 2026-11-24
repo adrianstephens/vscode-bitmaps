@@ -23,17 +23,15 @@
 	<link rel="stylesheet" href="../assets/bitmap.css">
 	<link rel="stylesheet" href="../assets/cascade.css">
 </head>
-<body style="--cascade-size:32px;--cascade-scale:1;--cascade-magnify:1.6">
+<body style="--cascade-size:32px;--cascade-scale:1;--cascade-magnify:1.6;--cascade-glass:0">
 	<div id="bitmap-root">
 		<div id="bitmap-main">
 			<div id="bitmap-stage">
 				<canvas id="viewport"></canvas>
-				<canvas id="overlay" class="hidden"></canvas>
-				<canvas id="transform-overlay" class="hidden"></canvas>
 			</div>
 		</div>
 	</div>
 	<!-- the page talks to this instead of to the extension: it must exist before the page's modules run -->
-	<script type="module" src="./host.js"></script>
+	<script type="module" src="./bitmap-host.js"></script>
 </body>
 </html>

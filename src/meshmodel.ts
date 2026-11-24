@@ -1,8 +1,9 @@
 // A mesh model as the mesh viewer's page takes it, and the work on it that the application around it asks for: reading a file, simplifying
 // to a tolerance, and writing a format. No `vscode` here (the extension's MeshViewer and a web page's host both use it).
 import * as bitmap from '@isopodlabs/binary_bitmaps';
-import { Model, Mesh, Material, Attribute, placed, transform, faceTriangles, formatOf, STL, OBJ, PLY, GLB, GLTF, ThreeMF, smoothNormals, progressive, type Progression } from '@isopodlabs/binary_meshes';
-import type { RenderData, MeshData, InstanceData, TextureData } from '../webview/mesh';
+import { float3x4 } from '@isopodlabs/maths/vector';
+import { Model, Mesh, Material, Attribute, type Beads, placed, transform, faceTriangles, formatOf, STL, OBJ, PLY, GLB, GLTF, ThreeMF, smoothNormals, progressive, type Progression } from '@isopodlabs/binary_meshes';
+import type { RenderData, MeshData, InstanceData, TextureData } from '../webview/meshEditor';
 
 const DEFAULT_COLOR = [0.72, 0.76, 0.82, 1];
 
@@ -14,15 +15,8 @@ function valueAt<T>(a: Attribute<T> | undefined, f: number, k: number, v: number
 	return i >= 0 ? a.values[i] : undefined;
 }
 
-// what a face is, in words: its material, and the face sets (layers, groups, volumes...) it is in
-function faceLabels(mesh: Mesh, materials: Material[]) {
-	const parts: string[][] = mesh.faces.map((_, f) => {
-		const m = mesh.faceMaterials?.[f] ?? -1;
-		return m >= 0 ? [`material ${materials[m]?.name ?? m}`] : [];
-	});
-	for (const [kind, sets] of Object.entries(mesh.faceSets ?? {}))
-		for (const [name, faces] of Object.entries(sets))
-			faces.forEach(f => parts[f].push(`${kind} ${name}`));
+// each of a list of what things are, in words, as an index into the different words
+function labelled(parts: Iterable<string[]>) {
 	const labels: string[] = [], index = new Map<string, number>();
 	const faceLabels = Uint32Array.from(parts, p => {
 		const label = p.join(', ');
@@ -32,6 +26,20 @@ function faceLabels(mesh: Mesh, materials: Material[]) {
 	});
 	return {labels, faceLabels};
 }
+
+// what a face is: its material, and the face sets (layers, groups, volumes...) it is in
+function faceLabels(mesh: Mesh, materials: Material[]) {
+	const parts: string[][] = mesh.faces.map((_, f) => {
+		const m = mesh.faceMaterials?.[f] ?? -1;
+		return m >= 0 ? [`material ${materials[m]?.name ?? m}`] : [];
+	});
+	for (const [kind, sets] of Object.entries(mesh.faceSets ?? {}))
+		for (const [name, faces] of Object.entries(sets))
+			faces.forEach(f => parts[f].push(`${kind} ${name}`));
+	return labelled(parts);
+}
+
+const rgba8 = (c: number[]) => c.map(x => Math.round(Math.min(1, Math.max(0, x)) * 255));
 
 export function meshData(mesh: Mesh, materials: Material[], textures: (TextureData | undefined)[]): MeshData {
 	const material = (f: number) => materials[mesh.faceMaterials?.[f] ?? -1];
@@ -70,7 +78,7 @@ export function meshData(mesh: Mesh, materials: Material[], textures: (TextureDa
 			normals.set([normal.x, normal.y, normal.z], i * 3);
 		const c = valueAt(mesh.colors, f, k, v);
 		const rgba = c ? [c.x, c.y, c.z, c.w] : material(f)?.color ? [material(f).color!.x, material(f).color!.y, material(f).color!.z, material(f).color!.w] : DEFAULT_COLOR;
-		colors.set(rgba.map(x => Math.round(Math.min(1, Math.max(0, x)) * 255)), i * 4);
+		colors.set(rgba8(rgba), i * 4);
 		const uv = uvs && valueAt(mesh.uvs, f, k, v);
 		if (uv)
 			uvs!.set([uv.x, uv.y], i * 2);
@@ -91,6 +99,23 @@ export function meshData(mesh: Mesh, materials: Material[], textures: (TextureDa
 	return {positions, normals, colors, uvs, faces, edges, runs, lines, ...faceLabels(mesh, materials)};
 }
 
+// A 3D print's extruded moves as they are, for the page to draw each as its true shape, and its travel moves as lines;
+// labelled by material, layer and (when there are several) tool, as the G-code reader's mesh labels its faces
+function beadData(beads: Beads, travels: Float64Array, materials: Material[]): MeshData {
+	const n = beads.layers.length, colors = new Uint8Array(n * 4), tools = new Set(beads.tools).size > 1;
+	const colour = materials.map(m => rgba8(m.color ? [m.color.x, m.color.y, m.color.z, m.color.w] : DEFAULT_COLOR));
+	beads.materials.forEach((m, i) => colors.set(colour[m] ?? rgba8(DEFAULT_COLOR), i * 4));
+	const parts = Array.from({length: n}, (_, i) => [
+		`material ${materials[beads.materials[i]]?.name ?? beads.materials[i]}`, `layer ${beads.layers[i] + 1}`, ...(tools ? [`tool ${beads.tools[i]}`] : [])
+	]);
+	return {
+		positions: new Float32Array(0), colors: new Uint8Array(0), faces: new Float32Array(0), edges: new Float32Array(0), runs: [],
+		lines: new Float32Array(travels),
+		beads: {ends: new Float32Array(beads.ends), sizes: new Float32Array(beads.sizes), colors},
+		...labelled(parts),
+	};
+}
+
 // a texture's pixels, by what its bytes say it is
 async function decode(data: Uint8Array): Promise<TextureData> {
 	const image = bitmap.PNG.check(data) ? await bitmap.PNG.load(data)
@@ -98,6 +123,7 @@ async function decode(data: Uint8Array): Promise<TextureData> {
 		: data[0] === 0x42 && data[1] === 0x4D ? bitmap.BMP.load(data)
 		: data[0] === 0x47 && data[1] === 0x49 ? bitmap.GIF.load(data)
 		: bitmap.WebP.check(data) ? bitmap.WebP.load(data)
+		: bitmap.HEIC.check(data) ? bitmap.HEIC.load(data)
 		: bitmap.TGA.load(data);
 	const {width, height, pixels} = await image.getPixels({plane: 'RGBA'});
 	return {width, height, data: new Uint8ClampedArray(pixels)};
@@ -119,8 +145,10 @@ export async function renderData(model: Model, format: string): Promise<RenderDa
 		}
 	}));
 
-	const meshes = new Map<Mesh, number>(), data: MeshData[] = [];
-	const instances: InstanceData[] = placed(model.build).map(({mesh, transform: m}) => {
+	// (a G-code's beads are drawn as they are, so its mesh, made when first read, is not)
+	const beads = model.extras.beads as Beads | undefined;
+	const meshes = new Map<Mesh, number>(), data: MeshData[] = beads ? [beadData(beads, model.extras.travels as Float64Array, model.materials)] : [];
+	const instances: InstanceData[] = beads ? [{mesh: 0, transform: float3x4.identity(), object: model.objects[0].name ?? ''}] : placed(model.build).map(({mesh, transform: m}) => {
 		if (!meshes.has(mesh)) {
 			meshes.set(mesh, data.length);
 			data.push(meshData(mesh, model.materials, textures));
@@ -137,6 +165,7 @@ export async function renderData(model: Model, format: string): Promise<RenderDa
 	}
 
 	const triangles	= data.reduce((n, d) => n + d.faces.length / 3, 0);
+	const moves		= data.reduce((n, d) => n + (d.beads?.sizes.length ?? 0) / 2, 0);
 	const segments	= data.reduce((n, d) => n + d.lines.length / 6, 0);
 	const drawn		= instances.reduce((n, i) => n + data[i.mesh].faces.length / 3, 0);
 	return {
@@ -148,7 +177,7 @@ export async function renderData(model: Model, format: string): Promise<RenderDa
 		info:		[
 			format.slice(1).toUpperCase(),
 			`${data.length} mesh${data.length === 1 ? '' : 'es'}${instances.length !== data.length ? `, ${instances.length} placed` : ''}`,
-			`${triangles.toLocaleString()} triangles${drawn !== triangles ? ` (${drawn.toLocaleString()} drawn)` : ''}`,
+			moves ? `${moves.toLocaleString()} extruded moves` : `${triangles.toLocaleString()} triangles${drawn !== triangles ? ` (${drawn.toLocaleString()} drawn)` : ''}`,
 			segments ? `${segments.toLocaleString()} line segments` : '',
 			model.materials.length ? `${model.materials.length} material${model.materials.length === 1 ? '' : 's'}` : '',
 			model.unit ?? '',
@@ -197,15 +226,21 @@ export class MeshModel {
 		return model;
 	}
 
-	// each mesh the build places, once, simplified to `maxError` and as the page takes them; built a little at a time, and given up
-	// when `cancelled` (the model has been replaced meanwhile)
-	async simplify(maxError: number, cancelled: () => boolean = () => false): Promise<MeshData[]> {
+	// each mesh the build places, once, simplified to `maxError` and as the page takes them. The collapses are built a little at a time
+	// and shared by every call, so they are given up only when the model is replaced; `cancelled` (the caller no longer wants this
+	// tolerance) only stops the replay, leaving what was built for the next call.
+	simplify(maxError: number, cancelled: () => boolean = () => false): Promise<MeshData[]> {
 		const model = this.model;
 		if (!model)
-			return [];
-		const yielding = bitmap.Yielder(15, cancelled);
+			return Promise.resolve([]);
+		const yielding = bitmap.Yielder(15, () => this.model !== model);
 		this.progressions ??= Promise.all([...new Set(placed(model.build).map(p => p.mesh))].map(m => progressive(m, {}, yielding)));
-		return (await this.progressions).map(p => meshData(p.within(maxError), model.materials, []));
+		return this.progressions.then(async prog => {
+			// the replay keeps everything else from running, so a request waits a turn first: the cancels (and newer requests) that came in
+			// while the last replay went on are then seen, and only the latest of a drag's requests is replayed
+			await new Promise(resolve => setTimeout(resolve));
+			return cancelled() ? [] : prog.map(p => meshData(p.within(maxError), model.materials, []));
+		});
 	}
 
 	// the meshes of the model, simplified to the tolerance, placed and made one

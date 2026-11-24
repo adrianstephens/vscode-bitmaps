@@ -45,7 +45,7 @@
 		{
 			"label": "Open Extension Dev Window",
 			"type": "shell",
-			"command": "NODE_PRESERVE_SYMLINKS=1 code --extensionDevelopmentPath=${workspaceFolder} --inspect-brk-extensions=9230 /Volumes/DevSSD/dev/github/openscad",
+			"command": "NODE_PRESERVE_SYMLINKS=1 code --extensionDevelopmentPath=${workspaceFolder} --inspect-brk-extensions=9230 /Volumes/DevSSD/dev/packages/binary",
 			"problemMatcher": [],
 			"dependsOn": "npm: watch-link"
 		},
@@ -81,6 +81,13 @@
 			},
 			"problemMatcher": [],
 			"dependsOn": "PACKAGE"
+		},
+		{
+			"label": "web deploy",
+			"type": "shell",
+			"command": "D=/Volumes/Web/orbiscrude/editors && rsync -rRL --no-perms --delete --exclude=.DS_Store --exclude='*.map' --exclude='*.d.ts' --exclude=serve.log package.json web assets out/webview out/web $D/ && for p in vscode_utils maths binary binary_ml xml binary_bitmaps binary_fonts; do mkdir -p $D/node_modules/@isopodlabs/$p && rsync -rL --no-perms --delete --exclude=.DS_Store --exclude='*.map' --exclude='*.d.ts' --exclude=serve.log --include='esm/***' --include='dist/***' --include='assets/***' --exclude='*' node_modules/@isopodlabs/$p/ $D/node_modules/@isopodlabs/$p/ || exit 1; done",
+			"problemMatcher": [],
+			"dependsOn": "web: start"
 		}
 	],
 	"inputs": [

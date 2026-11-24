@@ -32,7 +32,7 @@ const files = new FileReader();
 
 (async () => {
 	// (text() finds its fonts in the system's, which are looked for once, as the extension does before its first render)
-	await require('../out/src/fonts.js').buildIndex();
+	await require('../out/src/fonts.js').localFonts();
 	if (!fs.existsSync(ROOT)) {
 		console.log(`${ROOT} not found -- skipping (this survey only runs where the openscad checkout is available)`);
 		process.exit(0);

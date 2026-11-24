@@ -28,13 +28,22 @@ html, body {
   min-height: 0;
 }
 
-#overlay, #transform-overlay {
+.overlay {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   pointer-events: none;
 }
+
+/* the grid, its strips and the guides over the picture (common/guides.ts draws them as it does the path editor's rulers, in
+   pathedit.css): white strips, and a grid that shows over any picture */
+#guides .insp-minor { stroke: rgb(128, 128, 128); stroke-opacity: 0.4; }
+#guides .insp-major { stroke: rgb(128, 128, 128); stroke-opacity: 0.8; }
+#guides .insp-ruler { fill: #fff; fill-opacity: 0.9; stroke: none; }
+#guides .insp-ruler-ticks { stroke: #000; stroke-opacity: 0.4; }
+#guides .insp-ruler-labels text { fill: #000; }
+#guides .insp-minor, #guides .insp-major, #guides .insp-guide, #guides .insp-ruler-ticks { shape-rendering: crispEdges; }
 
 #viewport {
   flex: 1;

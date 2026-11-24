@@ -84,6 +84,13 @@ tray_spacing   = 2 * cell_r + tray_wall;
 tray_floor     = 3;
 tray_wall_h    = 15;			// the tray's own walls: shorter than a die, just enough to separate settled dice
 tray_h         = tray_floor + tray_wall_h;
+fit            = 0.4;			// total clearance so the lid's skirt slips into the tray's groove rather than jamming
+// the lid's skirt drops into a groove between the tray's outer wall and its rim; sized for the lid already printed,
+// whose skirt runs from tray_wall + 0.5 to tray_wall + 2 (so it is 1.5 thick), with fit / 2 free on each side
+groove_in      = tray_wall + 0.5 - fit / 2;
+groove_out     = tray_wall + 2 + fit / 2;
+rim            = 1.5;				// the rim outside that groove
+groove_floor   = 4;
 
 // one centre die, six in a ring around it
 tray_centres = [[0, 0], for (a = [0 : 60 : 300]) [tray_spacing * cos(a), tray_spacing * sin(a)]];
@@ -96,53 +103,39 @@ module tray_area(r, off)
 	offset(r = off) hull() tray_holes(r);
 
 module tray() {
-/*	color([1,1,1], $metallic=1) union() {
-	difference() {
-		linear_extrude(tray_h) tray_area(cell_r, tray_wall * 2);
-		translate([0, 0, tray_floor])
-			linear_extrude(tray_wall_h + 1)
-				tray_holes(cell_r);
-	}
+	union() {
+		difference() {
+			linear_extrude(tray_h) tray_area(cell_r, groove_in);
+			translate([0, 0, tray_floor])
+				linear_extrude(tray_wall_h + 1)
+					tray_holes(cell_r);
+		}
 
-	difference() {
-		linear_extrude(tray_h) tray_area(cell_r, tray_wall * 2 + 3);
-		translate([0,0,4]) linear_extrude(tray_h) tray_area(cell_r, tray_wall * 2 + 1.5);
-	}
-	}
-*/	difference() {
-		linear_extrude(tray_h) tray_area(cell_r, tray_wall * 3);
-		translate([0,0,1]) linear_extrude(tray_h) tray_area(cell_r, tray_wall * 3 - 1);
+		difference() {
+			linear_extrude(tray_h) tray_area(cell_r, groove_out + rim);
+			translate([0, 0, groove_floor]) linear_extrude(tray_h) tray_area(cell_r, groove_out);
+		}
 	}
 }
 
-module lid() {
-	color([0,1,0]) tray();
-	fit     = 0.4;								// total clearance so the lid slips over the tray's wall rather than jamming
-	cavity  = 2 * die_r + 30;	// together with the tray's own wall height, enough for a die to tumble
+// the lid: a rounded shell whose skirt drops into the tray's groove (fit / 2 free on each side), with a ledge inside the
+// skirt that rests on the tray's outer wall
+skirt_h = 10;								// skirt below the ledge -- short of the groove's depth, so the ledge is what it rests on
+cavity  = 2 * die_r + 30;					// together with the tray's own wall height, enough for a die to tumble
+lid_r   = 20;								// rounding of the lid's top edges
 
-	//minkowski() {
-	//	linear_extrude(1) tray_area(cell_r, tray_wall + fit + 1 - 20);
-	//	sphere(r = 20);
-	//}
-
-//	color(function(x, y, z) [x, y, z] / 100)
-	color([0.5,0.5,0.5,0])
-	translate([0,0,14])
-	rotate([0,0,0]) {
+module lid()
 	difference() {
-		minkowski() {linear_extrude(cavity) tray_area(cell_r, tray_wall + 2 - 20); sphere(r = 20);}
-		translate([0, 0, -50]) cube([200,200,100], center=true);
+		minkowski() {linear_extrude(cavity) tray_area(cell_r, groove_out - fit / 2 - lid_r); sphere(r = lid_r);}
+		translate([0, 0, -150]) cube([300, 300, 300], center = true);
 		translate([0, 0, -2])
-			minkowski() {linear_extrude(cavity) tray_area(cell_r, tray_wall - 20 - 1.5); sphere(r = 20);}
-		translate([0, 0, 10-cavity])
-			linear_extrude(cavity) tray_area(cell_r, tray_wall +.5);
-		translate([0, 0, cavity + 20 - 1])
+			minkowski() {linear_extrude(cavity) tray_area(cell_r, tray_wall - lid_r - 1.5); sphere(r = lid_r);}
+		translate([0, 0, skirt_h - cavity])
+			linear_extrude(cavity) tray_area(cell_r, groove_in + fit / 2);
+		translate([0, 0, cavity + lid_r - 1])
 			linear_extrude(1)
 				text("Beegle", size = 40, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
 	}
-	}
-
-}
 
 if (set >= 0) {
 	labelled_die(letterSets[set]);
@@ -155,15 +148,16 @@ if (set >= 0) {
 
 } else if (set == -2) {			// the tray, with a die (unlabelled) resting in each cell
 	tray();
-	//for (c = tray_centres)
-	//	translate([c[0], c[1], tray_floor + die_r])
-	//		die();
+//	for (c = tray_centres)
+//		translate([c[0], c[1], tray_floor + die_r])
+//			die();
 
 } else if (set == -3) {			// the lid on its own
 	lid();
 
-} else if (set == -4) {			// tray and lid stacked, as they sit when closed
+} else if (set == -4) {			// tray and lid, as they sit when closed: the lid's ledge on the tray's outer wall
 	tray();
-	translate([0, 0, tray_h])
-		lid();
+	color([0.5, 0.5, 0.5, 0])
+		translate([0, 0, tray_h - skirt_h])
+			lid();
 }

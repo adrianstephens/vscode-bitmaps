@@ -48,12 +48,12 @@ const decimate = (px: ArrayLike<number> & {length: number}, w: number, h: number
 	let ready!: () => void, got!: (r: any) => void;
 	const readyP = new Promise<void>(r => ready = r), result = new Promise<any>(r => got = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: 400, height: 300, bitmap: true,
+		script: 'bitmap/bitmap.js', width: 400, height: 300, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any) => m.command === 'ready' ? ready() : 'resultId' in m && m.resultId === 1 ? got(m.result) : undefined,
 	});
 	await readyP;
-	await view.send({command: 'load2d', image: {data: new Uint8ClampedArray(W * H * 4), width: W, height: H}, layers});
+	await view.send({command: 'load', image: {data: new Uint8ClampedArray(W * H * 4), width: W, height: H, layers}});
 	await pause(1500);
 	await view.send({command: 'getTexture', type: 'image/x-rgba', requestId: 1});
 	const ours: Uint8Array | undefined = (await result)?.data;

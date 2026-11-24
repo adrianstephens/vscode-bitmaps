@@ -6,7 +6,7 @@ import { gguf } from '@isopodlabs/binary_ml';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import type { JSX } from '@isopodlabs/vscode_utils/jsx-runtime';
 import { webviewPage } from './BitmapViewer';
-import type { TensorOut, TensorIn, TensorShader, Quant } from '../webview/tensor';
+import type { TensorOut, TensorIn, TensorShader, Quant } from '../webview/tensorViewer';
 import { files, setActiveViewer, readShader } from './extension';
 
 // Turns a tensor (e.g. from a GGUF file) into a grid of values to draw, reading only what is needed to fill it.
@@ -455,7 +455,7 @@ class GgufViewer extends webview.Panel<TensorOut, TensorIn> {
 		};
 		// the metadata and the tensors are in the page, rather than sent when the viewer is ready
 		const {metadata, tensors} = document.gguf;
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/tensor.js', 'GGUF Tensors', [
+		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/tensorViewer.js', 'GGUF Tensors', [
 			<div id="sidebar">
 				<div id="meta-pane" class={Object.keys(metadata).length ? 'pane' : 'pane hidden'}>
 					<div class="pane-title">Metadata</div>

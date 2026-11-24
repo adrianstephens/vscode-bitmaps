@@ -1,4 +1,4 @@
-// Trace to SVG in the bitmap viewer's page (npx tsc -b first, then npx ts-node -O '{"lib":["es2022","dom"]}' test/tracepage.ts): a picture of
+// Trace in the bitmap viewer's page (npx tsc -b first, then npx ts-node -O '{"lib":["es2022","dom"]}' test/tracepage.ts): a picture of
 // gradient and flat regions is traced, and the markup the page sends to be saved is drawn again and compared with the picture.
 // Neighbouring shapes share their edges, so nothing shows between them. Traced to layers, the picture is the background of shape layers
 // (a gradient or colour each, and the ink lines of each width), which make it again, and one undo takes them away.
@@ -11,12 +11,14 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 (async () => {
 	const problems: string[] = [], edits: string[] = [];
 	let ready: () => void, svg = '';
+	const waiting = new Map<number, (r: any) => void>();
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: 700, height: 500, bitmap: true, programs: true,
+		script: 'bitmap/bitmap.js', width: 700, height: 500, bitmap: true, programs: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail')) problems.push(m); },
 		host: (m: any, reply: (r: any) => void) => {
-			if (m.command === 'ready') ready();
+			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
+			else if (m.command === 'ready') ready();
 			else if (m.command === 'saveSvg') svg = m.text;
 			else if (m.command === 'edited') edits.push(m.label);
 			else if (m.command === 'error') problems.push(m.message);
@@ -35,17 +37,33 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			else if ((x - 115) ** 2 + (y - 80) ** 2 < 24 ** 2) c = [40, 170, 60];
 			pic.set([...c, 255], (y * w + x) * 4);
 		}
-	await send({command: 'load2d', image: {data: pic, width: w, height: h}});
+	await send({command: 'load', image: {data: pic, width: w, height: h}});
 	await pause(500);
 	await view.page.keyboard.press('Escape');
 
+	// run without its settings (or with ones that are not numbers, or nowhere to go), it is refused
+	check(await items.run(view.page, 'trace', {output: 'svg'}) === false && await items.run(view.page, 'trace', {output: 'layers', tolerance: 'big'}) === false
+		&& await items.run(view.page, 'trace', {tolerance: 12}) === false, 'a trace run without its settings or output is refused');
+
+	// Trace's settings (gradient regions, ink lines, each a value or off), turned on or off by clicking them, as the kind asks
+	const strip = ['Filters', 'Trace'];
+	const isOn = async (i: number) => !(await items.faces(view.page, strip))[i].includes('off');
+	const settle = async (kind: string) => {
+		const want = [kind !== 'lines', kind !== 'shapes'];
+		for (const [i, id] of ['Gradient regions', 'Ink lines'].entries())
+			if (await isOn(i) !== want[i])
+				await items.choose(view.page, [...strip, id]);
+	};
 	// traced as one of shapes, lines or both, the SVG sent to be saved
 	const trace = async (kind: string) => {
 		svg = '';
-		await items.choose(view.page, ['filters', 'traceSvg', kind]);
+		await settle(kind);
+		await items.choose(view.page, [...strip, 'traced, and saved']);
 		for (let i = 0; i < 100 && !svg; i++) await pause(100);
 		return svg;
 	};
+	const trip = await items.captions(view.page, strip);
+	check(trip.length === 5 && trip[0].startsWith('Gradient regions') && trip[1].startsWith('Ink lines') && trip[2].includes('made of the pixels') && trip[3].includes('traced, and saved') && trip[4].includes('traced, as shape layers'), `Trace's strip is its two settings and where it goes (${trip.join(' | ')})`);
 	// drawn again, on nothing (so that a gap between shapes shows)
 	const draw = (text: string, w: number, h: number): Promise<number[]> => view.page.evaluate(async (text: string, w: number, h: number) => {
 		const img = new Image();
@@ -99,10 +117,16 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 
 	// the layers of the picture, and what they make
 	const layers = (): Promise<{kind: string, name: string, left: number, top: number, width: number, height: number, blocks: string[]}[]> => view.page.evaluate(`(async () => {
-		const {mode} = await import('/out/webview/modes.js');
+		const {mode} = await import('/out/webview/bitmap/modes.js');
 		return (mode.stack?.layers ?? []).map(l => ({kind: l.kind, name: l.name, left: l.left, top: l.top, width: l.image?.width, height: l.image?.height, blocks: Object.keys(l.blocks ?? {})}));
 	})()` as any);
-	const picture = (): Promise<number[]> => view.page.evaluate(`(async () => Array.from((await import('/out/webview/modes.js')).mode.picture().data))()` as any);
+	let rid = 100;
+	const picture = async (): Promise<number[]> => {
+		const id = ++rid;
+		const got = new Promise<any>(r => waiting.set(id, r));
+		await send({command: 'getTexture', type: 'image/x-rgba', requestId: id});
+		return Array.from(new Uint8ClampedArray((await got).data));
+	};
 	// chosen, and waited for until it is a new edit (undoing makes none)
 	const choose = async (ids: string[], label: string) => {
 		const before = edits.length;
@@ -112,7 +136,8 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	const away = (a: number[], b: ArrayLike<number>) => { let e = 0; for (let i = 0; i < a.length; i += 4) e += (Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2])) / 3; return e / (a.length / 4); };
 
 	// traced to layers: the picture becomes the background of a shape layer for each region, which make it again
-	await choose(['filters', 'traceLayers', 'shapes'], 'Trace to Layers');
+	await settle('shapes');
+	await choose([...strip, 'traced, as shape layers'], 'Trace to Layers');
 	let made = await layers();
 	const shapes = made.filter(l => l.kind === 'shape');
 	check(made.length === 5 && made[0].name === 'Background' && shapes.length === 4, `a shape layer for each region over the picture (${made.map(l => l.kind + ' ' + l.name).join(', ')})`);
@@ -134,7 +159,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			if (Math.abs(r - 30) < 1.5 || (y >= 98 && y < 103 && x >= 20 && x < 140))
 				ink.fill(0, (y * w + x) * 4, (y * w + x) * 4 + 3);
 		}
-	await send({command: 'load2d', image: {data: ink, width: w, height: h}});
+	await send({command: 'load', image: {data: ink, width: w, height: h}});
 	await pause(500);
 	await view.page.keyboard.press('Escape');
 	await trace('lines');
@@ -154,7 +179,8 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	check(both / either > 0.75, `the strokes cover the ink (overlap ${(both / either).toFixed(2)})`);
 
 	// to layers: the ink lines of each width are one layer of strokes
-	await choose(['filters', 'traceLayers', 'lines'], 'Trace to Layers');
+	await settle('lines');
+	await choose([...strip, 'traced, as shape layers'], 'Trace to Layers');
 	made = await layers();
 	const inks = made.filter(l => l.name.startsWith('Ink'));
 	check(inks.length === 2 && inks.every(l => l.kind === 'shape' && l.blocks.includes('vstk')), `a stroked layer for each width (${made.map(l => l.name).join(', ')})`);
@@ -171,6 +197,19 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 
 	await trace('both');
 	check(/<linearGradient|fill="#/.test(svg) && /stroke="#000"/.test(svg), 'both is shapes and strokes');
+
+	// a setting's wheel goes below its least to off, and from off back to its least; its presets start with off
+	const inkItem = [...strip, 'Ink lines'], face = async () => (await items.faces(view.page, strip))[1];
+	check((await items.captions(view.page, inkItem))[0].startsWith('Ink lines: how much darker'), 'off is the first preset');
+	await items.choose(view.page, [...inkItem, 'in levels 4']);
+	await items.turn(view.page, inkItem, -1);
+	const least = await face();
+	await items.turn(view.page, inkItem, -1);
+	const off = await face();
+	await items.turn(view.page, inkItem, -1);
+	const still = await face();
+	await items.turn(view.page, inkItem, 1);
+	check(least.includes('>2<') && off.includes('off') && still.includes('off') && (await face()).includes('>2<'), `the wheel takes it 4 → 2 → off → off → 2 (${[least, off, still, await face()].map(f => f.replace(/<[^>]*>/g, ' ').trim()).join(', ')})`);
 	check(problems.length === 0, `no problems ${problems.join('; ')}`);
 	await view.close?.();
 	process.exit(bad ? 1 : 0);

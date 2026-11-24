@@ -3,7 +3,6 @@
 // layer it was Alt-clicked on while painting on another, and with 'All layers' from what the picture shows.
 // Run: npx tsc -b, then TS_NODE_TRANSPILE_ONLY=1 npx ts-node test/stamptool.ts
 const {openPage, pause} = require('./pagehost');
-const {menu} = require('./cascadehost');		// (for the stamp's own options, which are the tools')
 import * as items from './menuitems';
 
 let bad = 0;
@@ -16,7 +15,7 @@ const W = 700, H = 500;
 	let ready: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail') && !m.includes('GPU stall')) { console.log('   page:', m); bad++; } },
 		host: (m: any, reply: (r: any) => void) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -56,7 +55,7 @@ const W = 700, H = 500;
 		for (let y = 0; y < h; y++)
 			for (let x = 0; x < w; x++)
 				data.set([x * 2, y * 3, 100, 255], (y * w + x) * 4);
-		await send({command: 'load2d', image: {data, width: w, height: h}});
+		await send({command: 'load', image: {data, width: w, height: h}});
 		await pause(500);
 		await page.keyboard.press('s');
 		const at = where(w, h);
@@ -76,13 +75,11 @@ const W = 700, H = 500;
 		check(same(px(r, 60, 40), [40, 120, 100, 255]), `an aligned stroke keeps the offset (${px(r, 60, 40)})`);
 
 		// not aligned: each stroke starts from the source again
-		await menu(page, ...at(50, 70), ['paint', 'stamp', 'aligned']);
-		await page.keyboard.press('Escape');
+		await items.choose(page, ['Paint', 'Clone Stamp', 'Aligned']);
 		await stroke(at, 60, 60, 62, 60);
 		r = await raw();
 		check(same(px(r, 60, 60), [40, 60, 100, 255]), `not aligned, a stroke starts from the source (${px(r, 60, 60)})`);
-		await menu(page, ...at(50, 70), ['paint', 'stamp', 'aligned']);
-		await page.keyboard.press('Escape');
+		await items.choose(page, ['Paint', 'Clone Stamp', 'Aligned']);
 
 		await send({command: 'undo'});
 		await send({command: 'undo'});
@@ -99,10 +96,10 @@ const W = 700, H = 500;
 		for (let y = 10; y < 30; y++)
 			for (let x = 10; x < 30; x++)
 				square.set([255, 0, 0, 255], (y * w + x) * 4);
-		await send({command: 'load2d', image: {data: square.slice(), width: w, height: h}, layers: [
+		await send({command: 'load', image: {data: square.slice(), width: w, height: h, layers: [
 			{name: 'square', left: 0, top: 0, width: w, height: h, opacity: 1, visible: true, blend: 'norm', data: square},
 			{name: 'over', left: 0, top: 0, width: w, height: h, opacity: 0.5, visible: true, blend: 'norm', data: empty()},
-		]});
+		]}});
 		await pause(800);
 		await page.keyboard.press('s');
 		const at = where(w, h);
@@ -113,9 +110,9 @@ const W = 700, H = 500;
 		await stroke(at, 60, 20, 64, 20);
 		check(edits.length === before, `copying the empty layer onto itself changes nothing (${edits.slice(before)})`);
 
-		await items.choose(page, ['layer', 'layer-0']);
+		await items.choose(page, ['Layer', 'square']);
 		await setSource(at, 20, 20);
-		await items.choose(page, ['layer', 'layer-1']);
+		await items.choose(page, ['Layer', 'over']);
 		await stroke(at, 60, 20, 64, 20);
 		check(edits.at(-1) === 'Clone Stamp', `copying another layer is an edit (${edits.at(-1)})`);
 		let r = await raw(), p = px(r, 62, 20);
@@ -123,8 +120,7 @@ const W = 700, H = 500;
 		check(px(r, 20, 20)[3] === 255 && px(r, 62, 40)[3] === 0, `the rest as it was (${px(r, 20, 20)} ${px(r, 62, 40)})`);
 
 		// all layers: what the picture shows (there, the top's red at half), copied onto the top, which shows it at half again
-		await menu(page, ...at(50, 70), ['paint', 'stamp', 'sample', 'allLayers']);
-		await page.keyboard.press('Escape');
+		await items.choose(page, ['Paint', 'Clone Stamp', 'Sample', 'All layers']);
 		await setSource(at, 62, 20);
 		await stroke(at, 82, 20, 84, 20);
 		r = await raw(), p = px(r, 82, 20);

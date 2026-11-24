@@ -18,7 +18,7 @@ const W = 700, H = 500;
 	let ready: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail')) { console.log('   page:', m); bad++; } },
 		host: (m: any, reply: (r: any) => void) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -46,12 +46,16 @@ const W = 700, H = 500;
 		const v = x < 45 ? 80 : x >= 55 ? 180 : 80 + (x - 45) * 10;
 		ramp.set([v, v, v, 255], (y * 100 + x) * 4);
 	}
-	await send({command: 'load2d', image: {data: ramp, width: 100, height: 80}});
+	await send({command: 'load', image: {data: ramp, width: 100, height: 80}});
 	await pause(500);
 	let r = await raw();
 	const before = px(r, 44, 40)[0], after = px(r, 55, 40)[0];
 
-	await items.run(page, 'sharpen');
+	const made = edits.length;
+	check(await items.run(page, 'sharpen') === false && await items.run(page, 'boxBlur', {num: 'big'}) === false, 'a filter run without its parameters (or with wrong ones) is refused');
+	await pause(300);
+	check(edits.length === made, 'and is no edit');
+	await items.run(page, 'sharpen', {radius: 2});
 	await pause(500);
 	check(edits.at(-1) === 'Sharpen', `sharpen is an edit called Sharpen (${edits.at(-1)})`);
 	r = await raw();
@@ -66,7 +70,7 @@ const W = 700, H = 500;
 	// levels: the white point brought down with the wheel over its icon in the strip under Levels, applied by clicking Levels
 	const grey = new Uint8ClampedArray(100 * 80 * 4);
 	for (let i = 0; i < grey.length; i += 4) grey.set([100, 100, 100, 255], i);
-	await send({command: 'load2d', image: {data: grey, width: 100, height: 80}});
+	await send({command: 'load', image: {data: grey, width: 100, height: 80}});
 	await pause(500);
 	await page.keyboard.press('Escape');
 	await pause(200);
@@ -88,7 +92,11 @@ const W = 700, H = 500;
 	// (the GPU draws it over the picture, whose pixels are as they were until it is made an edit)
 	r = await raw();
 	check(px(r, 50, 40)[0] === 100, `the pixels are as they were while it is pointed at (${px(r, 50, 40)[0]})`);
-	const seen = (await shot()).at(Math.round((W - 100 * 7) / 2 + 50 * 7 + 3), Math.round((H - 80 * 7) / 2 + 40 * 7 + 3));
+	// (a pixel of the picture that the menu is not over, on the screen)
+	const spots = [[50, 40], [10, 40], [90, 40], [50, 10], [50, 70]].map(([x, y]) => [Math.round((W - 100 * 7) / 2 + x * 7 + 3), Math.round((H - 80 * 7) / 2 + y * 7 + 3)]);
+	const clear = await page.evaluate((spots: number[][]) => spots.find(([x, y]) => !document.elementFromPoint(x, y)?.closest('.cascade')), spots);
+	check(!!clear, 'some of the picture is not under the menu');
+	const seen = (await shot()).at(...(clear ?? spots[0]) as [number, number]);
 	check(seen[0] > 100, `it is shown while pointed at (${seen})`);
 	const lv = await page.$eval('.cascade:not(.hidden) .cascade-strip.shown [data-id="levels"]', (e: Element) => { const b = e.getBoundingClientRect(); return {x: b.x + b.width / 2, y: b.y + b.height / 2}; });
 	await page.mouse.click(lv.x, lv.y);
@@ -107,14 +115,14 @@ const W = 700, H = 500;
 	const w = 90, h = 70, noise = new Uint8ClampedArray(w * h * 4);
 	let seed = 7;
 	for (let i = 0; i < noise.length; i++) noise[i] = i % 4 === 3 ? 255 : ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) >> 16) & 255;
-	await send({command: 'load2d', image: {data: noise, width: w, height: h}});
+	await send({command: 'load', image: {data: noise, width: w, height: h}});
 	await pause(500);
-	await items.run(page, 'sharpen');
+	await items.run(page, 'sharpen', {radius: 2});
 	await pause(500);
 	r = await raw();
 	// (the plain sums, test/reference.ts, with the viewer's kernels)
 	const kernels: Record<string, reference.Kernel> = await page.evaluate(async () => {
-		const R = await import('/out/webview/raster.js' as string);
+		const R = await import('/out/webview/bitmap/raster.js' as string);
 		return {boxBlur: R.boxKernel(3), emboss: R.embossKernel, edges: R.edgeKernel};
 	});
 	const cpu = async (filter: string) => {
@@ -132,9 +140,9 @@ const W = 700, H = 500;
 	await page.keyboard.press('Escape');
 	await pause(200);
 	for (const id of ['boxBlur', 'emboss', 'edges']) {
-		await send({command: 'load2d', image: {data: noise, width: w, height: h}});
+		await send({command: 'load', image: {data: noise, width: w, height: h}});
 		await pause(500);
-		await items.run(page, id);
+		await items.run(page, id, {boxBlur: {num: 3}, emboss: {}, edges: {}}[id]);
 		await pause(500);
 		r = await raw();
 		const expect = await cpu(id);

@@ -98,10 +98,16 @@ const refuse = (dir) => castDown('vec3(0.0, 0.0, 60.0)', dir).t;
 	// the haze is by distance along the ray, so it recedes with the camera rather than sitting around the model
 	const fade = (dist) => one([0, 0, 0], `return vec2(floorFade(${dist}), 0.0);`);
 	console.log(`floorFade: at the model ${fade('p.x + 30.0').toFixed(3)}, out at 10 model sizes ${fade('p.x + 300.0').toExponential(1)}`);
-	check(one([0, 0, 0], 'return vec2(floorFade(p.x), 0.0);') === 1, 'the floor should be clear at the camera');
-	check(fade('p.x + 45.0') > 0.9, 'the ground under the model should still be clear');
-	check(fade('p.x + 300.0') < 0.1, 'the floor should have dissolved into the background far away');
-	check(fade('p.x + 300.0') > 0, 'an exponential reaches the background without needing to be clamped to it');
+	// floorFade is exp(-max(0, dist + 1.5 s) / (8 s)) for the model's half-size s (30 here): clear from the camera up to 1.5 sizes in front
+	// of it, then a gentle exponential, so the ground the model stands on is mostly clear and far away it has dissolved
+	const s = 30;
+	const hazeAt = (d) => Math.exp(-Math.max(0, d + 1.5 * s) / (8 * s));
+	check(fade('p.x - 100.0') === 1, 'the floor should be clear in front of the camera');
+	for (const d of [0, 30, 45, 300, 900])
+		check(Math.abs(fade(`p.x + ${d}.0`) - hazeAt(d)) < 1e-4, `the haze at ${d} should be the exponential, ${fade(`p.x + ${d}.0`)} vs ${hazeAt(d)}`);
+	check(fade('p.x + 30.0') > 0.7, 'the ground under the model should still be mostly clear');
+	check(fade('p.x + 900.0') < 0.05, 'the floor should have dissolved into the background far away');
+	check(fade('p.x + 900.0') > 0, 'an exponential reaches the background without needing to be clamped to it');
 }
 
 console.log(bad ? `${bad} FAILED` : 'ok: the floor is where it says, refuses what it should, and its grid fades with distance');

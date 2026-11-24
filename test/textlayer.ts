@@ -16,7 +16,7 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any) => {
 			if ('resultId' in m)
@@ -57,12 +57,12 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 
 	const W0 = 200, H0 = 120;
 	const white = new Uint8ClampedArray(W0 * H0 * 4).fill(255);
-	await send({command: 'load2d', image: {data: white, width: W0, height: H0},
-		layers: [{name: 'back', left: 0, top: 0, width: W0, height: H0, opacity: 1, visible: true, blend: 'norm', data: white}]});
+	await send({command: 'load', image: {data: white, width: W0, height: H0,
+		layers: [{name: 'back', left: 0, top: 0, width: W0, height: H0, opacity: 1, visible: true, blend: 'norm', data: white}]}});
 	await pause(700);
 
 	// a new text layer, from the layer chooser's strip
-	await items.choose(page, ['layer', 'New text layer']);
+	await items.choose(page, ['Layer', 'New text layer']);
 	await pause(400);
 	let r = await raw(), e = await editor();
 	const made = r.layers?.[1];
@@ -113,7 +113,7 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 	check(box2 - box.x > 40, `and its text box went with it (${box.x.toFixed(0)} -> ${box2.toFixed(0)})`);
 
 	// rasterized from the layer's menu: no text, and no text box
-	await items.choose(page, ['layer', 'layer-1', 'Rasterize text']);
+	await items.choose(page, ['Layer', 'Text 1', 'Rasterize text']);
 	await pause(400);
 	r = await raw();
 	e = await editor();

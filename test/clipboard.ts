@@ -17,7 +17,7 @@ const W = 700, H = 500;
 	const readyP = new Promise<void>(r => ready = r);
 	const waiting = new Map<number, (r: any) => void>();
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail') && !m.includes('GPU stall')) { console.log('   page:', m); bad++; } },
 		host: (m: any) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -76,7 +76,7 @@ const W = 700, H = 500;
 	for (let y = 0; y < h; y++)
 		for (let x = 0; x < w; x++)
 			data.set([x * 2, y * 3, 100, 255], (y * w + x) * 4);
-	await send({command: 'load2d', image: {data, width: w, height: h}});
+	await send({command: 'load', image: {data, width: w, height: h}});
 	await pause(500);
 	const at = where(w, h);
 
@@ -102,8 +102,8 @@ const W = 700, H = 500;
 	check(edits.at(-1) === 'Paste', `a paste is an edit called Paste (${edits.at(-1)})`);
 	check(same(px(r, 30, 25), [60, 75, 100, 255]) && same(px(r, 22, 21), [44, 63, 100, 255]) && same(px(r, 50, 25), [100, 75, 100, 255]),
 		`pasted back where it was, the picture is as it was before the cut (${px(r, 30, 25)} ${px(r, 22, 21)} ${px(r, 50, 25)})`);
-	const layers = await items.ids(page, ['layer']);
-	check(layers.filter(id => /^layer-\d+$/.test(id)).length === 2, `it is a layer over the picture, which is the background now (${layers})`);
+	const layers = await items.captions(page, ['Layer']);
+	check(layers.filter(c => !/^(New |Merge |Layer comps)/.test(c)).length === 2, `it is a layer over the picture, which is the background now (${layers})`);
 
 	await send({command: 'undo'});
 	await pause(500);
@@ -130,11 +130,12 @@ const W = 700, H = 500;
 	await event('copy');
 	await pause(300);
 	check(edits.length === selected, `a copy is not an edit (${edits.slice(selected)})`);
-	const styles = await items.ids(page, ['filters', 'style']);
-	await items.choose(page, ['filters', 'style', 'addStyle']);
+	const isCustom = (c: string) => !/^(mosaic|candy|rain-princess|udnie|pointilism|Custom style)/.test(c);
+	const styles = await items.captions(page, ['Filters', 'Style']);
+	await items.choose(page, ['Filters', 'Style', 'Custom style']);
 	await pause(500);
-	const after = await items.ids(page, ['filters', 'style']);
-	check(!styles.includes('custom:0') && after.includes('custom:0'), `the clipboard's picture is a style (${after.filter(id => id.startsWith('custom'))})`);
+	const after = await items.captions(page, ['Filters', 'Style']);
+	check(styles.filter(isCustom).length === 0 && after.filter(isCustom).length === 1, `the clipboard's picture is a style (${after.filter(isCustom)})`);
 
 	await view.close();
 	console.log(bad ? `${bad} failed` : 'all ok');

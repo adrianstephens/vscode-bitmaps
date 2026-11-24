@@ -7,11 +7,11 @@ import * as path from 'path';
 
 import { files, setActiveViewer, readShader, digitAtlas } from './extension';
 import { webviewPage } from './BitmapViewer';
-import type { MessageOut, MessageIn } from '../webview/sdf';
+import type { MessageOut, MessageIn } from '../webview/sdfViewer';
 import { parse } from './scad/parser';
 import { evaluate, evaluateCsg } from './scad/evaluate';
 import { renderScad } from './scad/render';
-import { buildIndex } from './fonts';
+import { localFonts } from './fonts';
 import * as SDF from './scad/sdf';
 import { float4 } from '@isopodlabs/maths/vector';
 import { Yielder } from '@isopodlabs/binary_bitmaps';
@@ -130,7 +130,7 @@ export class ScadViewerProvider implements vscode.CustomTextEditorProvider {
 	}
 
 	async resolveCustomTextEditor(document: vscode.TextDocument, webviewPanel: vscode.WebviewPanel) {
-		await buildIndex();
+		await localFonts();
 		const editor = new ScadViewer(webviewPanel, this.assets, document);
 		const activate = () => {
 			this.active = editor;

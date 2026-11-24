@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import * as path from 'path';
 import { type Font, parseSVGshape, makeCurve, bezier3Curve } from '@isopodlabs/binary_fonts';
-import type { MessageIn, MessageOut } from '../webview/font';
+import type { MessageIn, MessageOut } from '../webview/fontEditor';
 
 import { setActiveViewer } from './extension';
 import { embedded, type EmbeddedImage } from './embedded';
@@ -133,13 +133,13 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 	constructor(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, public document: FontDocument, private readonly statusLine: StatusLine) {
 		super(webviewPanel, assets);
 		webviewPanel.webview.options = {enableScripts: true, localResourceRoots: assets.localRoots()};
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/font.js', `Font · ${path.basename(document.uri.fsPath)}`, [
+		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/fontEditor.js', `Font · ${path.basename(document.uri.fsPath)}`, [
 			<div id="font-toolbar">
 				<select id="font-face" class="hidden" />
 				<label>Size <input id="font-size" type="number" min="6" max="1000" value="56" /> px</label>
 				<label><input id="font-unicode" type="checkbox" /> Mapped only</label>
 			</div>,
-			<div id="font-sample-box" title="Type to change the sample; scroll to change the size">
+			<div id="font-sample-box" title="Type to change the sample; scroll to change the size; Alt-drag to change the spacing of every glyph">
 				<input id="font-sample" type="text" value="The quick brown fox jumps over the lazy dog 0123456789" spellcheck="false" autocomplete="off" />
 				<div id="font-sample-out" />
 			</div>,
@@ -156,7 +156,6 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 				<div id="font-splitter" class="splitter" />
 				<div id="font-grid" />
 				<div id="font-inspector" class="hidden">
-					<div id="insp-bar"><span id="insp-title" /></div>
 					<div id="insp-view" />
 				</div>
 			</div>,
@@ -172,7 +171,7 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 			if (change.kind === 'reload')
 				this.send();
 			else
-				this.postMessage({command: 'glyphChanged', id: change.id, own: change.own});
+				this.postMessage({command: 'glyphChanged', id: change.id, own: change.own, advance: change.advance});
 		}));
 	}
 
@@ -211,8 +210,8 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 			case 'convertFont': {
 				const convert = 'Convert';
 				const choice = await vscode.window.showWarningMessage(
-					'Edit this font?',
-					{modal: true, detail: 'Its CFF outlines are converted to TrueType (quadratic) outlines, and hinting is lost. Saving writes the TrueType font to this file. The conversion can be undone until then.'},
+					'Convert this font to TrueType outlines?',
+					{modal: true, detail: 'Its CFF outlines are converted to TrueType (quadratic) outlines, and its stem hints and alignment zones are lost. Saving writes the TrueType font to this file. The conversion can be undone until then.'},
 					convert);
 				if (choice === convert)
 					await this.document.convert().catch(error => vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`));
@@ -220,7 +219,24 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 			}
 			case 'editGlyph':
 				try {
-					this.document.edit(message.id, message.points, message.label, message.continues);
+					this.document.edit(message.id, message.points, message.label, message.continues, message.stems);
+				} catch (error: any) {
+					vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`);
+				}
+				break;
+			case 'editZones':
+				try {
+					this.document.editZones(message.id, message.zones, message.label, message.continues);
+				} catch (error: any) {
+					vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`);
+				}
+				break;
+			case 'editSpacing':
+				try {
+					if (message.id < 0)
+						this.document.editTracking(message.advance ?? 0);
+					else
+						this.document.editSpacing(message.id, message.advance, message.bearing, message.label, message.continues);
 				} catch (error: any) {
 					vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`);
 				}
@@ -250,6 +266,18 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 				break;
 			case 'getTable':
 				return children(this.fonts[this.face], message.path);
+			case 'fontModel': {
+				// the networks that draw missing letters, from the folder the settings name
+				const folder = vscode.workspace.getConfiguration('bitmaps').get<string>('deepvecfont.modelFolder');
+				try {
+					const data = await vscode.workspace.fs.readFile(vscode.Uri.file(path.join(folder ?? '', `${message.name}.onnx`)));
+					return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+				} catch {
+					if (await vscode.window.showErrorMessage(`Fill missing letters needs ${message.name}.onnx in the folder named by the setting bitmaps.deepvecfont.modelFolder${folder ? `, and ${folder} does not have it` : ''}.`, 'Open Settings') === 'Open Settings')
+						vscode.commands.executeCommand('workbench.action.openSettings', 'bitmaps.deepvecfont.modelFolder');
+					return undefined;
+				}
+			}
 			case 'error':
 				vscode.window.showErrorMessage(`Font viewer: ${message.message}`);
 				break;

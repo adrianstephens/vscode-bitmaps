@@ -4,7 +4,7 @@
 import * as vscode from 'vscode';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import * as path from 'path';
-import type { MessageIn, MessageOut } from '../webview/svg';
+import type { MessageIn, MessageOut } from '../webview/svgEditor';
 
 import { setActiveViewer } from './extension';
 import { webviewPage, parseSize } from './BitmapViewer';
@@ -133,7 +133,7 @@ class SvgViewer extends webview.Panel<MessageOut, MessageIn> {
 	constructor(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, public document: SvgDocument, private readonly statusLine: StatusLine) {
 		super(webviewPanel, assets);
 		webviewPanel.webview.options = {enableScripts: true, localResourceRoots: assets.localRoots()};
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/svg.js', `SVG · ${path.basename(document.uri.fsPath)}`, [
+		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/svgEditor.js', `SVG · ${path.basename(document.uri.fsPath)}`, [
 			<div id="svg-body">
 				<div id="svg-side">
 					<div id="svg-tree" class="layer-tree" />

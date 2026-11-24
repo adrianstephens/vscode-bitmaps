@@ -35,7 +35,7 @@ const FLAT = (shape) => `linear_extrude(height = 2) ${shape}`;
 
 // fonts.ts scans the system's font directories once, asynchronously, the same as a real extension host does before
 // its first render (see ScadViewer.tsx's own await of this) -- every text() below depends on it having finished.
-await require('../out/src/fonts.js').buildIndex();
+await require('../out/src/fonts.js').localFonts();
 
 //--- a plain string draws clean, closed, manifold geometry --------------------------------------------------
 {

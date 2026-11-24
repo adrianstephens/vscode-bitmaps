@@ -2,15 +2,49 @@
 // the application, the extension or a web page's host, says what is done with an edit and with a change by what it provides for onEdit and
 // onChange), and what the viewer's page is shown of a font (its summary, the markup and detail of a glyph, and the tables as a tree).
 // No `vscode` here: web/tsconfig.json builds this file again as an ES module for a web page's host.
-import { load, Font, TTF_OTF, WOFF, WOFF2, curveVertex, ON_BEGIN, parseCurve, makeSVGPath } from '@isopodlabs/binary_fonts';
+import { load, Font, TTF_OTF, WOFF, WOFF2, curveVertex, ON_BEGIN, parseCurve, makeSVGPath, type Hints, type HintZones } from '@isopodlabs/binary_fonts';
 import { float2 } from '@isopodlabs/maths/vector';
-import type { FontInfo, GlyphDetail, TableNode } from '../webview/font.js';
+import type { FontInfo, GlyphDetail, TableNode } from '../webview/fontEditor.js';
+import type { Guide } from '../webview/common/guides.js';
 
 // the points the page edits (y down), as the outline Font.setGlyph takes them
 export function curveOf(points: curveVertex[]) {
 	if (points.length && points[0].flags !== ON_BEGIN)
 		throw new Error('an outline begins with a begin point');
 	return points.map(v => curveVertex(v.x, -v.y, v.flags));
+}
+
+// whether a font's outlines are CFF's (cubics, hinted by stems and alignment zones)
+const cffOutlines = (font: Font) => !font.glyphdata && !!font.rawTables.get('CFF ');
+
+// A CFF glyph's stems as the page has them: bands across its view (y down), a ghost's with the edge it stands for. A ghost is a top edge
+// e as (e, e - 20), or a bottom edge e as (e + 21, e).
+export function stemBands(hints: Hints): Guide[] {
+	const band = (s: float2, horizontal: boolean): Guide => {
+		const flip = horizontal ? -1 : 1, d = s.y - s.x;
+		const [lo, hi, edge] = d === -20 ? [s.x - 20, s.x, s.x] : d === -21 ? [s.y, s.y + 21, s.y] : [Math.min(s.x, s.y), Math.max(s.x, s.y), undefined];
+		const at = Math.min(flip * lo, flip * hi);
+		return {at, horizontal, width: hi - lo, ...edge !== undefined && {edge: flip * edge === at ? 'low' as const : 'high' as const}};
+	};
+	return [...hints.h.map(s => band(s, true)), ...hints.v.map(s => band(s, false))];
+}
+
+// and the stems the page's bands are
+export function bandStems(bands: Guide[]): Hints {
+	const stem = (g: Guide) => {
+		const flip = g.horizontal ? -1 : 1, a = flip * g.at, b = flip * (g.at + (g.width ?? 0)), lo = Math.min(a, b), hi = Math.max(a, b);
+		const edge = g.edge && flip * (g.edge === 'low' ? g.at : g.at + g.width!);
+		return edge === undefined ? float2(lo, hi) : edge === hi ? float2(edge, edge - 20) : float2(edge + 21, edge);
+	};
+	return {h: bands.filter(g => g.horizontal).map(stem), v: bands.filter(g => !g.horizontal).map(stem)};
+}
+
+// the alignment zones as bands across the page's view, and back: a zone whose top is at or above the baseline is a blue zone (the
+// baseline's own overshoot is one), and one wholly below it an other blue zone
+const zoneBands = (z: HintZones): Guide[] => [...z.blues, ...z.otherBlues].map(p => ({at: -Math.max(p.x, p.y), horizontal: true, width: Math.abs(p.y - p.x)}));
+function bandZones(bands: Guide[]) {
+	const pairs = bands.map(g => float2(-(g.at + (g.width ?? 0)), -g.at));
+	return {blues: pairs.filter(p => p.y >= 0), otherBlues: pairs.filter(p => p.y < 0)};
 }
 
 // an edit that has been made, and how to take it back and put it back
@@ -21,9 +55,10 @@ export interface EditStep {
 }
 
 // what the page should show again: a glyph (`own` when the page itself made the change that is being reported), or the whole font
-export type FontChange = {kind: 'glyph', id: number, own?: boolean} | {kind: 'reload'};
+// (a glyph's `advance` is what it now has, as spacing edits change it)
+export type FontChange = {kind: 'glyph', id: number, own?: boolean, advance?: number} | {kind: 'reload'};
 
-// Only a single TrueType font can be edited, as it is only that which binary_fonts can write.
+// Only a single font of TrueType or CFF outlines can be edited, as it is only those that binary_fonts can write.
 export abstract class FontModel {
 	fonts: Font[]	= [];
 	editable		= false;
@@ -33,7 +68,7 @@ export abstract class FontModel {
 	dirty			= false;		// whether there are edits that are not in the file
 
 	protected data?: Uint8Array;	// the file as it was read, from which a font that is converted is read again
-	private latest?: {kind: 'outline' | 'svg', id: number, redo: () => void} | 'shown';
+	private latest?: {kind: 'outline' | 'svg' | 'spacing' | 'zones', id: number, redo: () => void} | 'shown';
 
 	// `name` is the file's name, which says what it is: .ttf, .otf, .woff or .woff2 (the formats that can be edited)
 	constructor(public readonly name: string) {}
@@ -54,41 +89,39 @@ export abstract class FontModel {
 			throw new Error('the file holds no fonts');
 
 		this.data			= data;
-		this.editable		= result instanceof Font && !!result.glyphdata && /\.(ttf|woff2?)$/i.test(this.name);
-		this.convertible	= result instanceof Font && !result.glyphdata && !!result.rawTables.get('CFF ') && /\.otf$/i.test(this.name);
+		this.editable		= result instanceof Font && (!!result.glyphdata || cffOutlines(result)) && /\.(ttf|otf|woff2?)$/i.test(this.name);
+		this.convertible	= result instanceof Font && cffOutlines(result) && /\.otf$/i.test(this.name);
 		this.svgEditable	= result instanceof Font && /\.(ttf|otf|woff2?)$/i.test(this.name);
 		this.bitmapEditable = result instanceof Font && !!result.sbix && /\.(ttf|otf|woff2?)$/i.test(this.name);
 		this.dirty			= dirty;
 	}
 
-	// a font with CFF outlines is made a TrueType one, the only kind that can be edited and written. The font as it was
-	// is kept, and what undo and redo swap in and out.
+	// a font with CFF outlines is made a TrueType one. The font as it was is kept, and what undo and redo swap in and out.
 	async convert() {
 		const before = this.fonts[0];
 		const converted = await load(this.data!);
 		if (!(converted instanceof Font) || !converted.convertToTrueType())
 			throw new Error('this font cannot be converted');
-		const swap = (font: Font, editable: boolean) => {
+		const swap = (font: Font) => {
 			this.fonts = [font];
-			this.editable = editable;
-			this.convertible = !editable;
+			this.convertible = font === before;
 			this.onChange({kind: 'reload'});
 		};
 		this.dirty = true;
 		this.latest = undefined;
-		swap(converted, true);
-		this.onEdit({label: 'Convert to TrueType outlines', undo: () => swap(before, false), redo: () => swap(converted, true)});
+		swap(converted);
+		this.onEdit({label: 'Convert to TrueType outlines', undo: () => swap(before), redo: () => swap(converted)});
 	}
 
 	// An edit of a glyph, which `make` makes and says how to undo and redo. A later step of the last edit changes that edit: it undoes
 	// to what was before the first step, and redoes to this one.
-	private glyphEdit(kind: 'outline' | 'svg', id: number, label: string, continues: boolean, make: () => {undo: () => void, redo: () => void}) {
+	private glyphEdit(kind: 'outline' | 'svg' | 'spacing' | 'zones', id: number, label: string, continues: boolean, make: () => {undo: () => void, redo: () => void}) {
 		const latest = this.latest;
 		if (continues && latest === 'shown')
 			return;
 		if (continues && typeof latest === 'object' && latest.kind === kind && latest.id === id) {
 			latest.redo = make().redo;
-			this.onChange({kind: 'glyph', id, own: true});
+			this.glyphChanged(id, true);
 			return;
 		}
 		const {undo, redo} = make();
@@ -97,18 +130,82 @@ export abstract class FontModel {
 		const apply = (f: ()=>void) => {
 			this.latest = 'shown';
 			f();
-			this.onChange({kind: 'glyph', id});
+			this.glyphChanged(id);
 		};
 		this.onEdit({label, undo: () => apply(undo), redo: () => apply(made.redo)});
-		this.onChange({kind: 'glyph', id, own: true});
+		this.glyphChanged(id, true);
 	}
 
-	// replaces a glyph's outline
-	edit(id: number, points: curveVertex[], label: string, continues = false) {
+	private glyphChanged(id: number, own?: boolean) {
+		this.onChange({kind: 'glyph', id, own, advance: this.advanceOf(id)});
+	}
+
+	advanceOf(id: number) {
+		const m = this.fonts[0].hmtx?.metrics;
+		return m ? (m[Math.min(id, m.length - 1)]?.advance ?? 0) : this.fonts[0].head?.units_per_em ?? 1000;
+	}
+
+	// A glyph's spacing: its advance, and its left side bearing (the outline is moved to make it). Steps of the same glyph's spacing
+	// (typing in a field, say) are one edit.
+	editSpacing(id: number, advance: number | undefined, bearing: number | undefined, label: string, continues = false) {
 		const font = this.fonts[0];
-		if (!this.editable || !font.glyphdata || !(id >= 0 && id < font.glyphdata.length))
+		if (!this.editable || !(id >= 0 && id < font.numGlyphs()))
 			throw new Error('this font cannot be edited');
-		this.glyphEdit('outline', id, label, continues, () => font.setGlyph(id, {curve: curveOf(points)})!);
+		this.glyphEdit('spacing', id, label, continues, () => {
+			const was = this.advanceOf(id);
+			const steps: {undo: () => void, redo: () => void}[] = [];
+			if (bearing !== undefined) {
+				const g = font.getGlyph(id);
+				if (g?.refs?.length)
+					throw new Error('a composite has no outline of its own to move: decompose it first');
+				// (a CFF glyph's vertical stems go with it)
+				const curve = font.getGlyphCurves(id), hints = g?.hints;
+				if (curve.length) {
+					const dx = Math.round(bearing) - Math.min(...curve.map(v => v.x));
+					if (dx)
+						steps.push(font.setGlyph(id, {curve: curve.map(v => curveVertex(v.x + dx, v.y, v.flags)), hints: hints && {h: hints.h, v: hints.v.map(s => float2(s.x + dx, s.y + dx))}}));
+				}
+			}
+			if (advance !== undefined) {
+				const now = Math.round(advance);
+				font.setAdvance(id, now);
+				steps.push({undo: () => font.setAdvance(id, was), redo: () => font.setAdvance(id, now)});
+			}
+			return {undo: () => [...steps].reverse().forEach(s => s.undo()), redo: () => steps.forEach(s => s.redo())};
+		});
+	}
+
+	// every glyph's advance changed by `delta` (the font's letter spacing), as one edit
+	editTracking(delta: number) {
+		const font = this.fonts[0], m = font.hmtx?.metrics;
+		if (!this.editable || !m)
+			throw new Error('this font cannot be edited');
+		delta = Math.round(delta);
+		const was = m.map(x => x.advance), now = was.map(a => Math.max(0, Math.min(65535, a + delta)));
+		const set = (to: number[]) => {
+			to.forEach((a, i) => font.setAdvance(i, a));
+			this.latest = undefined;
+			this.onChange({kind: 'reload'});
+		};
+		set(now);
+		this.dirty = true;
+		this.onEdit({label: `Letter spacing ${delta >= 0 ? '+' : ''}${delta}`, undo: () => set(was), redo: () => set(now)});
+	}
+
+	// replaces a glyph's outline, and a CFF glyph's stems (bands, as the page has them)
+	edit(id: number, points: curveVertex[], label: string, continues = false, stems?: Guide[]) {
+		const font = this.fonts[0];
+		if (!this.editable || !(id >= 0 && id < font.numGlyphs()))
+			throw new Error('this font cannot be edited');
+		this.glyphEdit('outline', id, label, continues, () => font.setGlyph(id, {curve: curveOf(points), hints: stems && bandStems(stems)})!);
+	}
+
+	// the alignment zones that a CFF glyph is hinted with (those of its private dictionary, which others share) replaced by bands
+	editZones(id: number, zones: Guide[], label: string, continues = false) {
+		const font = this.fonts[0], now = font.hintZones(id);
+		if (!this.editable || !now)
+			throw new Error('this font has no alignment zones to edit');
+		this.glyphEdit('zones', id, label, continues, () => font.setHintZones(id, {...now, ...bandZones(zones)}));
 	}
 
 	// a glyph's SVG drawing replaced by an edited one, which goes into the document of the SVG table that has it
@@ -130,10 +227,10 @@ export abstract class FontModel {
 		this.latest = undefined;
 		const apply = (f: ()=>void) => {
 			f();
-			this.onChange({kind: 'glyph', id});
+			this.glyphChanged(id);
 		};
 		this.onEdit({label, undo: () => apply(undo), redo: () => apply(redo)});
-		this.onChange({kind: 'glyph', id});
+		this.glyphChanged(id);
 	}
 
 	// as an SFNT file whatever it was read from, which is what a backup holds and what open() reads
@@ -198,6 +295,7 @@ export function fontInfo(font: Font, file: string, face: number, faces: string[]
 		ascent:		font.hhea?.ascent ?? upm * 0.8,
 		descent:	font.hhea?.descent ?? -upm * 0.2,
 		lineGap:	font.hhea?.lineGap ?? 0,
+		cff:		cffOutlines(font),
 		advances,
 		unicodes,
 		names,
@@ -243,8 +341,12 @@ export function glyphSvg(font: Font, id: number, editable: boolean): GlyphDetail
 export function glyphDetail(font: Font, id: number, svgEditable = false, bitmapEditable = false): GlyphDetail {
 	let curves: curveVertex[] = [];
 	let error: string | undefined;
+	let hints: Pick<GlyphDetail, 'stems' | 'zones' | 'std'> = {};
 	try {
 		curves = font.getGlyphCurves(id);
+		const g = font.getGlyph(id), zones = cffOutlines(font) && font.hintZones(id);
+		if (g?.hints && zones)
+			hints = {stems: stemBands(g.hints), zones: zoneBands(zones), std: {h: zones.stdHW, v: zones.stdVW}};
 	} catch (e: any) {
 		error = `outline could not be read: ${e?.message ?? e}`;
 	}
@@ -260,7 +362,7 @@ export function glyphDetail(font: Font, id: number, svgEditable = false, bitmapE
 	const colored = /url\(#|fill="#|fill="rgb/.test(markup);
 	const ppem		= font.bitmapPpem();
 	const bitmap	= ppem && font.getGlyphImage(id, ppem)?.type === 'png ' ? {ppem, editable: bitmapEditable && !!font.sbix} : undefined;
-	return {path, points, markup, colored, components, error, svg: glyphSvg(font, id, svgEditable), bitmap};
+	return {path, points, markup, colored, components, error, svg: glyphSvg(font, id, svgEditable), bitmap, spacing: !!font.hmtx && id < font.hmtx.metrics.length, ...hints};
 }
 
 const MAX_CHILDREN = 1000;

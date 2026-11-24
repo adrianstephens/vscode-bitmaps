@@ -8,8 +8,8 @@ let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 (async () => {
-	const view = await openPage({programs: true, modules: {M: 'modes.js', R: 'raster.js', B: 'transformbox.js', V: '@isopodlabs/maths/vector'}, problems: (m: string) => m.includes('willReadFrequently') || check(false, m)});
-	const r = await view.evaluate(() => {
+	const view = await openPage({programs: true, modules: {M: 'bitmap/modes.js', R: 'bitmap/raster.js', B: 'common/transformbox.js', V: '@isopodlabs/maths/vector'}, problems: (m: string) => m.includes('willReadFrequently') || check(false, m)});
+	const r = await view.evaluate(async () => {
 		const {M, R, V} = window as any, {float2, float3, float3x3} = V, area = (w: number, h: number) => new float2.extent(float2(0, 0), float2(w, h));
 		const W = 12, H = 9, bytes = new Uint8ClampedArray(W * H * 4), floats = new Float32Array(W * H * 4), big = new Float32Array(W * H * 4);
 		for (let i = 0; i < W * H; i++) {
@@ -21,7 +21,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 		const scale = float3x3(float3(2.5, 0, 0), float3(0, 2.5, 0), float3(0, 0, 1)), turn = float3x3(float3(Math.cos(0.4), Math.sin(0.4), 0), float3(-Math.sin(0.4), Math.cos(0.4), 0), float3(8, -2, 1));
 		const out: any = {};
 		for (const [name, m, a] of [['scale', scale, area(30, 22)], ['turn', turn, area(20, 20)]] as const) {
-			const b = M.Mode.warpPixels({data: bytes, width: W, height: H}, m, a), f = M.Mode.warpPixels({data: floats, width: W, height: H}, m, a);
+			const b = await R.warpPixels({data: bytes, width: W, height: H}, m, a), f = await R.warpPixels({data: floats, width: W, height: H}, m, a);
 			const c = R.warpCPU({data: floats, width: W, height: H}, m, a);
 			let gpu = 0, cpu = 0;
 			for (let i = 0; i < f.data.length; i++) {
@@ -30,23 +30,23 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			}
 			out[name] = {floats: f.data instanceof Float32Array, gpu, cpu, size: [f.width, f.height]};
 		}
-		const h = M.Mode.warpPixels({data: big, width: W, height: H}, scale, area(30, 22));
+		const h = await R.warpPixels({data: big, width: W, height: H}, scale, area(30, 22));
 		out.max = Math.max(...Array.from(h.data as Float32Array).filter((_, i) => i % 4 === 0));
-		const mask = new Float32Array(W * H).fill(7.5), mm = M.Mode.warpPixels({data: mask, width: W, height: H, channels: 1}, scale, area(40, 22), -3);
+		const mask = new Float32Array(W * H).fill(7.5), mm = await R.warpPixels({data: mask, width: W, height: H, channels: 1}, scale, area(40, 22), -3);
 		out.mask = {floats: mm.data instanceof Float32Array, length: mm.data.length, inside: mm.data[11 * 40 + 15], outside: mm.data[11 * 40 + 38]};
 
 		// the copies: a move with a smaller area is the part of the picture there, a flip into an area that holds only part of it does not
 		// wrap what lands beyond it into the next row, and a shear (which is not a copy: it lands between pixels) is the CPU's resampling
 		const px = (img: any, x: number, y: number) => Array.from(img.data.subarray((y * img.width + x) * 4, (y * img.width + x) * 4 + 4)).join();
-		const src = {data: bytes, width: W, height: H}, Mo = M.Mode;
-		const moved = Mo.warpPixels(src, float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(-3, -2, 1)), area(4, 4));
+		const src = {data: bytes, width: W, height: H};
+		const moved = await R.warpPixels(src, float3x3(float3(1, 0, 0), float3(0, 1, 0), float3(-3, -2, 1)), area(4, 4));
 		out.moved = [moved.width, moved.height, px(moved, 0, 0) === px(src, 3, 2), px(moved, 3, 3) === px(src, 6, 5)];
-		const flipped = Mo.warpPixels(src, float3x3(float3(-1, 0, 0), float3(0, 1, 0), float3(W, 0, 1)), new float2.extent(float2(4, 0), float2(W, H)));
+		const flipped = await R.warpPixels(src, float3x3(float3(-1, 0, 0), float3(0, 1, 0), float3(W, 0, 1)), new float2.extent(float2(4, 0), float2(W, H)));
 		let wrapped = 0;
 		for (let y = 0; y < H; y++) for (let x = 0; x < W - 4; x++) if (px(flipped, x, y) !== px(src, W - 1 - (x + 4), y)) wrapped++;
 		out.flipped = [flipped.width, wrapped];
 		const shear = float3x3(float3(1, 0, 0), float3(1, 1, 0), float3(0, 0, 1)), sa = area(24, 9);
-		const sh = Mo.warpPixels(src, shear, sa), shc = R.warpCPU(src, shear, sa);
+		const sh = await R.warpPixels(src, shear, sa), shc = R.warpCPU(src, shear, sa);
 		let d = 0, copy = 0;
 		for (let i = 0; i < sh.data.length; i++) d = Math.max(d, Math.abs(sh.data[i] - shc.data[i]));
 		for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (px(sh, x + y + 1, y) === px(src, x, y)) copy++;
@@ -62,7 +62,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			for (const [xx, xy, yx, yy] of [[1, 0, 0, 1], [-1, 0, 0, 1], [1, 0, 0, -1], [-1, 0, 0, -1], [0, 1, 1, 0], [0, -1, 1, 0], [0, 1, -1, 0], [0, -1, -1, 0]]) {
 				const m = float3x3(float3(xx, xy, 0), float3(yx, yy, 0), float3(5, -3, 1));
 				for (const a of [new float2.extent(float2(-30, -30), float2(40, 40)), new float2.extent(float2(2, -1), float2(9, 8))]) {
-					const got = Mo.warpPixels(img, m, a), aw = a.max.x - a.min.x, ah = a.max.y - a.min.y;
+					const got = await R.warpPixels(img, m, a), aw = a.max.x - a.min.x, ah = a.max.y - a.min.y;
 					const want = new (img.data.constructor)(aw * ah * ch);
 					for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
 						const dx = Math.floor(xx * (x + 0.5) + yx * (y + 0.5) + 5) - a.min.x, dy = Math.floor(xy * (x + 0.5) + yy * (y + 0.5) - 3) - a.min.y;

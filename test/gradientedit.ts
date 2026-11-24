@@ -8,7 +8,7 @@ const {openPage} = require('./pagehost');
 
 	const result: {n: number, bad: number, shown: string[]} = await page.evaluate(async () => {
 		const {float2, float2x3} = await import('/node_modules/@isopodlabs/maths/esm/vector.js' as string);
-		const {GradientEditor} = await import('/out/webview/gradientedit.js' as string);
+		const {GradientEditor} = await import('/out/webview/common/gradientedit.js' as string);
 		class Probe extends GradientEditor {
 			constructor(points: any[]) { super('fill', points, float2x3.identity(), () => {}); }
 			options() { return undefined; }

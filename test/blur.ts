@@ -8,7 +8,7 @@ const {openPage} = require('./pagehost');
 const asset = (n: string) => fs.readFileSync(path.join(__dirname, '..', 'assets', n), 'utf8');
 
 (async () => {
-	const view = await openPage({modules: {R: 'raster.js', gl: 'opengl.js', V: '@isopodlabs/maths/vector'}});
+	const view = await openPage({modules: {R: 'bitmap/raster.js', gl: 'common/opengl.js', V: '@isopodlabs/maths/vector'}});
 	await view.page.evaluate(() => { const c = document.createElement('canvas'); c.id = 'c'; c.width = c.height = 64; document.body.appendChild(c); });
 	const out: string[] = await view.page.evaluate((code: any) => {
 		const {R: {blur, blurMask, featherReach}, gl: {Canvas3D, rectGeometry}, V: {float2}} = window as any;

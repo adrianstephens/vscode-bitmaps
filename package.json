@@ -85,6 +85,27 @@
 					},
 					{
 						"filenamePattern": "*.webp"
+					},
+					{
+						"filenamePattern": "*.heic"
+					},
+					{
+						"filenamePattern": "*.heif"
+					},
+					{
+						"filenamePattern": "*.exr"
+					},
+					{
+						"filenamePattern": "*.hdr"
+					},
+					{
+						"filenamePattern": "*.pfm"
+					},
+					{
+						"filenamePattern": "*.dcm"
+					},
+					{
+						"filenamePattern": "DICOMDIR"
 					}
 				]
 			},
@@ -132,6 +153,15 @@
 					},
 					{
 						"filenamePattern": "*.dwg"
+					},
+					{
+						"filenamePattern": "*.gcode"
+					},
+					{
+						"filenamePattern": "*.gco"
+					},
+					{
+						"filenamePattern": "*.bgcode"
 					}
 				]
 			},
@@ -293,6 +323,21 @@
 				"command": "bitmap.lowerLayer",
 				"title": "Lower Layer",
 				"category": "Bitmap"
+			},
+			{
+				"command": "bitmap.mergeDown",
+				"title": "Merge Down",
+				"category": "Bitmap"
+			},
+			{
+				"command": "bitmap.mergeVisible",
+				"title": "Merge Visible",
+				"category": "Bitmap"
+			},
+			{
+				"command": "bitmap.flattenImage",
+				"title": "Flatten Image",
+				"category": "Bitmap"
 			}
 		],
 		"menus": {
@@ -411,6 +456,21 @@
 					"command": "bitmap.lowerLayer",
 					"when": "activeCustomEditorId == bitmap.viewer",
 					"group": "4_layers@3"
+				},
+				{
+					"command": "bitmap.mergeDown",
+					"when": "activeCustomEditorId == bitmap.viewer",
+					"group": "4_layers@4"
+				},
+				{
+					"command": "bitmap.mergeVisible",
+					"when": "activeCustomEditorId == bitmap.viewer",
+					"group": "4_layers@5"
+				},
+				{
+					"command": "bitmap.flattenImage",
+					"when": "activeCustomEditorId == bitmap.viewer",
+					"group": "4_layers@6"
 				}
 			]
 		},
@@ -424,12 +484,30 @@
 					"maximum": 96,
 					"description": "Size in pixels of the icons in the pop-up (cascade) menus of the editors. Applies to editors opened afterwards."
 				},
+				"bitmaps.deepvecfont.modelFolder": {
+					"type": "string",
+					"default": "",
+					"description": "A folder with encoder.onnx and decoder.onnx, DeepVecFont-v2 cut down to the part that draws letters (made by the export script from its checkpoint). The font editor's Fill missing letters uses it to draw the letters a font has no outlines for, in the style of four it has."
+				},
+				"bitmaps.fontFolders": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"description": "Folders of fonts (and the folders within them) for the editors to use as well as the machine's and the workspace's own font files, without installing them. A path may start with ~, or be relative to the first workspace folder. Text set in them is drawn from their files, by OpenSCAD's text() too."
+				},
 				"bitmaps.cascadeMagnify": {
 					"type": "number",
 					"default": 1.6,
 					"minimum": 1,
 					"maximum": 3,
 					"description": "How much the icons of the pop-up (cascade) menus grow as the pointer passes along them, as the Mac's dock does: 1 turns it off. Applies to editors opened afterwards."
+				},
+				"bitmaps.cascadeGlass": {
+					"type": "boolean",
+					"default": false,
+					"description": "Draw the icons of the pop-up (cascade) menus as glass (the picture behind them blurred and bent at their rims) instead of plain buttons."
 				},
 				"scad.libraryPath": {
 					"type": "array",

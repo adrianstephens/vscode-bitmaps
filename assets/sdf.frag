@@ -132,6 +132,21 @@ vec3 localLight(vec3 n, vec3 view, float mat, float diffuseWeight) {
 }
 
 
+// What is seen in a direction that hits nothing: a soft wash, so an empty view still reads as a 3d view rather than a
+// failure. It varies with the direction rather than the screen, so a reflected or refracted ray sees a horizon.
+vec3 background(vec3 rd) {
+	return mix(vec3(0.10, 0.11, 0.13), vec3(0.22, 0.24, 0.28), clamp(rd.z * 0.5 + 0.5, 0.0, 1.0));
+}
+// How much of the floor is still itself this far along the ray: what recedes into the air, rather than what is far
+// from the model. Fading by the radius in the plane put a fixed circle of haze around the model, which is not what
+// haze does -- it has to move with the view. The form is the exponential that 1/z approximates, which does not need
+// clamping to reach the background, with a near plane so the ground the model stands on stays clear. Both distances
+// are in the model's own size, so it suits a part and a tray alike.
+float floorFade(float dist) {
+	float scale = max(max(u_half.x, u_half.y), u_half.z);
+	return exp(-max(0.0, dist + scale * 1.5) / (scale * 8.0));
+}
+
 // The floor's colour between its lines and on them, and how the two lights in the camera's frame (as the models' own
 // shading has them) light it
 //const vec3 FLOOR_BASE = vec3(0.26, 0.28, 0.31);

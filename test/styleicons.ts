@@ -86,7 +86,7 @@ function png(rgba: Uint8Array, size: number) {
 	let ready: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: 700, height: 500, bitmap: true,
+		script: 'bitmap/bitmap.js', width: 700, height: 500, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail')) problems.push(m); },
 		host: (m: any, reply: (r: any) => void) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -106,15 +106,15 @@ function png(rgba: Uint8Array, size: number) {
 		return new Uint8ClampedArray((await got).data);
 	};
 
-	await send({command: 'load2d', image: {data: scene(), width: SIZE, height: SIZE}});
+	await send({command: 'load', image: {data: scene(), width: SIZE, height: SIZE}});
 	await pause(500);
 	await page.keyboard.press('Escape');
 
 	for (const style of todo) {
 		const before = edits.length;
-		await items.hover(page, ['filters', 'style', `style:${style}`], true);
-		await items.choose(page, ['filters', 'style', `style:${style}`]);
-		await items.hover(page, ['filters', 'style', `style:${style}`], false);
+		await items.hover(page, ['Filters', 'Style', `style:${style}`], true);
+		await items.choose(page, ['Filters', 'Style', `style:${style}`]);
+		await items.hover(page, ['Filters', 'Style', `style:${style}`], false);
 		for (let i = 0; i < 600 && edits.length === before; i++)
 			await pause(100);
 		if (edits.length === before)

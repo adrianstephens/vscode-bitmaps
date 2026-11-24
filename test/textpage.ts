@@ -9,7 +9,7 @@ const {openPage} = require('./pagehost');
 
 (async () => {
 	const psd = await bitmap.PSD.load(new Uint8Array(fs.readFileSync(file)));
-	const view = await openPage({modules: {t: 'textedit.js?internals'}, programs: true}), {page} = view;
+	const view = await openPage({modules: {t: 'bitmap/layers/textedit.js?internals'}, programs: true}), {page} = view;
 
 	const W = psd.width, H = psd.height;
 	for (let i = 0, layer; (layer = psd.getLayer(i)); i++) {

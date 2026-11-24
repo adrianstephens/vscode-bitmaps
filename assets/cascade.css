@@ -4,13 +4,15 @@
   inset: 0;
   z-index: 10;
   pointer-events: none;
+  --cascade-corner: 0.15;		/* the icons' corners, as a fraction of their smaller side (glass.ts reads it for the glass) */
 }
 
-/* following the icon it came out of as that is magnified (left and top are first set before it is shown, which nothing animates from) */
+/* following the icon it came out of as that is magnified: by translate, as that icon is moved (left and top, where it is put, are not
+   animated: a transition of them that is restarted every frame, as the pointer moves, never gets going until it stops) */
 .cascade-strip {
   position: absolute;
   display: flex;
-  transition: left 70ms ease-out, top 70ms ease-out;
+  transition: translate 70ms ease-out;
 
   &.shown {
     pointer-events: auto;
@@ -32,9 +34,10 @@
   width: var(--cascade-size, 32px);
   height: var(--cascade-size, 32px);
   color: var(--vscode-editorWidget-foreground, var(--vscode-foreground));
-  background: var(--vscode-editorWidget-background);
+  --widget-bg: var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526));
+  background: var(--widget-bg);
   border: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border, transparent));
-  border-radius: 6px;
+  border-radius: calc(var(--cascade-size, 32px) * var(--cascade-corner));		/* (of the smaller side: a % would be of each side, stretching it on a long button) */
   box-shadow: 0 1px 5px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.4));
   cursor: pointer;
   user-select: none;
@@ -55,14 +58,17 @@
   }
 
   &.open {
-    background: var(--vscode-list-hoverBackground, var(--vscode-toolbar-hoverBackground));
+    /* (the theme's tints are translucent, so they go over the widget's own background and do not replace it) */
+    background: color-mix(in srgb, var(--vscode-foreground, #888) 15%, var(--widget-bg));
   }
 
   &.active {
+    /* a solid accent tint over the widget background, a bright border and an inner ring, so it stands out in any theme */
+    --accent: var(--vscode-focusBorder, #0078d4);
     color: var(--vscode-inputOption-activeForeground, inherit);
-    background: var(--vscode-inputOption-activeBackground, var(--vscode-toolbar-activeBackground));
-    border-radius: 2;
-    border-color: rgba(255,0,0,1);/*var(--vscode-inputOption-activeBorder, var(--vscode-focusBorder));*/
+    background: color-mix(in srgb, var(--accent) 40%, var(--widget-bg));
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent), 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent), 0 1px 5px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.4));
   }
 
   /* an icon being dragged to another place in its strip */
@@ -89,19 +95,18 @@
   &.track {
     position: relative;
     justify-content: flex-end;
-    padding: 0 8px 4px;
+    padding: 0 calc(8px * var(--cascade-scale, 1)) calc(4px * var(--cascade-scale, 1));
     cursor: ew-resize;
 
     & ~ .cascade-gauge {
-      bottom: 5px;
-      height: 4px;
-    }
-
-    & ~ .cascade-gauge.vertical {
-      bottom: auto;
-      right: 5px;
-      width: 4px;
-      height: auto;
+      bottom: calc(5px * var(--cascade-scale, 1));
+      height: calc(4px * var(--cascade-scale, 1));
+      &.vertical {
+        bottom: auto;
+        right: calc(5px * var(--cascade-scale, 1));
+        width: calc(4px * var(--cascade-scale, 1));
+        height: auto;
+      }
     }
 
     .cascade-strip.vertical & {
@@ -127,11 +132,13 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  font-size: calc(11px * var(--cascade-scale, 1));
+  /* (zoom, so that sizes a face sets itself, in its own style, are scaled too) */
+  zoom: var(--cascade-scale, 1);
+  font-size: 11px;
   font-weight: 600;
   line-height: 1;
   & small {
-    font-size: calc(8px * var(--cascade-scale, 1));
+    font-size: 8px;
     font-weight: normal;
     opacity: 0.8;
   }
@@ -211,8 +218,8 @@
 .cascade-mark {
   position: absolute;
   left: var(--at);
-  bottom: 2px;
-  height: 10px;
+  bottom: calc(2px * var(--cascade-scale, 1));
+  height: calc(10px * var(--cascade-scale, 1));
   width: 1px;
   background: var(--vscode-foreground, #888);
   opacity: 0.6;
@@ -222,10 +229,10 @@
   /* (across the bar at the right edge, with their numbers inside the button before them, as a bar across has them above) */
   .cascade-strip.vertical & {
     left: auto;
-    right: 2px;
+    right: calc(2px * var(--cascade-scale, 1));
     bottom: auto;
     top: var(--at);
-    width: 10px;
+    width: calc(10px * var(--cascade-scale, 1));
     height: 1px;
   }
 
@@ -234,7 +241,7 @@
     bottom: 100%;
     left: 0;
     transform: translateX(-50%);
-    font-size: 8px;
+    font-size: calc(8px * var(--cascade-scale, 1));
     line-height: 1;
     margin-bottom: 1px;
     opacity: 0.9;
@@ -243,7 +250,7 @@
       bottom: auto;
       left: auto;
       right: 100%;
-      margin: 0 2px 0 0;
+      margin: 0 calc(2px * var(--cascade-scale, 1)) 0 0;
       transform: translateY(-50%);
     }
   }
@@ -285,11 +292,61 @@
 
 /* a layer or slice, small, in a strip of them */
 .cascade-thumb {
-  max-width: calc(26px * var(--cascade-scale, 1));
-  max-height: calc(26px * var(--cascade-scale, 1));
-  image-rendering: pixelated;
+  /* (the picture is made 64 pixels across, shown at 26 css pixels zoomed to the size of the other icons, and so smoothed down) */
+  zoom: var(--cascade-scale, 1);
+  max-width: 26px;
+  max-height: 26px;
+  /* the chequerboard that shows the picture's transparency (4 pixel squares) */
+  background: conic-gradient(#ccc 25%, #fff 0 50%, #ccc 0 75%, #fff 0) 0 0 / 8px 8px;
   pointer-events: none;
   -webkit-user-drag: none;
   user-select: none;
 }
 
+
+/* as glass (webview/glass.ts draws the glass behind the icons, as the page places them): the icons keep their faces and their rings, but not their
+   backgrounds or shadows, which the glass has (not a slider's bar, which is cut off as it slides out and stays a plain button) */
+.cascade.glass .cascade-strip:not(.tape) .cascade-button {
+  background-color: transparent;
+  border-color: transparent;
+  box-shadow: none;
+
+  &.open {
+    background-color: transparent;
+  }
+  &.active {
+    background-color: transparent;
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent);
+  }
+  & svg {
+    filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.45));
+  }
+}
+
+/* as glass by the browser (CssBackdrop in webview/glass.ts, over pages with no picture of their own to take): what is behind is bent and
+   blurred by the #cascade-lens filter; the glass's tint, its lit rim and its shadow (as assets/glass.frag has them) are here */
+.cascade.glass-css .cascade-button {
+  --glass-tint: color-mix(in srgb, var(--widget-bg) 30%, transparent);
+  backdrop-filter: url(#cascade-lens);
+  background:
+    linear-gradient(150deg, rgba(255, 255, 255, 0.22), rgba(255, 255, 255, 0) 35%),
+    var(--glass-tint);
+  border-color: transparent;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.28),
+    inset 1px 1.5px 2px -1px rgba(255, 255, 255, 0.6),
+    0 2px 9px rgba(0, 0, 0, 0.3);
+
+  &.open {
+    --glass-tint: color-mix(in srgb, white 14%, color-mix(in srgb, var(--widget-bg) 30%, transparent));
+  }
+  &.active {
+    --glass-tint: color-mix(in srgb, var(--accent) 40%, transparent);
+    border-color: var(--accent);
+    box-shadow: inset 0 0 0 1px var(--accent), 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent), 0 2px 9px rgba(0, 0, 0, 0.3);
+  }
+  & svg {
+    filter: drop-shadow(0 1px 1.5px rgba(0, 0, 0, 0.45));
+  }
+}

@@ -16,7 +16,7 @@ const W = 700, H = 500;
 	let ready!: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any) => {
 			if ('resultId' in m)
@@ -50,8 +50,8 @@ const W = 700, H = 500;
 	const lay = (name: string, left: number, top: number, w: number, h: number, c: number[]) => ({name, left, top, width: w, height: h, opacity: 1, visible: true, blend: 'norm', data: filled(w, h, c)});
 
 	// 100 x 80, fitted: 6.25 window pixels to one, the height filling the window and the width with room either side (to move it into)
-	await send({command: 'load2d', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80},
-		layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('small', 10, 8, 40, 30, [255, 0, 0, 255])]});
+	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80,
+		layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), lay('small', 10, 8, 40, 30, [255, 0, 0, 255])]}});
 	await pause(700);
 	const S = 6.25, at = (x: number, y: number) => ({x: (W - 100 * S) / 2 + x * S, y: y * S});
 

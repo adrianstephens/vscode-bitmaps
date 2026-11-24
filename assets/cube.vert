@@ -4,6 +4,7 @@ layout(location = 0) in vec3 a_position;
 uniform mat4	u_mvp;
 uniform float	u_flatten;
 out vec3 v_direction;
+flat out int v_face;
 
 vec2 faceUV(int face, vec3 pos) {
 	return	face == 0 ? vec2(-pos.z, -pos.y)	// +X
@@ -58,5 +59,6 @@ void main() {
 
 
 	v_direction = a_position; // keep cube direction for cubemap lookup
+	v_face = face;
 	gl_Position = u_mvp * vec4(worldPos, 1.0);
 }

@@ -1,9 +1,9 @@
-// An operation on an image whose size is not a multiple of the tile: reset puts back exactly what was there, and commit finds only what changed (raster.ts Tiles)
+// An operation on an image whose size is not a multiple of the tile: reset puts back exactly what was there, and commit finds only what changed (paint.ts Tiles)
 // Run in a page (pagehost.js), where the viewer's modules load as it has them. Run: npx tsc -b, then npx ts-node test/<this>.ts
 const {openPage} = require('./pagehost');
 
 (async () => {
-	const view = await openPage({modules: {R: 'raster.js'}});
+	const view = await openPage({modules: {M: 'bitmap/modes.js', R: 'bitmap/paint.js'}});
 	const out: string[] = await view.page.evaluate(() => {
 		const {R: {Tiles}} = window as any;
 		const log: string[] = [];
@@ -19,7 +19,7 @@ const {openPage} = require('./pagehost');
 		const t = new T(image);
 		t.touch(90, 65);
 		t.touch(10, 10);
-		const changed = t.patch()!.tiles.length;
+		const changed = t.patch().length;
 		t.reset();
 		let bad = data.some((v, i) => v !== original[i]) ? 1 : 0;
 		if (changed !== 2) { log.push(`   FAIL: tiles changed ${changed}`); bad++; }

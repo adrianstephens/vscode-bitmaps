@@ -12,6 +12,7 @@
 // A raymarcher needs a distance and a scalar field F gives only a value, so the DAG is also differentiated (symbolically,
 // per variable) to turn F into the first-order distance estimate F / |grad F|. That is exact for a plane and close
 // where the field is smooth; where it is not, a bound the user states (`slope`, `lipschitz`) replaces the estimate.
+import type { float2 } from '@isopodlabs/maths/vector';
 import type { Assignment, Expr, FunctionDefinition } from './parser';
 
 // What the compiler needs of the scope a function was written in. The evaluator supplies it (a function value, its
@@ -401,9 +402,10 @@ const SLOPE_STEP = 4;				// how many cells of a level make one of the next
 export class SlopeMap {
 	readonly levels: {n: number, cell: number, tex: Texture}[] = [];
 	max = 1;
-	constructor(readonly x0: number, readonly x1: number, readonly y0: number, readonly y1: number,
+	// (over the field's rectangle in x and y)
+	constructor(readonly area: float2.extent,
 		lipschitz: (x: number, y: number) => number, height: (x: number, y: number) => number) {
-		const n = SLOPE_CELLS, dx = (x1 - x0) / n, dy = (y1 - y0) / n;
+		const n = SLOPE_CELLS, {x: x0, y: y0} = area.min, {x: width, y: depth} = area.size(), dx = width / n, dy = depth / n;
 		const h = new Float64Array(n * n), g = new Float64Array(n * n).fill(1);
 		for (let j = 0; j < n; j++)
 			for (let i = 0; i < n; i++) {
@@ -434,7 +436,7 @@ export class SlopeMap {
 				rgba[k * 4] = cells[k];
 				this.max = Math.max(this.max, cells[k]);
 			}
-			this.levels.push({n: size, cell: Math.min(x1 - x0, y1 - y0) / size, tex: new Texture(size, size, rgba, false)});
+			this.levels.push({n: size, cell: Math.min(width, depth) / size, tex: new Texture(size, size, rgba, false)});
 			if (size < SLOPE_STEP * 2)
 				break;
 			const m = Math.floor(size / SLOPE_STEP), coarse = new Float64Array(m * m);
@@ -451,8 +453,9 @@ export class SlopeMap {
 	at(x: number, y: number, r: number): number {
 		for (const {n, cell, tex} of this.levels)
 			if (cell >= r) {
-				const i = Math.min(n - 1, Math.max(0, Math.floor((x - this.x0) / (this.x1 - this.x0) * n)));
-				const j = Math.min(n - 1, Math.max(0, Math.floor((y - this.y0) / (this.y1 - this.y0) * n)));
+				const {min, max} = this.area;
+				const i = Math.min(n - 1, Math.max(0, Math.floor((x - min.x) / (max.x - min.x) * n)));
+				const j = Math.min(n - 1, Math.max(0, Math.floor((y - min.y) / (max.y - min.y) * n)));
 				return tex.rgba[(j * n + i) * 4];
 			}
 		return this.max;
@@ -1037,8 +1040,9 @@ export function compileField(definition: FunctionDefinition, resolver: Resolver,
 		// ray takes in a few more steps (the cap, below, is what keeps the hit where the surface is).
 		const m = options.map, abs = dag.op('abs', field);
 		const levels = m.levels.slice(SHADER_FROM, SHADER_FROM + SHADER_LEVELS);
-		const u = dag.op('div', dag.op('sub', dag.x, dag.num(m.x0)), dag.num(m.x1 - m.x0));
-		const v = dag.op('div', dag.op('sub', dag.y, dag.num(m.y0)), dag.num(m.y1 - m.y0));
+		const {min, max} = m.area, extent = m.area.size();
+		const u = dag.op('div', dag.op('sub', dag.x, dag.num(min.x)), dag.num(extent.x));
+		const v = dag.op('div', dag.op('sub', dag.y, dag.num(min.y)), dag.num(extent.y));
 		scale = dag.num(Math.min(m.max, SLOPE_CAP));
 		for (const {cell, tex} of [...levels].reverse()) {
 			const g = dag.op('min', dag.texture(tex, 'tex', 0, u, v), dag.num(SLOPE_CAP));
@@ -1051,7 +1055,7 @@ export function compileField(definition: FunctionDefinition, resolver: Resolver,
 		// close to the surface are short (the width of the zone over the constant), so a surface steeper than the constant is
 		// overshot by little, and the bound takes over beyond the zone, where it is what keeps a ray from the cliff next door.
 		const near = dag.num(NEAR_SCALE);
-		const size = Math.max(m.x1 - m.x0, m.y1 - m.y0) / 2;
+		const size = Math.max(extent.x, extent.y) / 2;
 		const w = dag.op('min', dag.op('max', dag.op('div', dag.op('sub', dag.op('div', abs, near), dag.num(NEAR * size)), dag.num((FAR - NEAR) * size)), dag.zero), dag.one);
 		scale = dag.op('add', near, dag.op('mul', dag.op('sub', scale, near), w));
 	} else if (options.bound === undefined) {

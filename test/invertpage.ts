@@ -15,7 +15,7 @@ const W = 700, H = 500;
 	let ready: () => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
-		script: 'bitmap.js', width: W, height: H, bitmap: true,
+		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => { if (!m.includes('HALF_FLOAT') && !m.includes('willReadFrequently') && !m.includes('texImage3D') && !m.includes('Level of detail') && !m.includes('GPU stall')) { console.log('   page:', m); bad++; } },
 		host: (m: any) => {
 			if ('resultId' in m) waiting.get(m.resultId)?.(m.result);
@@ -42,7 +42,7 @@ const W = 700, H = 500;
 	for (let y = 0; y < h; y++)
 		for (let x = 0; x < w; x++)
 			data.set([x * 2, y * 3, 100, 255], (y * w + x) * 4);
-	await send({command: 'load2d', image: {data, width: w, height: h}});
+	await send({command: 'load', image: {data, width: w, height: h}});
 	await pause(500);
 	const at = where(w, h);
 	const was = (x: number, y: number) => [x * 2, y * 3, 100, 255];
@@ -77,6 +77,23 @@ const W = 700, H = 500;
 	await pause(300);
 	r = await raw();
 	check(same(px(r, 30, 25), was(30, 25)), `undone, it is as it was (${px(r, 30, 25)})`);
+
+	// Shift held as a second marquee is pressed adds it to the first (and, held from the start, does not make it square)
+	await page.keyboard.down('Shift');
+	await page.mouse.move(...at(60, 50));
+	await page.mouse.down();
+	await page.mouse.move(...at(85, 62), {steps: 5});
+	await page.mouse.up();
+	await page.keyboard.up('Shift');
+	await pause(100);
+	await items.run(page, 'invert');
+	await pause(300);
+	r = await raw();
+	check(same(px(r, 30, 25), inverse(was(30, 25))) && same(px(r, 70, 55), inverse(was(70, 55))) && same(px(r, 83, 60), inverse(was(83, 60))),
+		`both marquees are inverted (${px(r, 30, 25)} ${px(r, 70, 55)} ${px(r, 83, 60)})`);
+	check(same(px(r, 70, 70), was(70, 70)), `the second is as it was dragged, not square (${px(r, 70, 70)})`);
+	await send({command: 'undo'});
+	await pause(300);
 
 	await view.close();
 	console.log(bad ? `${bad} failed` : 'all ok');
