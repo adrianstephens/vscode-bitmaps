@@ -104,7 +104,7 @@ body.tensors { display: flex; flex-direction: column; }
 
 
 
-/* the letters Fill missing letters has drawn, to choose from */
+/* the characters Fill missing characters has drawn, to choose from, and which model draws them */
 #font-fill-panel {
   position: absolute; inset: 0; z-index: 5;
   display: flex; flex-direction: column; gap: 8px; padding: 12px;
@@ -113,7 +113,9 @@ body.tensors { display: flex; flex-direction: column; }
 }
 #font-body { position: relative; }
 .fill-title { font-weight: 600; }
+.fill-model { align-self: start; max-width: 100%; }
 .fill-status { font-size: 12px; opacity: 0.8; }
+.fill-buttons .hidden { display: none; }
 .fill-cells { flex: 1; display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 6px; overflow-y: auto; align-content: start; }
 .fill-cell { display: grid; grid-template-columns: 1fr auto; grid-template-rows: 1fr auto; align-items: center; gap: 2px 6px; padding: 4px; border: 1px solid var(--vscode-editorWidget-border); border-radius: 3px; cursor: pointer; }
 .fill-cell svg { grid-column: 1 / 3; width: 100%; height: 84px; color: var(--vscode-editor-foreground); }

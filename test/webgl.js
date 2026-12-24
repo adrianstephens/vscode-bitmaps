@@ -17,12 +17,11 @@ const path = require('path');
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const SIZE = 256;					// 256*256 = 65536 points per batch -- comfortably above any one test's case
 
-// The functions the generated code calls but does not itself define -- sdTri2, sdNgon -- live here, spliced in by
-// the real pipeline before the generated code (webview/sdf.ts's `source.frag.replace('//@lib', source.lib)`, into
-// assets/sdf.frag's //@lib marker). Without this, a shape that reaches those functions compiles here but not in
+// The functions the generated code calls but does not itself define -- sdNgon, sdLine2, opUnion... -- live here, put
+// by the real pipeline before the generated code (assets/sdf.frag includes it ahead of its //@sdf marker). Without this, a shape that reaches those functions compiles here but not in
 // the real shader -- or, before this line existed, "compiles" here and nowhere else, which looked like a shader bug
 // and was actually a gap in this harness's own assembly.
-const SDFLIB = fs.readFileSync(path.join(__dirname, '..', 'assets', 'sdflib.frag'), 'utf8');
+const SDFLIB = fs.readFileSync(path.join(__dirname, '..', 'assets', 'sdflib.glsl'), 'utf8');
 
 let pagePromise;
 function getPage() {

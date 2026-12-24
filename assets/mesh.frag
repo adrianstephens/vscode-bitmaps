@@ -1,4 +1,5 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
 in vec3			v_world;
 in vec3			v_normal;
@@ -21,7 +22,11 @@ uniform float	u_backs;		// 0 tint faces seen from behind, 1 draw them as they ar
 uniform float	u_mirrored;		// 1 when the instance's transform turns the winding inside out
 uniform float	u_near;			// how far in front of the camera the clip plane is; 0 for none
 uniform float	u_band;			// how thick, behind the plane, the glow where it cuts the surfaces is
+uniform float	u_selected;		// 1 when the instance is chosen, to be moved: it is tinted, and glows at its outline
 out vec4		fragColor;
+
+#include "roomdepth.glsl"
+#include "lights.glsl"
 
 // where the clip plane cuts a surface: whatever lies within the band behind the plane glows
 vec3 cutGlow(vec3 c) {
@@ -31,6 +36,8 @@ vec3 cutGlow(vec3 c) {
 	float glow	= 1.0 - smoothstep(0.0, u_band, depth - u_near);
 	return mix(c, vec3(0.2, 0.95, 1.0), glow * 0.85);
 }
+
+const vec3 CHOSEN = vec3(1.0, 0.62, 0.2);
 
 void main() {
 	if (u_pick > 1.5 && u_pick < 2.5) {
@@ -65,11 +72,12 @@ void main() {
 	}
 	if (u_lit < 0.5 || u_shade > 1.5 || u_wire > 1.5) {
 		vec3 c = u_wire > 1.5 ? base.rgb * 1.15 : base.rgb;
+		c = mix(c, CHOSEN, 0.3 * u_selected);
 		if (u_wire < 1.5 && u_lit > 0.5 && u_wire > 0.5)
 			c = mix(c, vec3(0.03, 0.04, 0.06), edge * 0.85);
 		// the wireframe alone is as opaque as the edge is near, so its lines blend into what is behind
 		float a = u_wire > 1.5 && u_lit > 0.5 ? base.a * edge : base.a;
-		fragColor = vec4(cutGlow(c) * a, a);
+		fragColor = roomed(vec4(cutGlow(c) * a, a), gl_FragCoord.z);
 		return;
 	}
 	// the file's normal where it has one, else the face's own from how the position changes across the pixel
@@ -82,12 +90,11 @@ void main() {
 	if (back && u_backs < 0.5)
 		base.rgb = mix(base.rgb, vec3(0.75, 0.25, 0.2), 0.45);
 
-	// two lights in the camera's own frame, so the model stays lit as it is turned, as the scad viewer has them
-	vec3	key		= normalize(u_basis * vec3(-0.4, 0.6, 0.7));
-	vec3	fill	= normalize(u_basis * vec3(0.7, -0.2, 0.5));
-	float	diffuse	= 0.25 + 0.85 * (max(dot(n, key), 0.0) + 0.35 * max(dot(n, fill), 0.0));
-	float	spec	= 0.25 * pow(max(dot(n, normalize(key + view)), 0.0), 40.0);
-	vec3	colour	= base.rgb * diffuse + vec3(spec);
+	// lit by the viewer's lights (lights.glsl), as the scad viewer has them
+	float	spec	= 0.25 * u_keyLight.w * pow(max(dot(n, normalize(keyTowards() + view)), 0.0), 40.0);
+	vec3	colour	= base.rgb * diffuseLight(n) + vec3(spec);
+	if (u_selected > 0.5)
+		colour = mix(colour, CHOSEN, 0.2) + CHOSEN * 0.7 * pow(1.0 - max(dot(n, view), 0.0), 3.0);
 	colour = mix(colour, vec3(0.03, 0.04, 0.06), edge * 0.85);
-	fragColor = vec4(cutGlow(colour) * base.a, base.a);
+	fragColor = roomed(vec4(cutGlow(colour) * base.a, base.a), gl_FragCoord.z);
 }

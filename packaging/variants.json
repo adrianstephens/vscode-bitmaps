@@ -1,0 +1,38 @@
+{
+	"//": "The extensions packaged from this source (node packaging/package.js). Each has some of the editors (by viewType), the commands and settings starting with its prefixes, and the files its code reaches. The root package.json has everything, for development.",
+	"common": {
+		"settings": ["bitmaps.cascadeIconSize", "bitmaps.cascadeMagnify", "bitmaps.cascadeGlass", "bitmaps.fontFolders"],
+		"files": ["assets", "LICENSE.txt", "node_modules/@isopodlabs/vscode_utils/assets"]
+	},
+	"variants": {
+		"images": {
+			"name": "bitmap-editor",
+			"displayName": "Bitmap Editor",
+			"description": "Edit and examine images (PNG, JPEG, PSD with its layers, TIFF, DDS, WebP, HEIC, EXR, HDR), DICOM scans, and the tensors of GGUF models.",
+			"editors": ["bitmap.viewer", "dicomdir.viewer", "gguf.viewer"],
+			"commands": ["bitmap.", "gguf."],
+			"settings": []
+		},
+		"3d": {
+			"name": "scad-mesh-viewer",
+			"displayName": "OpenSCAD & Mesh Viewer",
+			"description": "Preview OpenSCAD files as you type them, and view and convert meshes (STL, OBJ, PLY, OFF, AMF, 3MF, glTF, DXF, DWG, G-code).",
+			"editors": ["scad.viewer", "mesh.viewer"],
+			"commands": ["scad.", "mesh."],
+			"settings": ["scad."]
+		},
+		"vector": {
+			"name": "svg-font-editor",
+			"displayName": "SVG & Font Editor",
+			"description": "Edit SVG drawings and fonts (TTF, OTF, TTC, WOFF, WOFF2), with their colour glyphs and hints.",
+			"editors": ["svg.viewer", "font.viewer"],
+			"commands": ["svg.", "font."],
+			"settings": []
+		}
+	},
+	"pack": {
+		"name": "graphics-editors",
+		"displayName": "Graphics Editors",
+		"description": "The bitmap, SVG, font, OpenSCAD and mesh editors together."
+	}
+}

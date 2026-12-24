@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest
+    xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.isopodlabs.xrviewer"
+    android:versionCode="1"
+    android:versionName="1.0"
+    android:installLocation="auto"
+    >
+  <uses-feature android:glEsVersion="0x00030001" android:required="true" />
+  <uses-feature android:name="android.hardware.vr.headtracking" android:required="true" />
+  <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="true" />
+  <!-- bare hands as well as controllers (without these the headset gives the app no hands) -->
+  <uses-feature android:name="oculus.software.handtracking" android:required="false" />
+  <uses-permission android:name="com.oculus.permission.HAND_TRACKING" />
+
+  <!-- VS Code's headset server, through adb reverse (see link.cpp) -->
+  <uses-permission android:name="android.permission.INTERNET" />
+
+  <!-- the headset's cameras, and its scan of the room's depth (asked for again at run time, see cameras.cpp) -->
+  <uses-permission android:name="horizonos.permission.HEADSET_CAMERA" />
+  <uses-permission android:name="android.permission.CAMERA" />
+  <uses-permission android:name="com.oculus.permission.USE_SCENE" />
+  <!-- spatial anchors: each file's model kept where it was left in the room -->
+  <uses-permission android:name="com.oculus.permission.USE_ANCHOR_API" />
+
+  <!-- no Java of our own: android.app.NativeActivity loads the library -->
+  <application
+      android:allowBackup="false"
+      android:hasCode="false"
+      android:label="xrviewer"
+      >
+    <meta-data android:name="com.oculus.supportedDevices" android:value="all" />
+    <activity
+        android:name="android.app.NativeActivity"
+        android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"
+        android:launchMode="singleTask"
+        android:screenOrientation="landscape"
+        android:configChanges="screenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|uiMode"
+        android:exported="true"
+        >
+      <meta-data android:name="android.app.lib_name" android:value="xrviewer" />
+      <intent-filter>
+        <action android:name="android.intent.action.MAIN" />
+        <category android:name="org.khronos.openxr.intent.category.IMMERSIVE_HMD" />
+        <category android:name="android.intent.category.LAUNCHER" />
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>

@@ -2,19 +2,24 @@
   "extends": "./tsconfig.json",
 	"compilerOptions": {
 		"composite": true,
+	    "preserveSymlinks": false
 	},
 	"include": ["src/**/*"],
 	"exclude": ["node_modules", "hidden"],
 	"references": [
 		{ "path": "./webview/tsconfig.link.json" },
 		{ "path": "../../packages/binary" },
+		{ "path": "../../packages/binary_archives" },
 		{ "path": "../../packages/binary_bitmaps" },
 		{ "path": "../../packages/binary_fonts" },
 		{ "path": "../../packages/binary_meshes" },
 		{ "path": "../../packages/binary_ml" },
 		{ "path": "../../packages/dwg" },
 		{ "path": "../../packages/maths" },
+		{ "path": "../../packages/planar" },
+		{ "path": "../../packages/tison" },
 		{ "path": "../../packages/utilities" },
-		{ "path": "../../packages/vscode-utils" }
+		{ "path": "../../packages/vscode-utils" },
+		{ "path": "../../packages/xml" }
 	]
 }

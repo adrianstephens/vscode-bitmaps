@@ -9,11 +9,12 @@ import { onnx, onnx_run, onnx_gpu, torch } from '@isopodlabs/binary_ml/browser';
 import { RPC } from '@isopodlabs/vscode_utils/webview/shared.js';
 import { float2, float3, float3x3 } from '@isopodlabs/maths/vector';
 import { Selection } from './bitmapSelection.js';
-import { scaledProgress, type Progress, JobQueue } from '../common/work.js';
-import { Pixels, createPixels, dupPixels, readRect, writeRect, imageSize, imageRect } from '../common/opengl.js';
+import { part, type Progress, JobQueue } from '../common/work.js';
+import { Pixels, createPixels, dupPixels, readRect, writeRect, imageSize, imageRect, pixelsFrom } from '../common/pixels.js';
 import { roundOut, warpPixels, bytePixels } from './raster.js';
 import { clamp } from '../common/colour.js';
-import { svgFace, type CascadeItem } from '../common/cascade.js';
+import { svgFace, valueFace, type CascadeItem } from '../common/cascade.js';
+import { depthReach, cellCorners, gridCells, CUT, type DepthPixels } from './view3d.js';
 
 export const styles = {
 	mosaic:				'Mosaic',
@@ -35,7 +36,7 @@ const SIZE = 1024;	// the longest side of the picture the encoder takes
 
 type GpuSession = InstanceType<typeof onnx_gpu.GpuSession>;
 type GpuTensor	= InstanceType<typeof onnx_gpu.GpuTensor>;
-type ModelName	= 'sam-encoder' | 'sam-decoder' | 'lama' | 'esrgan' | `style-${Style}` | 'adain-vgg' | 'adain-decoder';
+type ModelName	= 'sam-encoder' | 'sam-decoder' | 'lama' | 'esrgan' | 'depth' | `style-${Style}` | 'adain-vgg' | 'adain-decoder';
 
 // what the encoder last saw, so that more clicks on the same picture do not encode it again
 interface Encoded {
@@ -50,7 +51,12 @@ const sessions	= new Map<ModelName, Promise<GpuSession>>();
 
 let device:		Promise<Awaited<ReturnType<typeof onnx_gpu.createDevice>>> | undefined;
 let encoded:	Encoded | undefined;
-const queue	= new JobQueue;
+// (after each job the networks give back what they kept of the GPU for their next run: on a GPU that shares the machine's memory, that is the
+// machine's memory, which a big network's run keeps gigabytes of)
+const queue	= new JobQueue(async () => {
+	for (const s of sessions.values())
+		(await s.catch(() => undefined))?.trim();
+});
 
 function gpuDevice() {
 	return device ??= (async () => {
@@ -188,11 +194,13 @@ function score(data: ArrayLike<number>, w: number, h: number, size: float2, leve
 
 
 // The object at a point of the picture as a selection.
-export function segment(image: Pixels<4>, x: number, y: number): Promise<Selection | undefined> {
+export async function segment(image: Pixels<4>, x: number, y: number): Promise<Selection | undefined> {
+	if (x < 0 || y < 0 || x >= image.width || y >= image.height)
+		return undefined;		// (a click off the picture is on no object)
 	return queue.add('Finding the object', async progress => {
 		const [encoder, decoder]	= await Promise.all([session('sam-encoder'), session('sam-decoder')]);
-		const {embedding, width: w, height: h} = await encode(scaledProgress(progress, 0, 0.9), encoder, image);
-		const {logits}				= await decode(decoder, embedding, w, h, w / image.width, [[x, y]], scaledProgress(progress, 0.9, 1));
+		const {embedding, width: w, height: h} = await encode(part(progress, 0, 0.9), encoder, image);
+		const {logits}				= await decode(decoder, embedding, w, h, w / image.width, [[x, y]], part(progress, 0.9, 1));
 		return score(logits, w, h, imageSize(image));
 	});
 }
@@ -204,14 +212,14 @@ export function selectSubject(image: Pixels<4>): Promise<Selection | undefined> 
 	// kept: a good one by the model's own measure, big (all of the subject, not a part), near the middle, and not the background (which
 	// reaches the picture's edges, as a subject mostly does not).
 		const [encoder, decoder] 				= await Promise.all([session('sam-encoder'), session('sam-decoder')]);
-		const {embedding, width: w, height: h}	= await encode(scaledProgress(progress, 0, 0.9), encoder, image);
+		const {embedding, width: w, height: h}	= await encode(part(progress, 0, 0.9), encoder, image);
 		const scale = w / image.width, steps = [0.15, 0.325, 0.5, 0.675, 0.85], total = steps.length * steps.length;
 
 		let best: Float32Array | undefined, bestScore = 0, n = 0;
 		for (const fy of steps) {
 			for (const fx of steps) {
 				const {logits, iou} = await decode(decoder, embedding, w, h, scale, [[fx * image.width, fy * image.height]], async () => {});
-				progress(0.9 + 0.1 * ++n / total);
+				await progress(0.9 + 0.1 * ++n / total);
 
 				let area = 0, edge = 0, sx = 0, sy = 0;
 				for (let py = 0; py < h; py++) {
@@ -249,8 +257,9 @@ const LAMA = 512;	// the size of the picture LaMa takes
 // The pixels with which to fill the selection, for the selection's bounds (the picture's size there), taken from the network's picture of the
 // selection and what is round it: undefined if there is no selection.
 // With `core` (an area of the picture), only what the selection has there is filled, from a window of the picture at the network's own size
-// (not scaled down) round it, the rest of the selection in it being given as the picture has it.
-async function filled(progress: Progress, image: Pixels<4>, selection: Selection, core?: float2.extent) {
+// (not scaled down) round it, the rest of the selection in it being given as the picture has it; or, with `open`, what of the selection in
+// the window it says (the network sees the rest as the picture has it).
+async function filled(progress: Progress, image: Pixels<4>, selection: Selection, core?: float2.extent, open?: (x: number, y: number) => boolean) {
 	const net = await session('lama');
 	const {width: W, height: H} = image;
 	const area = selectedArea(image, selection, core);
@@ -274,13 +283,14 @@ async function filled(progress: Progress, image: Pixels<4>, selection: Selection
 	// the picture and mask as planes of the 512 x 512 the network takes (the part which the crop does not fill is left empty)
 	const rgba	= (await scaled(image, cx, cy, cw, ch, w, h)).data;
 	const img	= toPlanes(rgba, w, h, 1 / 255, LAMA, LAMA);
-	// the selection as the network sees it (carried by the same scaling as the picture), grown a little (a mask which just touches the object leaves its edge in the picture)
+	// the selection as the network sees it (carried by the same scaling as the picture), a pixel more for the scaling's rounding (the
+	// selection is already grown past the object's edge: see grownOver)
 	const toNet = float3x3(float3(scale, 0, 0), float3(0, scale, 0), float3(-cx * scale, -cy * scale, 1));
-	const near = (await selection.transform(toNet))?.reshape(4, float2(LAMA, LAMA), s => 4 - s + 0.5), msk = new Float32Array(LAMA * LAMA);
+	const near = (await selection.transform(toNet))?.reshape(1, float2(LAMA, LAMA), s => 1.5 - s), msk = new Float32Array(LAMA * LAMA);
 	for (let y = 0; y < h; y++)
 		for (let x = 0; x < w; x++) {
 			const ix = Math.min(W - 1, cx + Math.floor((x + 0.5) / scale)), iy = Math.min(H - 1, cy + Math.floor((y + 0.5) / scale));
-			if (near?.at(x, y) && (!core || core.contains(float2(ix, iy)))) {
+			if (near?.at(x, y) && (open ? open(ix, iy) : !core || core.contains(float2(ix, iy)))) {
 				msk[y * LAMA + x] = 1;
 				for (let c = 0; c < 3; c++)
 					img[c * LAMA * LAMA + y * LAMA + x] = 0;	// (the network does not look at what the mask covers)
@@ -310,64 +320,141 @@ function selectedArea(image: Pixels<4>, selection: Selection, core?: float2.exte
 	return core ? area.intersect(roundOut(core)) : area;
 }
 
-// What to put in the selection's place so that the object in it is gone: the pixels for the area they cover (the selection's bounds)
-const BIG = 384, CORE = 320;	// a selection bigger than BIG is filled CORE pixels at a time, each from a window the network's own size (LAMA)
+// The selection grown past its edge: one that just touches an object leaves a fringe of it (hair, a halo of its colour), which the network
+// takes for what is round the hole and spreads over the fill.
+function grownOver(image: Pixels<4>, selection: Selection) {
+	const by = Math.max(4, Math.round(Math.max(image.width, image.height) / 80));
+	return selection.reshape(by, imageSize(image), s => by - s + 0.5);
+}
 
-// A selection that would have to be scaled down to fit the network is filled twice: all of it at once, scaled down, which gets the tone and
-// structure of the whole; then a tile at a time, each tile again from a window of the picture at its own size (with the first fill, and
-// the tiles done, round it), which gives it the detail the scaling lost. The pixels are of the selection's bounds.
+// What to put in the selection's place so that the object in it is gone: the pixels for the area they cover (the bounds of the selection,
+// which is grown over the object's edge: the selection returned, which is what they are for)
 export function removeObject(image: Pixels<4>, selection: Selection) {
-	return queue.add('Removing the object', async progress =>  {
-		const area = selectedArea(image, selection);
-		if (area.empty())
-			return undefined;
+	return queue.add('Removing the object', async progress => {
+		const grown = grownOver(image, selection);
+		const found = grown && await fillIn(progress, image, grown);
+		return found && {...found, selection: grown};
+	});
+}
 
-		const {x: bx0, y: by0} = area.min, {x: bw, y: bh} = area.size(), {width: W, height: H} = image;
-		if (Math.max(bw, bh) <= BIG || Math.min(W, H) < LAMA)
-			return filled(progress, image, selection);
+const BIG = 384, CORE = 320;	// a selection bigger than BIG is filled CORE pixels at a time, each from a window the network's own size (LAMA)
+const KNOWN = 0.5;				// how much of a tile's window must be known (the picture, or what is filled) for all of the tile to be kept
+const BAND = 64;				// otherwise, how far into what is not known what is kept reaches
 
-		const cols	= Math.ceil(bw / CORE), rows = Math.ceil(bh / CORE), share = 0.3;	// (of the work, the first fill)
-		const first	= await filled(scaledProgress(progress, 0, share), image, selection, undefined);
-		if (!first)
-			return undefined;
+// The pixels that fill the selection, for its bounds. One too big for the network at once is filled a tile at a time, from a window of the
+// picture at its own size (not scaled down: a scaled-down fill of a big hole that runs to the picture's edges comes out black there), each
+// seeing only what is known (the picture and what is filled: all else of the selection in its window is filled with it), from the outside
+// in: the tile done next is the one with most known round it, and if that is too little, only what of it lies within BAND of the known is
+// kept (what is made deep in a hole is a guess, and a hazy one), so that what is round the hole carries into it a band at a time.
+async function fillIn(progress: Progress, image: Pixels<4>, selection: Selection) {
+	const area = selectedArea(image, selection);
+	if (area.empty())
+		return undefined;
 
-		const work	= dupPixels(bytePixels(image));
-		const out	= new Uint8ClampedArray(bw * bh * 4);
+	const {x: bx0, y: by0} = area.min, {x: bw, y: bh} = area.size(), {width: W, height: H} = image;
+	if (Math.max(bw, bh) <= BIG || Math.min(W, H) < LAMA)
+		return filled(progress, image, selection);
 
-		// a fill laid in the working picture and the result, where the selection is
-		const lay = (area: float2.extent, pixels: Pixels<4>) => {
-			for (let y = 0; y < pixels.height; y++)
-				for (let x = 0; x < pixels.width; x++) {
-					const gx = area.min.x + x, gy = area.min.y + y;
-					if (!selection.at(gx, gy))
-						continue;
-					const o = (y * pixels.width + x) * 4, w = (gy * W + gx) * 4, d = ((gy - by0) * bw + gx - bx0) * 4;
-					for (let c = 0; c < 4; c++)
-						out[d + c] = work.data[w + c] = c < 3 ? pixels.data[o + c] : work.data[w + c];
-				}
-		};
-		lay(first.area, first.pixels);
+	const work	= dupPixels(bytePixels(image));
+	const out	= new Uint8ClampedArray(bw * bh * 4);
+	const hole	= new Uint8Array(bw * bh);		// what of the bounds is still to be filled
+	let left	= 0;
+	for (let y = 0; y < bh; y++)
+		for (let x = 0; x < bw; x++)
+			left += hole[y * bw + x] = selection.at(bx0 + x, by0 + y) ? 1 : 0;
+	const total = left;
 
-		for (let ty = 0, n = 0; ty < rows; ty++) {
-			for (let tx = 0; tx < cols; tx++, n++) {
-				const core = float2.extent.fromSize(float2(bx0 + tx * CORE, by0 + ty * CORE), float2(CORE, CORE)).intersect(area);
-				const {x: x0, y: y0} = core.min, {x: x1, y: y1} = core.max;
-				let any = false;
-				for (let y = y0; y < y1 && !any; y++)
-					for (let x = x0; x < x1; x++)
-						if (selection.at(x, y)) {
-							any = true;
-							break;
-						}
-				if (!any)
-					continue;
-				const found = await filled(scaledProgress(progress, share + (1 - share) * n / (rows * cols), share + (1 - share) * (n + 1) / (rows * cols)), work, selection, core, );
-				if (found)
-					lay(found.area, found.pixels);
+	// how far each pixel of the hole is from what is known (the picture beyond the bounds is known, where there is picture)
+	const far = new Int32Array(bw * bh), todo = new Int32Array(bw * bh);
+	const reach = () => {
+		let tail = 0;
+		far.fill(-1);
+		for (let y = 0; y < bh; y++) {
+			for (let x = 0; x < bw; x++) {
+				const i = y * bw + x, gx = bx0 + x, gy = by0 + y;
+				if (!hole[i])
+					far[todo[tail++] = i] = 0;
+				else if ((x === 0 && gx > 0) || (y === 0 && gy > 0) || (x === bw - 1 && gx < W - 1) || (y === bh - 1 && gy < H - 1))
+					far[todo[tail++] = i] = 1;
 			}
 		}
-		return {area, pixels: Pixels<4>(out, bw, bh)};
-	});
+		for (let head = 0; head < tail; head++) {
+			const i = todo[head], x = i % bw, y = (i - x) / bw;
+			for (let dy = -1; dy <= 1; dy++)
+				for (let dx = -1; dx <= 1; dx++) {
+					const nx = x + dx, ny = y + dy, j = ny * bw + nx;
+					if (nx >= 0 && ny >= 0 && nx < bw && ny < bh && far[j] < 0)
+						far[todo[tail++] = j] = far[i] + 1;
+				}
+		}
+	};
+
+	// the tiles, each with the window the network sees it in (as `filled` places it: round what of the selection is in the tile)
+	const side	= Math.min(LAMA, W, H);
+	const tiles: {core: float2.extent, window: float2.extent}[] = [];
+	for (let ty = 0; ty < Math.ceil(bh / CORE); ty++) {
+		for (let tx = 0; tx < Math.ceil(bw / CORE); tx++) {
+			const core = float2.extent.fromSize(float2(bx0 + tx * CORE, by0 + ty * CORE), float2(CORE, CORE)).intersect(area);
+			const held = selectedArea(image, selection, core);
+			if (held.empty())
+				continue;
+			const wx = Math.round(clamp((held.min.x + held.max.x - side) / 2, 0, W - side)), wy = Math.round(clamp((held.min.y + held.max.y - side) / 2, 0, H - side));
+			tiles.push({core, window: float2.extent.fromSize(float2(wx, wy), float2(side, side))});
+		}
+	}
+	// (of an area of the picture: how much is still to be filled, and how much of that is within BAND of the known)
+	const count = (r: float2.extent) => {
+		const x0 = Math.max(r.min.x, bx0) - bx0, x1 = Math.min(r.max.x, bx0 + bw) - bx0, y0 = Math.max(r.min.y, by0) - by0, y1 = Math.min(r.max.y, by0 + bh) - by0;
+		let holes = 0, edge = 0;
+		for (let y = y0; y < y1; y++)
+			for (let x = x0; x < x1; x++)
+				if (hole[y * bw + x]) {
+					holes++;
+					if (far[y * bw + x] <= BAND)
+						edge++;
+				}
+		return {holes, edge};
+	};
+
+	const open = (x: number, y: number) => x >= bx0 && y >= by0 && x < bx0 + bw && y < by0 + bh && !!hole[(y - by0) * bw + x - bx0];
+	while (left) {
+		reach();
+		// the tile with most known round it, of those with some of the hole near the known
+		// (or, if none has, as where nothing round it is known, the one with most to fill, all of it kept)
+		let best: {core: float2.extent, known: number, near: boolean} | undefined;
+		for (const {core, window} of tiles) {
+			const {holes, edge} = count(core);
+			if (!holes)
+				continue;
+			const known = 1 - count(window).holes / (side * side), near = edge > 0;
+			if (!best || (near && !best.near) || (near === best.near && known > best.known))
+				best = {core, known, near};
+		}
+		if (!best)
+			break;
+		const {core, known, near} = best, whole = known >= KNOWN || !near;
+		const found = await filled(part(progress, 1 - left / total, 1 - left / total), work, selection, core, open);
+		if (!found)
+			return undefined;
+
+		// what of it is kept, laid in the working picture and the result, and taken out of the hole
+		const {area: at, pixels} = found;
+		for (let y = 0; y < pixels.height; y++) {
+			for (let x = 0; x < pixels.width; x++) {
+				const gx = at.min.x + x, gy = at.min.y + y, i = (gy - by0) * bw + gx - bx0;
+				if (!hole[i] || !(whole || far[i] <= BAND))
+					continue;
+				const o = (y * pixels.width + x) * 4, w = (gy * W + gx) * 4;
+				for (let c = 0; c < 3; c++)
+					out[i * 4 + c] = work.data[w + c] = pixels.data[o + c];
+				out[i * 4 + 3] = work.data[w + 3];
+				hole[i] = 0;
+				left--;
+			}
+		}
+		await progress(1 - left / total);
+	}
+	return {area, pixels: Pixels<4>(out, bw, bh)};
 }
 
 //-----------------------------------------------------------------------------
@@ -394,16 +481,16 @@ export function upscale(image: Pixels<4>, factor: 2 | 4 | 8) {
 		let tile = 0;
 		for (let y0 = 0; y0 < H; y0 += TILE) {
 			for (let x0 = 0; x0 < W; x0 += TILE, tile++) {
-				const part		= float2.extent.fromSize(float2(x0, y0), float2(TILE, TILE)).intersect(whole);
-				const from		= part.grow(float2(MARGIN, MARGIN)).intersect(whole);
+				const piece		= float2.extent.fromSize(float2(x0, y0), float2(TILE, TILE)).intersect(whole);
+				const from		= piece.grow(float2(MARGIN, MARGIN)).intersect(whole);
 				const {x: w, y: h} = from.size();
 				const plane		= toPlanes(readRect(bytes, from), w, h, 1 / 255);	// (the tile with its margin)
-				const out		= await net.run({input: new onnx_run.Tensor('f32', [1, 3, h, w], plane)}, ['output'], scaledProgress(progress, tile / tiles, (tile + 1) / tiles)).then(r => r.output);
+				const out		= await net.run({input: new onnx_run.Tensor('f32', [1, 3, h, w], plane)}, ['output'], part(progress, tile / tiles, (tile + 1) / tiles)).then(r => r.output);
 				const result	= await onnx_gpu.readFree(out);
 
 				// the part of its picture which is the tile (the rest is the margin), into the picture
-				const inner = part.translate(from.min.scale(-1)).scale(4);
-				writeRect(big, part.scale(4), fromPlanes(result, w * 4, h * 4, 255, 0.5, inner));
+				const inner = piece.translate(from.min.scale(-1)).scale(4);
+				writeRect(big, piece.scale(4), fromPlanes(result, w * 4, h * 4, 255, 0.5, inner));
 			}
 		}
 
@@ -423,21 +510,393 @@ export function upscale(image: Pixels<4>, factor: 2 | 4 | 8) {
 	});
 }
 
-// The menu item which upscales a picture (`run` is given 'upscale2', 'upscale4' or 'upscale8')
-export function upscaleItem(run: (op: string) => unknown): CascadeItem {
-	const icon = '<path d="M2.5 13.5v-4h4v4z M2.5 13.5l9-9M7.5 2.5h6v6"/>';
-	const by = (factor: 2 | 4 | 8): CascadeItem => ({
-		id:			`upscale${factor}`,
-		face:		() => svgFace(icon),
-		caption:	() => `Upscale ${factor}x (the first use fetches a neural network, and takes a moment)`,
-		select:		() => (run(`upscale${factor}`), true),
+//-----------------------------------------------------------------------------
+// depth
+//-----------------------------------------------------------------------------
+
+const DEPTH_SIZE = 518;		// the longest side the picture is given to Depth Anything at (its own size; its sides must be multiples of 14, the size of its patches)
+const IMAGENET_MEAN = [0.485, 0.456, 0.406], IMAGENET_STD = [0.229, 0.224, 0.225];
+
+/** How near each pixel of a picture looks, from the picture alone (Depth Anything V2): floats, 1 the nearest and 0 the farthest, as the
+ *  network's relative depth is (it has no scale, so this is stretched to fill 0..1; nothing is rounded to bytes), one float a pixel: what a layer
+ *  keeps as its `nearness`. Nothing if it could not be done. */
+export function depthMap(image: Pixels<4>) {
+	return queue.add('Finding depth', async progress => {
+		const net	= await session('depth');
+		const {width: W, height: H} = image, scale = DEPTH_SIZE / Math.max(W, H);
+		const w		= Math.max(14, Math.round(W * scale / 14) * 14), h = Math.max(14, Math.round(H * scale / 14) * 14);
+		const plane	= toPlanes((await scaled(image, 0, 0, W, H, w, h)).data, w, h, 1 / 255);
+		for (let c = 0, n = w * h; c < 3; c++)
+			for (let i = c * n; i < (c + 1) * n; i++)
+				plane[i] = (plane[i] - IMAGENET_MEAN[c]) / IMAGENET_STD[c];
+
+		const out	= await net.run({pixel_values: new onnx_run.Tensor('f32', [1, 3, h, w], plane)}, ['predicted_depth'], progress).then(r => r.predicted_depth);
+		const depth	= await onnx_gpu.readFree(out);
+
+		let lo = Infinity, hi = -Infinity;
+		for (let i = 0; i < w * h; i++) {
+			lo = Math.min(lo, depth[i]);
+			hi = Math.max(hi, depth[i]);
+		}
+		const range = hi > lo ? 1 / (hi - lo) : 0;
+		return Pixels(resizeFloat(depth.map(v => (v - lo) * range), w, h, W, H), W, H, 1);
 	});
-	return {
-		id:			'upscale',
-		face:		() => svgFace(icon),
-		caption:	() => 'Upscale with a neural network: sharper than resampling, but it makes up detail',
-		children:	() => [by(2), by(4), by(8)],
+}
+
+/** A picture of one float a sample, bilinear to another size (with the centres of the pixels on each other). */
+function resizeFloat(from: ArrayLike<number>, w: number, h: number, W: number, H: number) {
+	if (w === W && h === H)
+		return Float32Array.from(from);
+	return pixelsFrom(Float32Array, W, H, (x, y) => {
+		const fy = clamp((y + 0.5) * h / H - 0.5, 0, h - 1), y0 = Math.floor(fy), y1 = Math.min(y0 + 1, h - 1), ty = fy - y0;
+		const fx = clamp((x + 0.5) * w / W - 0.5, 0, w - 1), x0 = Math.floor(fx), x1 = Math.min(x0 + 1, w - 1), tx = fx - x0;
+		return (from[y0 * w + x0] * (1 - tx) + from[y0 * w + x1] * tx) * (1 - ty) + (from[y1 * w + x0] * (1 - tx) + from[y1 * w + x1] * tx) * ty;
+	}).data;
+}
+
+// the least of every run of 2r + 1 of `count` values `stride` apart, from `start` (the runs cut short at the ends)
+function slideMin(from: Uint8Array, to: Uint8Array, start: number, stride: number, count: number, r: number) {
+	const queue = new Int32Array(count);
+	let head = 0, tail = 0, next = 0;
+	for (let i = 0; i < count; i++) {
+		for (const last = Math.min(count - 1, i + r); next <= last; next++) {
+			while (tail > head && from[start + queue[tail - 1] * stride] >= from[start + next * stride])
+				tail--;
+			queue[tail++] = next;
+		}
+		while (queue[head] < i - r)
+			head++;
+		to[start + i * stride] = from[start + queue[head] * stride];
+	}
+}
+
+// a mask (where it is not 0) grown by `by` pixels every way (a square), as 0 or 255
+function grown(mask: ArrayLike<number>, W: number, H: number, by: number) {
+	const n = W * H, spare = new Uint8Array(n), swap = new Uint8Array(n);
+	for (let i = 0; i < n; i++)
+		spare[i] = mask[i] ? 0 : 255;
+	for (let y = 0; y < H; y++)
+		slideMin(spare, swap, y * W, 1, W, by);
+	for (let x = 0; x < W; x++)
+		slideMin(swap, spare, x, W, H, by);
+	return Uint8ClampedArray.from(spare, v => v ? 0 : 255);
+}
+
+/** The picture with what lies behind its near edges filled in, to be seen when the view moves and they uncover it, however far it turns. The near
+ *  edges are where the view cuts the picture (see view3d.ts's cellCorners: the depth over its grid of `cells` changes by more than CUT across a
+ *  cell). What is behind them is what LaMa fills, from what is round it: each part of the picture the cuts close round on their near side, and
+ *  beyond the near side of a cut that closes round nothing, as far as that is nearer than what is carried in behind it. Nothing if there are no
+ *  cuts, or it could not be done. */
+async function fillBehind(image: Pixels<4>, depth: Float32Array, cells: number[]) {
+	const {width: W, height: H} = image, n = W * H, r = depthReach(W, H), [cx, cy] = cells, half = CUT / 2, d = {width: W, height: H, data: depth};
+	const NEAR = 2, FAR = 1;
+
+	// the pixels of the cells the view cuts: on the near side of the cut (nearer than the cell's far corner by more than half of it), or the far
+	const side = new Uint8Array(n);
+	let cuts = 0;
+	for (let cr = 0; cr < cy; cr++) {
+		for (let cc = 0; cc < cx; cc++) {
+			const corners = cellCorners(d, W, H, cx, cy, cc, cr), far = Math.min(...corners);
+			if (Math.max(...corners) - far <= CUT)
+				continue;
+			cuts++;
+			for (let y = Math.floor(cr * H / cy), y1 = Math.min(H, Math.ceil((cr + 1) * H / cy)); y < y1; y++)
+				for (let x = Math.floor(cc * W / cx), x1 = Math.min(W, Math.ceil((cc + 1) * W / cx)); x < x1; x++)
+					side[y * W + x] = depth[y * W + x] - far > half ? NEAR : FAR;
+		}
+	}
+	if (!cuts)
+		return undefined;
+
+	// (each pixel's neighbours across and down, to `visit`)
+	const around = (i: number, visit: (j: number) => void) => {
+		const x = i % W;
+		if (x > 0)		visit(i - 1);
+		if (x < W - 1)	visit(i + 1);
+		if (i >= W)		visit(i - W);
+		if (i < n - W)	visit(i + W);
 	};
+
+	// The parts of the picture joined without crossing a cut: a part the cuts round it have on their near side (most of where it touches them:
+	// there are cuts within a near thing too, hair in front of a neck) is what is near, all of it. The network is not then left a band of the near thing's own colours
+	// beside what it fills, which it would carry on behind it. (The cuts are made thicker for this, each pixel within `CLOSE` of one taking the
+	// side of the nearest: where hair thins into what is behind it the depth slopes, and is not cut, and a gap there would join the two.)
+	const CLOSE = Math.ceil(r / 2), wall = side.slice(), todo = new Int32Array(n), step = new Uint16Array(n);
+	{
+		let head = 0, tail = 0;
+		for (let i = 0; i < n; i++)
+			if (side[i])
+				todo[tail++] = i;
+		while (head < tail) {
+			const i = todo[head++];
+			if (step[i] < CLOSE)
+				around(i, j => {
+					if (!wall[j]) {
+						wall[j] = wall[i];
+						step[j] = step[i] + 1;
+						todo[tail++] = j;
+					}
+				});
+		}
+	}
+	const near = new Uint8ClampedArray(n), part = new Int32Array(n).fill(-1);
+	for (let start = 0, label = 0; start < n; start++) {
+		if (wall[start] || part[start] >= 0)
+			continue;
+		let head = 0, tail = 0, nearSide = 0, farSide = 0;
+		part[start] = label;
+		todo[tail++] = start;
+		while (head < tail) {
+			around(todo[head++], j => {
+				if (wall[j])
+					wall[j] === NEAR ? nearSide++ : farSide++;
+				else if (part[j] < 0) {
+					part[j] = label;
+					todo[tail++] = j;
+				}
+			});
+		}
+		if (nearSide >= 2 * farSide && nearSide)
+			for (let k = 0; k < tail; k++)
+				near[todo[k]] = 255;
+		label++;
+	}
+
+	// From those, and from the near side of every cut (one that closes round nothing too: the edge of a railing that stands on the ground beyond
+	// it), on as far as what is there is nearer than what is carried in behind it (see behindDepth), a few pixels at a time, until it meets what
+	// is behind it.
+	for (let i = 0; i < n; i++)
+		if (side[i] === NEAR)
+			near[i] = 255;
+	// (what a pixel is held to is carried in from this far beyond what is taken: the depth is soft at some edges, as at the top of a post, which
+	// ramps down to what is behind it over many pixels, and what is carried in from nearer is that ramp, which then never seems nearer)
+	const STEP = Math.max(2, Math.ceil(r / 2));
+	for (let pass = 0; pass < 256; pass++) {
+		const behind = behindDepth(depth, grown(near, W, H, STEP), W, H);
+		let head = 0, tail = 0;
+		for (let i = 0; i < n; i++)
+			if (near[i])
+				todo[tail++] = i;
+		const before = tail;
+		while (head < tail) {
+			around(todo[head++], j => {
+				if (!near[j] && side[j] !== FAR && depth[j] - behind[j] > half) {
+					near[j] = 255;
+					todo[tail++] = j;
+				}
+			});
+		}
+		if (tail === before)
+			break;
+	}
+
+	// and a little way out from it, where wisps of the near thing (hair) reach past the depth's edge
+	near.set(grown(near, W, H, Math.ceil(r / 2)));
+
+	// the box which holds it
+	let x0 = W, y0 = H, x1 = 0, y1 = 0;
+	for (let y = 0; y < H; y++) {
+		for (let x = 0; x < W; x++) {
+			if (near[y * W + x]) {
+				x0 = Math.min(x0, x);
+				y0 = Math.min(y0, y);
+				x1 = Math.max(x1, x + 1);
+				y1 = Math.max(y1, y + 1);
+			}
+		}
+	}
+	const held = new float2.extent(float2(x0, y0), float2(x1, y1)), box = readRect(Pixels(near, W, H, 1), held);
+
+	const found = await queue.add('Filling behind', progress => fillIn(progress, image, new Selection(held, box)));
+	if (!found)
+		return undefined;
+
+	// (the network's picture is only of use where the band is: elsewhere it is the scaled one)
+	const out = dupPixels(bytePixels(image)), {area, pixels} = found;
+	for (let y = 0; y < pixels.height; y++) {
+		for (let x = 0; x < pixels.width; x++) {
+			const gx = area.min.x + x, gy = area.min.y + y;
+			if (near[gy * W + gx])
+				out.data.set(pixels.data.subarray((y * pixels.width + x) * 4, (y * pixels.width + x) * 4 + 3), (gy * W + gx) * 4);
+		}
+	}
+	// (what is behind is never nearer than what was there)
+	const behind = behindDepth(depth, near, W, H);
+	for (let i = 0; i < W * H; i++)
+		behind[i] = Math.min(behind[i], depth[i]);
+	return {pixels: out, depth: behind, mask: near};
+}
+
+/** How near what lies behind a near thing is: where `mask` is, the depth carried in from the far side of its edge (what is beyond it, which is the
+ *  background), going on as it does there: its slope is carried in, not only its depth, so a floor still falls away. What is known is pushed
+ *  out to coarser sizes and pulled back (weighted by how much of it is known) as the planes it fits, each masked pixel taking the plane of
+ *  what is round it where it is; elsewhere what the depth is. */
+function behindDepth(depth: Float32Array, mask: Uint8ClampedArray, W: number, H: number) {
+	// Each level has, at a pixel, how much of what is below it is known (k), and of that the means of x, y, x², xy, y², v, xv and yv (v the
+	// depth, x and y in the longest side's units): from which the plane that fits it best. Level 0 is the depth itself (known where not
+	// masked), and is not kept as moments.
+	type Level = {w: number, h: number, k: Float32Array, m: Float64Array};
+	const M = 8, S = Math.max(W, H), levels: Level[] = [];
+
+	// push: each coarser level has, at a pixel, the means of the four below it, weighted by how much of them is known
+	const coarser = (w: number, h: number, add: (sum: Float64Array, k: Float32Array) => void) => {
+		const k = new Float32Array(w * h), m = new Float64Array(w * h * M);
+		add(m, k);
+		for (let j = 0; j < w * h; j++) {
+			if (k[j]) {
+				for (let c = 0; c < M; c++)
+					m[j * M + c] /= k[j];
+				k[j] = Math.min(1, k[j]);
+			}
+		}
+		return {w, h, k, m};
+	};
+	const w1 = Math.max(1, W >> 1), h1 = Math.max(1, H >> 1);
+	let level = coarser(w1, h1, (m, k) => {
+		for (let y = 0; y < H; y++) {
+			for (let x = 0; x < W; x++) {
+				const i = y * W + x;
+				if (mask[i])
+					continue;
+				const j = Math.min(h1 - 1, y >> 1) * w1 + Math.min(w1 - 1, x >> 1), o = j * M;
+				const px = (x + 0.5) / S, py = (y + 0.5) / S, v = depth[i];
+				m[o] += px; m[o + 1] += py; m[o + 2] += px * px; m[o + 3] += px * py; m[o + 4] += py * py;
+				m[o + 5] += v; m[o + 6] += px * v; m[o + 7] += py * v;
+				k[j]++;
+			}
+		}
+	});
+	levels.push(level);
+	while (level.w > 1 || level.h > 1) {
+		const from = level, w = Math.max(1, from.w >> 1), h = Math.max(1, from.h >> 1);
+		levels.push(level = coarser(w, h, (m, k) => {
+			for (let y = 0; y < from.h; y++) {
+				for (let x = 0; x < from.w; x++) {
+					const i = y * from.w + x, j = Math.min(h - 1, y >> 1) * w + Math.min(w - 1, x >> 1), f = from.k[i];
+					if (!f)
+						continue;
+					for (let c = 0; c < M; c++)
+						m[j * M + c] += from.m[i * M + c] * f;
+					k[j] += f;
+				}
+			}
+		}));
+	}
+
+	// pull: where a level has not what it needs, the coarser level's (bilinear) makes up the rest
+	const up = (coarse: Level, w: number, h: number, x: number, y: number, to: Float64Array) => {
+		const fy = clamp((y + 0.5) * coarse.h / h - 0.5, 0, coarse.h - 1), y0 = Math.floor(fy), y1 = Math.min(y0 + 1, coarse.h - 1), ty = fy - y0;
+		const fx = clamp((x + 0.5) * coarse.w / w - 0.5, 0, coarse.w - 1), x0 = Math.floor(fx), x1 = Math.min(x0 + 1, coarse.w - 1), tx = fx - x0;
+		const a = (y0 * coarse.w + x0) * M, b = (y0 * coarse.w + x1) * M, c = (y1 * coarse.w + x0) * M, d = (y1 * coarse.w + x1) * M, m = coarse.m;
+		for (let n = 0; n < M; n++)
+			to[n] = (m[a + n] * (1 - tx) + m[b + n] * tx) * (1 - ty) + (m[c + n] * (1 - tx) + m[d + n] * tx) * ty;
+	};
+	const there = new Float64Array(M);
+	for (let l = levels.length - 2; l >= 0; l--) {
+		const fine = levels[l], coarse = levels[l + 1];
+		for (let y = 0; y < fine.h; y++) {
+			for (let x = 0; x < fine.w; x++) {
+				const i = y * fine.w + x, k = fine.k[i];
+				if (k >= 1)
+					continue;
+				up(coarse, fine.w, fine.h, x, y, there);
+				for (let n = 0; n < M; n++)
+					fine.m[i * M + n] = fine.m[i * M + n] * k + there[n] * (1 - k);
+				fine.k[i] = 1;
+			}
+		}
+	}
+
+	// each masked pixel: the plane its moments fit, where it is (a slope its points cannot show, as along a line of them, is taken as flat)
+	const out = Float32Array.from(depth), EPS = (2 / S) ** 2;
+	const first = levels[0];
+	for (let y = 0; y < H; y++) {
+		for (let x = 0; x < W; x++) {
+			const i = y * W + x;
+			if (!mask[i])
+				continue;
+			up(first, W, H, x, y, there);
+			const [mx, my, xx, xy, yy, v, xv, yv] = there;
+			const sxx = xx - mx * mx + EPS, sxy = xy - mx * my, syy = yy - my * my + EPS, sxv = xv - mx * v, syv = yv - my * v;
+			const det = sxx * syy - sxy * sxy;
+			const a = det > 0 ? (sxv * syy - syv * sxy) / det : 0, b = det > 0 ? (syv * sxx - sxv * sxy) / det : 0;
+			out[i] = clamp(v + a * ((x + 0.5) / S - mx) + b * ((y + 0.5) / S - my), 0, 1);
+		}
+	}
+	return out;
+}
+
+/** A depth with what a selection covers taken out of it (an object removed, cut or cleared): there, the depth of what is round it and not in
+ *  front of it carried in (see behindDepth), never nearer than what was there. The depth the network makes is soft across an edge, so the band just
+ *  outside the selection still has some of the near thing's in it: the depth carried in is from beyond that band, which is pushed back to it where it is nearer.
+ *  The depth of an area (the selection's bounds and the band), or nothing if nothing is selected. */
+export function depthTakenOut(depth: DepthPixels, selection: Selection) {
+	const {width: W, height: H} = depth, whole = imageRect(depth);
+	const band	= Math.max(2, Math.ceil(5 * Math.max(W, H) / DEPTH_SIZE));		// (five of the network's pixels: its edges are that soft)
+	const area	= selection.grow(float2(band, band)).intersect(whole);
+	if (area.empty())
+		return undefined;
+	// (what the depth is carried from: as far again round it as it is big)
+	const {x: aw, y: ah} = area.size(), reach = Math.max(aw, ah, 16);
+	const work	= area.grow(float2(reach, reach)).intersect(whole);
+	const {x: w, y: h} = work.size(), {x: wx, y: wy} = work.min;
+
+	// what is unknown: what is selected, and the band round it
+	const unknown = grown(pixelsFrom(Uint8ClampedArray, w, h, (x, y) => selection.at(wx + x, wy + y)).data, w, h, band);
+
+	// what is behind it is carried in from what is round it and farther than it, not from what is in front of it (as a person beside a post
+	// is), nor from what stands with it (a railing behind the post): unless nothing else is round it
+	const own = readRect(depth, work) as Float32Array, held: number[] = [];
+	for (let y = 0; y < h; y++)
+		for (let x = 0; x < w; x++)
+			if (selection.at(wx + x, wy + y) >= 128)
+				held.push(own[y * w + x]);
+	held.sort((a, b) => a - b);
+	const front = held[Math.floor(0.5 * (held.length - 1))] ?? 1;		// (what is behind it is farther than it: than the middle of it, as it may slope)
+	const from = Uint8ClampedArray.from(unknown, (u, i) => u || own[i] > front ? 255 : 0);
+	const behind = behindDepth(own, from.some(v => !v) ? from : unknown, w, h);
+	const out = new Float32Array(aw * ah);
+	for (let y = 0; y < ah; y++) {
+		for (let x = 0; x < aw; x++) {
+			// (what is behind is never nearer than what was there; in the band, only the near thing's soft edge is pushed back, not what is in
+			// front of it)
+			const gx = area.min.x + x, gy = area.min.y + y, i = (gy - wy) * w + gx - wx;
+			out[y * aw + x] = unknown[i] && (selection.at(gx, gy) || own[i] <= front) ? Math.min(own[i], behind[i]) : own[i];
+		}
+	}
+	return {area, pixels: Pixels(out, aw, ah, 1) as DepthPixels};
+}
+
+const DEPTH_FILL_SIZE = 1024;	// the longest side the fill is worked at (more costs time and memory: LaMa runs in tiles of 512 at this size)
+
+/** What lies behind a picture's near edges: the picture with it filled in (at the picture's own size; the fill is made at no more than DEPTH_FILL_SIZE, and carried
+ *  up to the picture where the depth says what is near, that being the band the fill is taken for), and its own nearness, which is the picture's with what lies behind
+ *  carried in from the far side (see behindDepth). Nothing if there are no edges, or it could not be done. */
+export async function depthFill(image: Pixels<4>, near: DepthPixels) {
+	const {width: W, height: H} = image, k = Math.min(1, DEPTH_FILL_SIZE / Math.max(W, H)), cells = gridCells(W, H);
+	if (k === 1) {
+		const made = await fillBehind(image, near.data, cells);
+		return made && {pixels: made.pixels, nearness: Pixels(made.depth as Float32Array<ArrayBuffer>, W, H, 1)};
+	}
+	const w = Math.round(W * k), h = Math.round(H * k);
+	const small = await fillBehind(await scaled(image, 0, 0, W, H, w, h), resizeFloat(near.data, W, H, w, h), cells);
+	if (!small)
+		return undefined;
+	const big = (await scaled(small.pixels, 0, 0, w, h, W, H)).data, out = dupPixels(bytePixels(image));
+	const sm = await scaled(await scaled(image, 0, 0, W, H, w, h), 0, 0, w, h, W, H);	// (the picture as it comes back from the small size: where it differs, the fill changed it)
+	for (let i = 0; i < W * H; i++) {
+		let diff = 0;
+		for (let c = 0; c < 3; c++)
+			diff += Math.abs(big[i * 4 + c] - sm.data[i * 4 + c]);
+		if (diff > 12)
+			out.data.set(big.subarray(i * 4, i * 4 + 3), i * 4);
+	}
+	// its depth: the carried-in one (made larger) where the small picture's mask was, the picture's own elsewhere
+	const behind = resizeFloat(small.depth, w, h, W, H), inside = resizeFloat(Float32Array.from(small.mask, v => v / 255), w, h, W, H), own = near.data;
+	const depth = new Float32Array(W * H);
+	for (let i = 0; i < W * H; i++)
+		depth[i] = inside[i] > 0.5 ? behind[i] : own[i];
+	return {pixels: out, nearness: Pixels(depth, W, H, 1)};
 }
 
 //-----------------------------------------------------------------------------
@@ -535,7 +994,7 @@ async function tiled(progress: Progress, net: onnx_gpu.GpuSession, x: Float32Arr
 			for (let c = 0; c < C; c++)
 				for (let y = 0; y < h; y++)
 					piece.set(x.subarray(c * W * H + (ey0 + y) * W + ex0, c * W * H + (ey0 + y) * W + ex1), (c * h + y) * w);
-			const out = await net.run({in: new onnx_run.Tensor('f32', [1, C, h, w], piece)}, ['out'], scaledProgress(progress, k / n, (k + 1) / n)).then(r => r.out);
+			const out = await net.run({in: new onnx_run.Tensor('f32', [1, C, h, w], piece)}, ['out'], part(progress, k / n, (k + 1) / n)).then(r => r.out);
 			const data = await onnx_gpu.readFree(out);
 			await progress((k + 1) / n);
 			core(data, w * ratio, h * ratio, (x0 - ex0) * ratio, (y0 - ey0) * ratio, (x1 - x0) * ratio, (y1 - y0) * ratio, x0 * ratio, y0 * ratio);
@@ -600,7 +1059,7 @@ export function styleFrom(image: Pixels<4>, style: Pixels<4>, scale: number) {
 		if (lastContent?.image !== image) {
 			await progress(0);
 			const p = await planes(image, size), into = sums();
-			const f = (await features(scaledProgress(progress, 0, 0.45), p, into, true))!;
+			const f = (await features(part(progress, 0, 0.45), p, into, true))!;
 			lastContent = {image, w: p.w, h: p.h, f, moments: moments(into)};
 		}
 		const {w, h, f, moments: c} = lastContent;
@@ -613,7 +1072,7 @@ export function styleFrom(image: Pixels<4>, style: Pixels<4>, scale: number) {
 			const into = sums();
 			await progress(0.45);
 			const p = await planes(style, Math.max(64, Math.min(2048, Math.round(size * scale))));
-			await features(scaledProgress(progress, 0.45, 0.6), p, into, false);
+			await features(part(progress, 0.45, 0.6), p, into, false);
 			byScale.set(scale, s = moments(into));
 		}
 
@@ -636,7 +1095,7 @@ export function styleFrom(image: Pixels<4>, style: Pixels<4>, scale: number) {
 
 		await progress(0.6);
 		const art = createPixels(Uint8ClampedArray, w, h, 4);
-		await tiled(scaledProgress(progress, 0.6, 1), decoder, t, CHANNELS, w / 8, h / 8, 8, (out, ow, oh, left, top, tw, th, x0, y0) => {
+		await tiled(part(progress, 0.6, 1), decoder, t, CHANNELS, w / 8, h / 8, 8, (out, ow, oh, left, top, tw, th, x0, y0) => {
 			const size = float2(tw, th);
 			writeRect(art, float2.extent.fromSize(float2(x0, y0), size), fromPlanes(out, ow, oh, 255, 0.5, float2.extent.fromSize(float2(left, top), size)));
 		});

@@ -1,4 +1,4 @@
-import { makeRule, Rules, MaybeList, terminal, Forward, TextPos, WithPrec, makeParser} from '@isopodlabs/tison';
+import { makeRule, Rules, MaybeList, terminal, Forward, TextPos, Source, WithPrec, makeParser} from '@isopodlabs/tison';
 import { Binary, Unary, Conditional, Literal, Call, Identifier } from '@isopodlabs/tison/ast'
 import type { SyncFiles } from '../filereader';
 
@@ -31,11 +31,13 @@ const PREC = {
 	'else': {assoc: 'nonassoc'},
 } as const;
 
-export interface Location { filename: string; line: number, col: number }
+export type Location = TextPos;
 
-export function stampLoc<T>(t: T, $: {pos: TextPos}, ctx: Ctx): T {
+// where the text a node was reduced from begins (`pos` is the token after it, which is the next line for a statement
+// at the end of one)
+export function stampLoc<T>(t: T, $: {pos: TextPos, start?: TextPos}): T {
 	return typeof t === 'object' && t !== null
-		? Object.defineProperty(t, 'loc', {value: {filename: ctx.currfile.path, line: $.pos.line, col: $.pos.col}, enumerable: false, configurable: true, writable: false })
+		? Object.defineProperty(t, 'loc', {value: $.start ?? $.pos, enumerable: false, configurable: true, writable: false })
 		: t;
 }
 
@@ -87,6 +89,7 @@ export class SourceFile {
 	scope		= new LocalScope;
 	includes	= new Map<string, string>;
 	usedlibs	= [] as string[];
+	warnings	= [] as string[];		// the parser's own, which the run that evaluates the file reports with its others
 
 	constructor(public path: string) {}
 	registerUse(path: string, loc: Location) {
@@ -151,6 +154,7 @@ class Ctx {
 	get top()		{ return this.scope_stack.at(-1)!; }
 	get currfile()	{ return this.file_stack.at(-1)!; }
 	get rootfile()	{ return this.file_stack[0]; }
+	warn(message: string)	{ this.rootfile.warnings.push(message); }
 
 	constructor(public mainFilePath: string, public files?: SyncFiles) {
 		this.file_stack = [new SourceFile(mainFilePath)];
@@ -164,11 +168,9 @@ class Ctx {
 
 	// OpenSCAD resolves a `use` target in the lexer and carries the resolved path as the token's value, falling
 	// back to the name as written when it can't (SourceFile::handleDependencies relocates it later).
+	// (a library that is not there is reported by the run that cannot read it)
 	libraryPath(written: string) {
-		const fullpath = this.openTarget(written);
-		if (this.files && !fullpath)
-			console.warn(`WARNING: Can't open library '${written}'`);
-		return fullpath ?? written;
+		return this.openTarget(written) ?? written;
 	}
 
 	/** Splice `include`'s file in where the statement is, in the scope it is in: OpenSCAD's lexer does this by
@@ -180,15 +182,12 @@ class Ctx {
 			const files		= this.files;
 			if (!files || !fullpath) {
 				if (files)
-					console.warn(`WARNING: Can't find include file '${written}'`);
+					this.warn(`can't find include file '${written}'`);
 				return;
 			}
 			const text	= files.read(fullpath, 'text', bytes => new TextDecoder('utf-8').decode(bytes)) ?? '';
-			const file	= new SourceFile(fullpath);
-			this.file_stack.push(file);
-			this.scope_stack.push(file.scope);
-			lalr.parse(text, this);
-			this.scope_stack.pop();
+			this.file_stack.push(new SourceFile(fullpath));
+			lalr.parse(new Source(text, fullpath), this);
 			this.file_stack.pop();
 		}
 	}
@@ -199,20 +198,20 @@ class Ctx {
 		for (const assignment of this.top.assignments) {
 			if (assignment.name == token) {
 				const assloc = getLoc(assignment)!;
-				const prevFile = assloc.filename;
+				const prevFile = assloc.source.name;
 
 				if (this.fileEnded) {
 					//assignments via commandline
 				} else if (prevFile == mainFile.path && currFile == mainFile) {
 					//both assignments in the mainFile
-					warn_reassignment(loc, assignment, mainFile.path);
+					this.warn(`reassignment of variable ${assignment.name} at ${loc.source.name}:${loc.line}`);
 				} else if (currFile == mainFile) {
 					//assignment overwritten within the same file - the line number being equal happens, when a file is included multiple times
 					if (assloc.line != loc.line)
-						warn_reassignment(loc, assignment, mainFile.path, mainFile.path);
+						this.warn(`reassignment of variable ${assignment.name} at ${loc.source.name}:${loc.line}`);
 				} else if (prevFile == mainFile.path && currFile != mainFile) {
 					//assignment from the mainFile overwritten by an include
-					warn_reassignment(loc, assignment, mainFile.path, mainFile.path);
+					this.warn(`reassignment of variable ${assignment.name} at ${loc.source.name}:${loc.line}`);
 				}
 				assignment.expr = expr;
 				//assignment->setLocationOfOverwrite(loc);
@@ -233,9 +232,6 @@ const fwd_expr							= Forward<Expr>(() => expr);
 const fwd_logic_or						= Forward<Expr>(() => logic_or);
 const fwd_vector_element				= Forward<Expr>(() => vector_element);
 
-function warn_reassignment(loc: Location, ass: Assignment, mainFilePath: string, uncPathPrev?: string) {
-	console.warn(`WARNING: Reassignment of variable ${ass.name} at ${loc.filename}:${loc.line}`);
-}
 
 const parameter = Rules<Assignment>(
 	Rule([ID],	$ => ({ name: $[0] })),
@@ -244,7 +240,7 @@ const parameter = Rules<Assignment>(
 const parameters = MaybeList(parameter, ',', true);
 
 const assignment = Rules(
-	Rule([ID, '=', fwd_expr, ';'],	($, ctx) => ctx.assign($[0], $[2], {...$.pos, filename: ctx.currfile.path}))
+	Rule([ID, '=', fwd_expr, ';'],	($, ctx) => ctx.assign($[0], $[2], $.start))
 );
 
 const statement = Rules<void>(self => [
@@ -267,7 +263,7 @@ const statement = Rules<void>(self => [
 	Rule(['function', ID, '(', parameters, ')', '=', fwd_expr, ';'],
 		($, ctx) => ctx.top.addFunction($[1], {parameters: $[3], expr: $[6]})),
 	Rule([INCLUDE],
-		($, ctx) => ctx.spliceInclude($[0], {...$.pos, filename: ctx.currfile.path})),
+		($, ctx) => ctx.spliceInclude($[0], $.pos)),
 ]);
 
 const if_statement = Rules(
@@ -477,7 +473,7 @@ const vector_element = Rules(
 
 const input = Rules<void>(self => [
 	Rule([]),
-	Rule([self, USE], ($, ctx) => ctx.rootfile.registerUse($[1], {...$.pos, filename: ctx.currfile.path})),
+	Rule([self, USE], ($, ctx) => ctx.rootfile.registerUse($[1], $.pos)),
 	Rule([self, statement])
 ]);
 
@@ -495,7 +491,7 @@ export const parser = {
 	parse(code: string, filename = 'main.scad', files?: SyncFiles): SourceFile {
 		const ctx = new Ctx(filename, files);
 		ctx.scope_stack.push(ctx.rootfile.scope);
-		lalr.parse(code, ctx);
+		lalr.parse(new Source(code, filename), ctx);
 		return ctx.rootfile;
 	},
 };
@@ -504,20 +500,7 @@ export const parser = {
 // imports `fs`, and a caller can pass a Map (tests) or readFileSync (node).
 export function parse(code: string, filename = 'main.scad', files?: SyncFiles): SourceFile {
 	const ctx = new Ctx(filename, files);
-	const parseOne = (text: string, file: SourceFile) => {
-		ctx.file_stack.push(file);
-		ctx.scope_stack.push(file.scope);
-		lalr.parse(text, ctx);
-		ctx.scope_stack.pop();
-		ctx.file_stack.pop();
-	};
-	parseOne(code, ctx.rootfile);
-	if (files)
-		for (const [, full] of ctx.rootfile.includes) {
-			const text = files.read(full, 'text', bytes => new TextDecoder('utf-8').decode(bytes));
-			if (text === undefined)
-				throw new Error(`Missing included file: ${full}`);
-			parseOne(text, new SourceFile(full));
-		}
+	ctx.scope_stack.push(ctx.rootfile.scope);
+	lalr.parse(new Source(code, filename), ctx);
 	return ctx.rootfile;
 }

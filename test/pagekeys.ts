@@ -56,7 +56,7 @@ const W = 700, H = 500;
 	const S = 6.25, at = (x: number, y: number) => ({x: (W - 100 * S) / 2 + x * S, y: y * S});
 
 	// the small layer's transform: its top left corner handle is at the layer's corner
-	await menu(page, 600, 450, ['transform', 'transform-layer']);
+	await menu(page, 600, 450, ['transform', 'transform-image']);
 	await pause(200);
 	const c0 = at(10, 8);
 	check(await cursorAt(c0.x, c0.y) === 'nwse-resize', `the transform's corner handle has its cursor (${await cursor()})`);
@@ -76,7 +76,7 @@ const W = 700, H = 500;
 	check(!edits.length && r.layers?.[1]?.left === 10, `Enter applies a box not moved: nothing is done (${edits.join(', ')}, left ${r.layers?.[1]?.left})`);
 
 	// without Space a drag moves the box, and Enter makes that one edit
-	await menu(page, 600, 450, ['transform', 'transform-layer']);
+	await menu(page, 600, 450, ['transform', 'transform-image']);
 	await pause(200);
 	const mid = at(30, 20);
 	await drag(mid.x + 30, mid.y, 5 * S, 0);
@@ -87,7 +87,7 @@ const W = 700, H = 500;
 
 	// Escape leaves one without an edit
 	edits.length = 0;
-	await menu(page, 600, 450, ['transform', 'transform-layer']);
+	await menu(page, 600, 450, ['transform', 'transform-image']);
 	await pause(200);
 	await drag(mid.x + 60, mid.y, 5 * S, 0);
 	await page.keyboard.press('Escape');

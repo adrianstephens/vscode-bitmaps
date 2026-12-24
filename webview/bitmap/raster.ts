@@ -3,12 +3,44 @@
 // work is done with. Everything else in the editor imports this; it imports none of them, so it can be used before bitmap.ts has run.
 
 import { createElement, RPC, vscode } from '@isopodlabs/vscode_utils/webview/shared.js';
-import { float2, float3, float4, float3x3, float4x4 } from '@isopodlabs/maths/vector';
-import type { ShaderProgram, ShadePass } from '../common/opengl.js';
-import { Canvas3D, rectGeometry, type Geometry, Offscreen, Pixels, resizePixels, writeRect, createPixels, imageType, imageRect, sampleMax, dupPixels } from '../common/opengl.ts';
+import { float2, float3, float4, float2x3, float3x3, float4x4 } from '@isopodlabs/maths/vector';
+import type { ShaderProgram } from '../common/opengl.js';
+import type { PixelStorage } from '../common/pixels.js';
+import { Canvas3D, rectGeometry, type Geometry, Offscreen, TextureOptions } from '../common/opengl.ts';
+import { Pixels, resizePixels, writeRect, createPixels, imageType, imageRect, sampleMax, dupPixels } from '../common/pixels.ts';
 import { clamp01, srgbEncode } from '../common/colour.ts';
 import { Warp, MeshWarp, type Carry, carriedBounds } from '../common/transformbox.ts';
 
+
+// the image encoded as a file of the given type (PNG or JPEG: what a canvas can write)
+export async function getImageData(image: Pixels<4, Uint8ClampedArray<ArrayBuffer>>, type: string) {
+	const offscreen = new OffscreenCanvas(image.width, image.height)
+	const ctx = offscreen.getContext('2d');
+	if (!ctx)
+		return;
+
+	ctx.putImageData(new ImageData(image.data, image.width, image.height), 0, 0);
+
+	if (type === 'image/jpeg') {
+		// no alpha in a JPEG: what is transparent becomes white rather than black
+		const flat = new OffscreenCanvas(image.width, image.height);
+		const flatCtx = flat.getContext('2d')!;
+		flatCtx.fillStyle = '#fff';
+		flatCtx.fillRect(0, 0, image.width, image.height);
+		flatCtx.drawImage(offscreen, 0, 0);
+		return flat.convertToBlob({type, quality: 0.92});
+	}
+	return offscreen.convertToBlob({type});
+}
+
+export function bitmapToImage(bitmap: ImageBitmap): Pixels<4, Uint8ClampedArray<ArrayBuffer>> {
+	const offscreen = new OffscreenCanvas(bitmap.width, bitmap.height);
+	const ctx = offscreen.getContext('2d');
+	if (!ctx)
+		throw new Error('Unable to create offscreen context');
+	ctx.drawImage(bitmap, 0, 0);
+	return ctx.getImageData(0, 0, bitmap.width, bitmap.height);
+}
 
 // the image as bytes (a picture of floats, 0..1, scaled to 0..255; made sRGB first if `linear`, its alpha as it is): itself if it is
 // bytes already, else a converted copy
@@ -39,16 +71,81 @@ export const canvas3d = new Canvas3D(document.getElementById('viewport') as HTML
 	onError:	message => vscode.postMessage({command: 'error', message}),
 });
 
-// (made once: a program is for the page, where a mode is for one picture)
-const shaders: Record<string, Promise<ShaderProgram>> = {};
-const sources = new WeakMap<ShaderProgram, {code: {vert: string, frag: string}, geometry: Geometry}>();
-export function shader(type: string, geometry = rectGeometry) {
-	return shaders[type] ??= RPC<{vert: string, frag: string}>({command: 'getShaders', type}).then(code => {
-		const program = canvas3d.createProgram(code, geometry);
-		sources.set(program, {code, geometry});
-		return program;
-	});
+export function createTextureFromImage(image: Pixels, options?: TextureOptions) {
+	return canvas3d.createTexture(image.width, image.height, image.data, options);
 }
+
+
+// (made once: a program is for the page, where a mode is for one picture)
+const assets: Record<string, Promise<string>> = {};
+const shaders: Record<string, Promise<ShaderProgram>> = {};
+const sources = new WeakMap<ShaderProgram, {vert: string, frag: string, geometry: Geometry}>();
+
+/** One draw of a filter's fragment shader. A pass reads what the one before drew (the first, the image), and `u_origin` is where its own
+ *  (0, 0) is in that; the image itself is always `u_original`, with `u_originalAt` the place in it of the pass's first pixel. */
+export interface ShadePass {
+	uniforms:	Record<string, any>;
+	grow?:		[number, number];	// it draws this many pixels more than the area all round (as many as the image has), for a later pass to look at
+	float?:		boolean;			// into a float target, to keep more than a byte a channel (bytes where there is no such thing); (always, for an image of floats)
+	weights?:	Float32Array;		// a kernel's weights, given to the shader as `u_weights`: a float texture, 256 a row (blur.frag)
+}
+
+const shaderDefs = {
+	'bg':		{ vert: 'bitmap.vert',	frag: 'background.frag'	},
+	'2d':		{ vert: 'bitmap.vert',	frag: 'bitmap.frag'		},
+	'array2d':	{ vert: 'bitmap.vert',	frag: 'array2d.frag'	},
+	'cube':		{ vert: 'cube.vert',	frag: 'cube.frag'		},
+	'cube2d':	{ vert: 'bitmap.vert',	frag: 'cube2d.frag'		},
+	'3d':		{ vert: 'volume.vert',	frag: 'volume.frag'		},
+	'3d2d':		{ vert: 'bitmap.vert',	frag: 'volume2d.frag'	},
+	'layer':	{ vert: 'layer.vert',	frag: 'layer.frag'		},
+	'depth':	{ vert: 'depth.vert',	frag: 'depth.frag'		},
+	'composite':{ vert: 'bitmap.vert',	frag: 'composite.frag'	},
+	'planes':	{ vert: 'planes.vert',	frag: 'planes.frag'		},
+	'warp':		{ vert: 'bitmap.vert',	frag: 'warp.frag'		},
+	'blur':		{ vert: 'bitmap.vert',	frag: 'blur.frag'		},
+	'levels':	{ vert: 'bitmap.vert',	frag: 'levels.frag'		},
+	'gradient':	{ vert: 'bitmap.vert',	frag: 'gradient.frag'	},
+	'mix':		{ vert: 'bitmap.vert',	frag: 'mix.frag'		},
+	'lensblur':	{ vert: 'bitmap.vert',	frag: 'lensblur.frag'	},
+	'glass':	{ vert: 'glass.vert',	frag: 'glass.frag'		},
+	'convolve':	{ vert: 'bitmap.vert',	frag: 'convolve.frag'	},
+	'flatten':	{ vert: 'bitmap.vert',	frag: 'flatten.frag'	},
+	'ink':		{ vert: 'bitmap.vert',	frag: 'ink.frag'		},
+	'effect':	{ vert: 'bitmap.vert',	frag: 'effect.frag'		},
+	'textwarp':	{ vert: 'layer.vert',	frag: 'textwarp.frag'	},
+	'bcdecode':	{ vert: 'bitmap.vert',	frag: 'bcdecode.frag'	},
+	'bcencode':	{ vert: 'bitmap.vert',	frag: 'bcencode.frag'	},
+	'mipmap':	{ vert: 'bitmap.vert',	frag: 'mipmap.frag'		},
+	'planar':	{ vert: 'bitmap.vert',	frag: 'planar.frag'		},
+};
+
+export function makeShader(vert: string, frag: string, geometry = rectGeometry) {
+	const program = canvas3d.createProgram(vert, frag, geometry);
+	sources.set(program, {vert, frag, geometry});
+	return program;
+}
+
+export function loadShader(name: string) {
+	return assets[name] ??= RPC<{asset: string}>({command: 'getShader', name: name}).then(b => b.asset);
+}
+
+export function loadShaders(vert: string, frag: string, geometry = rectGeometry) {
+	return Promise.all([
+		loadShader(vert),
+		loadShader(frag),
+	]).then(code => makeShader(code[0], code[1], geometry));
+}
+
+export function shader(type: string, geometry = rectGeometry) {
+//	return shaders[type] ??= RPC<{vert: string, frag: string}>({command: 'getShaders', type})
+//		.then(code => makeShader(code.vert, code.frag, geometry));
+	const def = shaderDefs[type as keyof typeof shaderDefs];
+	if (def)
+		return shaders[type] ??= loadShaders(def.vert, def.frag, geometry);
+	throw new Error(`shader ${type} not found`);
+}
+
 
 /** A program (one `shader` made) as it is with a kind of warp's carry() in its vertex shader: put in at the line `// carry` there, with
  *  CARRIED defined. Made the first time, and kept. (A grid for the warp to bend is drawn as instances of the program's quad, a cell each:
@@ -60,10 +157,10 @@ export function carrying(program: ShaderProgram, warp: MeshWarp) {
 		carriers.set(program, made = new Map());
 	let carried = made.get(warp.vs);
 	if (!carried) {
-		const {code, geometry} = sources.get(program)!;
-		if (!/^\/\/ carry$/m.test(code.vert))
+		const {vert, frag, geometry} = sources.get(program)!;
+		if (!/^\/\/ carry$/m.test(vert))
 			throw new Error('a vertex shader with nowhere for a warp');
-		carried = canvas3d.createProgram({vert: code.vert.replace(/^\/\/ carry$/m, () => `#define CARRIED\n${warp.vs}`), frag: code.frag}, geometry);
+		carried = canvas3d.createProgram(vert.replace(/^\/\/ carry$/m, () => `#define CARRIED\n${warp.vs}`), frag, geometry);
 		made.set(warp.vs, carried);
 	}
 	return carried;
@@ -113,6 +210,42 @@ export function alphaExtent(image: Pixels<4>) {
 	return new float2.extent(float2(x0, y0), float2(x1 + 1, y1 + 1));
 }
 
+export function maskExtent(width: number, height: number, data: PixelStorage) {
+	if (!width || !height)
+		return;
+
+	const filled = (y: number) => {
+		for (let x = 0; x < width; x++)
+			if (data[y * width + x])
+				return true;
+		return false;
+	};
+
+	// the first row with something in it, and the last (which there is, once there is a first)
+	let y0 = 0;
+	while (y0 < height && !filled(y0))
+		++y0;
+	if (y0 === height)
+		return;
+	let y1 = height - 1;
+	while (!filled(y1))
+		--y1;
+
+	// the columns of the rows between: how far in from each side the first of them is
+	let x0 = width, x1 = -1;
+	for (let y = y0; y <= y1; y++) {
+		let x = 0;
+		while (x < x0 && !data[y * width + x])
+			++x;
+		x0 = x;
+
+		x = width - 1;
+		while (x > x1 && !data[y * width + x])
+			--x;
+		x1 = x;
+	}
+	return new float2.extent(float2(x0, y0), float2(x1 + 1, y1 + 1));
+}
 
 export class Shape extends float2.extent {
 	constructor(area: float2.extent, readonly mask?: Uint8ClampedArray<ArrayBuffer>) {
@@ -193,10 +326,15 @@ export function shrunk(image: Pixels<4>, x: number, y: number, sw: number, sh: n
 	return canvas;
 }
 
+// the size of a thumbnail of the canvas, `size` across its longer side
+export function thumbSize(width: number, height: number, size: number) {
+	const k = size / Math.max(width, height);
+	return {w: Math.max(1, Math.round(width * k)), h: Math.max(1, Math.round(height * k))};
+}
+
 // a picture made `size` across (its longer side) on a canvas, for an icon: keeping its transparency
 export function thumbnail(image: Pixels<4>, size: number) {
-	const k		= size / Math.max(image.width, image.height);
-	const w		= Math.max(1, Math.round(image.width * k)), h = Math.max(1, Math.round(image.height * k));
+	const {w, h} = thumbSize(image.width, image.height, size);
 	return shrunk(image, 0, 0, w, h, w, h);
 }
 
@@ -233,8 +371,8 @@ const WARP_CELLS = 32;
 // A texture (through its mask and vector mask, if it has them) drawn where it is on the canvas (which is `rect`) as it is carried by
 // the matrix, from canvas coordinates. It is the layer's, if it is one. With a warp, the part of it in the warp's box is carried by that
 // first, in the vertex shader (the program made with the warp's carry()), and the mvp is from where the warp puts it. With `view`, what is drawn is the masks themselves: what they hide
-// under a red veil ('over'), or the masks alone, in grey.
-export function drawQuad(canvas3d: Canvas3D, program: ShaderProgram, texture: WebGLTexture, area: float2.extent, masks: {mask?: QuadMask, vmask?: QuadMask, view?: 'over' | 'alone'}, opacity: number, mvp: float4x4, clip?: {matrix: float3x3, size: float2}, warp?: MeshWarp) {
+// under a veil ('over': of `colour`, premultiplied, half red if none), or the masks alone, in grey.
+export function drawQuad(canvas3d: Canvas3D, program: ShaderProgram, texture: WebGLTexture, area: float2.extent, masks: {mask?: QuadMask, vmask?: QuadMask, view?: 'over' | 'alone', colour?: [number, number, number, number]}, opacity: number, mvp: float4x4, clip?: {matrix: float3x3, size: float2}, warp?: MeshWarp) {
 	const size	= area.size(), box = warp?.box;
 	const at	= warp?.box.min.sub(area.min).div(size), span = warp?.box.size().div(size);
 
@@ -254,6 +392,7 @@ export function drawQuad(canvas3d: Canvas3D, program: ShaderProgram, texture: We
 		...maskUniforms('mask', 1, masks.mask),
 		...maskUniforms('vmask', 3, masks.vmask),
 		u_view:			masks.view === 'over' ? 1 : masks.view === 'alone' ? 2 : 0,
+		u_viewColour:	masks.colour ?? [0.5, 0, 0, 0.5],
 		u_baseRect:		[0, 0, 0, 0],
 		u_opacity:		opacity,
 		u_edge:			0,
@@ -376,7 +515,7 @@ const none = (r: float2.extent) => r.max.x <= r.min.x || r.max.y <= r.min.y;
 
 /** `f` run with blending off, and the GL left as it was after it: blending, the canvas's viewport, and nothing bound to the texture
  *  `units` */
-function unblended<T>(canvas3d: Canvas3D, f: () => T, units = [0]): T {
+export function unblended<T>(canvas3d: Canvas3D, f: () => T, units = [0]): T {
 	const gl = canvas3d.gl, blend = gl.isEnabled(gl.BLEND);
 	gl.disable(gl.BLEND);
 	try {
@@ -480,64 +619,100 @@ function pieces(region: float2.extent, need: (r: float2.extent) => float2.extent
 // warps
 //-----------------------------------------------------------------------------
 
-export function warp<P extends Pixels>(canvas3d: Canvas3D, program: ShaderProgram, image: P, m: float3x3, area: float2.extent, outside = 0): P {
-	const {width, height, data} = image;
-	const channels = image.channels ?? 4;
+/** The image flipped and/or turned by quarter turns and moved by whole pixels (`offset`), as the part of that in `area`: a copy, with no
+ *  sampling. With `swap` the image's x runs down the output and its y across; then `negx` and `negy` reverse the output's x and y. Without an
+ *  offset it is moved to sit at (0, 0) (so a reversed axis starts at the far side of where it lands), and without an area it is all of it. */
+export function simpleTransform<P extends Pixels>(image: P, swap: boolean, negx: boolean, negy: boolean, offset?: float2, area?: float2.extent): P {
+	const {width: w, height: h, data} = image;
+	if (!w || !h || (area && area.empty()))
+		return image;
+
+	const	[tw, th] = swap ? [h, w] : [w, h];
+	offset	??= float2(negx ? tw : 0, negy ? th : 0);
+	area	??= new float2.extent(float2(0, 0), float2(tw, th));
 	const {x: rw, y: rh} = area.size();
-	const floats = data instanceof Float32Array;
-	const out = newData(data instanceof Float32Array, rw * rh * channels);
+
+	// Each pixel lands where its centre does: along an axis it moves by v + t, or by -v - 1 + t where that is reversed (v the pixel's
+	// column or row), and the area's own corner is taken off. So pixel (x, y) lands at index base + x * px + y * py of the output.
+	const ox	= offset.x - area.min.x - (negx ? 1 : 0);
+	const oy	= offset.y - area.min.y - (negy ? 1 : 0);
+
+	const sx	= negx ? -1 : 1, sy = negy ? -1 : 1;
+	const px	= swap ? sy * rw : sx;
+	const py	= swap ? sx : sy * rw;
+	const base	= oy * rw + ox;
+
+	if (px === 1 && py === w && !base && w === rw && h === rh)
+		return image;
+
+	// the image's columns (or rows) `o` (where its first lands, along an output axis `len` long) puts in it
+	const span	= (o: number, neg: boolean, len: number, n: number) => neg
+		? [Math.max(0, o - len + 1), Math.min(n, o + 1)]
+		: [Math.max(0, -o), Math.min(n, len - o)];
+
+	const channels	= image.channels ?? 4;
+	const out		= newData(data instanceof Float32Array, rw * rh * channels);
+
+	// a pixel as words where it is (four bytes, or floats), else as its channels
+	const bytes	= data.BYTES_PER_ELEMENT * channels, words = bytes % 4 === 0 && data.byteOffset % 4 === 0;
+	const k		= words ? bytes / 4 : channels;
+	const src	= words ? new Uint32Array(data.buffer, data.byteOffset, w * h * k) : data;
+	const dst	= words ? new Uint32Array(out.buffer, out.byteOffset, rw * rh * k) : out;
+
+	const copy = (ya: number, yb: number, xa: number, xb: number) => {
+		for (let y = ya; y < yb; y++) {
+			const s = y * w + xa, d = base + y * py + xa * px;
+			if (px === 1) {
+				// the row stays a row, in the same direction: copied whole
+				dst.set(src.subarray(s * k, (s + xb - xa) * k), d * k);
+			} else {
+				for (let x = xa, i = s * k, o = d * k, step = px * k; x < xb; x++, o += step)
+					for (let c = 0; c < k; c++)
+						dst[o + c] = src[i++];
+			}
+		}
+	};
+
+	if (swap) {
+		// (a quarter turn writes down the output's columns: done in squares, to stay in the cache)
+		const [x0, x1] = span(oy, negy, rh, w);
+		const [y0, y1] = span(ox, negx, rw, h);
+		const block = 64;
+		for (let by = y0; by < y1; by += block)
+			for (let bx = x0; bx < x1; bx += block)
+				copy(by, Math.min(y1, by + block), bx, Math.min(x1, bx + block));
+	} else {
+		const [x0, x1] = span(ox, negx, rw, w);
+		const [y0, y1] = span(oy, negy, rh, h);
+		copy(y0, y1, x0, x1);
+	}
+	return {...image, data: out, width: rw, height: rh};
+}
+
+export function warp<P extends Pixels>(canvas3d: Canvas3D, program: ShaderProgram, image: P, m: float3x3, area: float2.extent, outside = 0): P {
+	const {width, height, data} = image, {x: rw, y: rh} = area.size();
+
+	if (!width || !height || rw <= 0 || rh <= 0)
+		return image;
+
+	const floats	= data instanceof Float32Array;
+	const channels 	= image.channels ?? 4;
 
 	const w = m.z.z;
-	if (w && Math.abs(m.x.z) === 0 && Math.abs(m.y.z) === 0) {
+	if (w && m.x.z === 0 && m.y.z === 0) {
 		const xx = m.x.x / w, xy = m.x.y / w, yx = m.y.x / w, yy = m.y.y / w, tx = m.z.x / w, ty = m.z.y / w;
 		const unit = (v: number) => v === -1 || v === 1;
 		// (a flip or quarter turn by whole pixels, which is a copy: each output axis from one input axis, so that centres land on centres)
-		const exact = ([xx, yy].every(unit) && !xy && !yx) || ([xy, yx].every(unit) && !xx && !yy);
-		if (exact && Number.isInteger(tx) && Number.isInteger(ty)) {
-			if (xx === 1 && yy === 1 && !tx && !ty && width === rw && height === rh && !area.min.x && !area.min.y)
-				return image;
-
-			// Each pixel lands where its centre does: along an axis it moves by v + t, or by -v - 1 + t where that is reversed (v the pixel's
-			// column or row), and the area's own corner is taken off. Of each output axis one input axis is the source: along that the
-			// output steps by 1 or -1 a pixel, and along the other it holds still.
-			const to_ = (v: number, sign: number) => sign > 0 ? v : -v - 1;
-			const words = channels === 4 && !floats && data.byteOffset % 4 === 0;
-			const from = words ? new Uint32Array(data.buffer, data.byteOffset, width * height) : undefined, wout = words ? new Uint32Array(out.buffer, out.byteOffset, rw * rh) : undefined;
-			const stepX = xx || 0, stepY = xy || 0;		// (the output's column and row, a pixel to the right)
-			for (let y = 0; y < height; y++) {
-				const startX = (xx ? to_(0, xx) : to_(y, yx)) + tx - area.min.x, startY = (xy ? to_(0, xy) : to_(y, yy)) + ty - area.min.y;
-				if (xx === 1) {
-					// the row stays a row, in the same direction: copied whole, as much of it as the area holds
-					if (startY < 0 || startY >= rh)
-						continue;
-					const x0 = Math.max(0, -startX), x1 = Math.min(width, rw - startX);
-					if (x1 > x0)
-						out.set(data.subarray((y * width + x0) * channels, (y * width + x1) * channels), (startY * rw + startX + x0) * channels);
-					continue;
-				}
-				for (let x = 0; x < width; x++) {
-					const dx = startX + stepX * x, dy = startY + stepY * x;
-					if (dx < 0 || dy < 0 || dx >= rw || dy >= rh)
-						continue;	// (beyond the area)
-					if (from && wout) {
-						wout[dy * rw + dx] = from[y * width + x];
-					} else {
-						const o = (dy * rw + dx) * channels, i = (y * width + x) * channels;
-						for (let c = 0; c < channels; c++)
-							out[o + c] = data[i + c];
-					}
-				}
-			}
-
-			return {...image, data: out, width: rw, height: rh};
+		if ((unit(xx) && unit(yy) && !xy && !yx) || (unit(xy) && unit(yx) && !xx && !yy) && Number.isInteger(tx) && Number.isInteger(ty)) {
+			const swap = xx === 0;
+			const negx = (xx || yx) < 0, negy = (yy || xy) < 0, offset = float2(tx, ty);
+			return simpleTransform(image, swap, negx, negy, offset, area);
 		}
 
 	}
 	// (floats are kept as floats all the way, which needs a target they can be drawn into)
 	const gl = canvas3d.gl;
-	if (!program || !(data instanceof Uint8ClampedArray || data instanceof Uint8Array || floats && gl.getExtension('EXT_color_buffer_float'))
-		|| (channels !== 4 && channels !== 1)
-		|| !width || !height || rw <= 0 || rh <= 0)
+	if (!program || !(data instanceof Uint8ClampedArray || data instanceof Uint8Array || floats && gl.getExtension('EXT_color_buffer_float')) || (channels !== 4 && channels !== 1))
 		return warpCPU(image, m, area, outside);
 
 	const limit = tileLimit(canvas3d), whole = imageRect(image), inv = m.inverse();
@@ -561,7 +736,7 @@ export function warp<P extends Pixels>(canvas3d: Canvas3D, program: ShaderProgra
 			canvas3d.deleteTexture(source.texture);
 		const {x: fw, y: fh} = from.size(), piece = resizePixels(image, -from.min.x, -from.min.y, fw, fh);
 		source = {from, texture: channels === 4
-			? canvas3d.createTextureFromImage(piece, {format: floats ? 'rgba32f' : 'rgba8', min: 'nearest', mag: 'nearest'})
+			? canvas3d.createTexture(fw, fh, piece.data, {format: floats ? 'rgba32f' : 'rgba8', min: 'nearest', mag: 'nearest'})
 			: canvas3d.createTexture(fw, fh, piece.data, {format: floats ? 'r32f' : 'r8', min: 'nearest', mag: 'nearest'})};
 		return source.texture;
 	};
@@ -800,29 +975,111 @@ export function strokeAlpha(alpha: ArrayLike<number>, width: number, height: num
 }
 
 //-----------------------------------------------------------------------------
-// blur
+// kernels: blur.frag's separable passes (a gaussian, or any kernel that is a row times a column), convolve.frag's square ones
 //-----------------------------------------------------------------------------
 
-// what blur.frag takes for a gaussian of this sigma, either way: its reach (three sigmas), the sum of its weights, and what lies
-// beyond the edges (`edge`: nothing, or the edge's own; with `fill`, that value, for a mask that is something beyond its pixels)
-function blurUniforms(sigma: number, edge: 'zero' | 'clamp', plain: boolean, fill = 0) {
-	const rad = Math.max(1, Math.ceil(sigma * 3));
-	let norm = 0;
-	for (let i = -rad; i <= rad; i++)
-		norm += Math.exp(-i * i / (2 * sigma * sigma));
-	return {u_radius: rad, u_sigma: sigma, u_norm: norm, u_zero: edge === 'zero' ? 1 : 0, u_plain: plain ? 1 : 0, u_fill: [fill, fill, fill, fill]};
+/** A square kernel, as the filters have them */
+export interface Kernel {
+	size:		number;			// odd
+	weights:	number[];		// size by size, a row at a time
+	bias?:		number;			// 0..1, added to the result of a kernel that is not smoothing
+	grey?:		boolean;		// from the luminance, to grey
+	smooth?:	boolean;		// a smoothing kernel, whose weights add to 1: it takes the alpha into account
 }
 
-/** The passes of blur.frag for a gaussian of this sigma (and with a `sharpen` amount, the unsharp mask of that radius): the first along
- *  the rows into a float target and the second down the columns (which goes on to the unsharp mask of the image if sharpening); and how
- *  far they look around a pixel. Colours are weighted by their alpha; `plain` is for a one-channel image (a mask), blurred value by value. */
-export function blurPasses(plain: boolean, sigma: number, edge: 'zero' | 'clamp' = 'clamp', sharpen = 0) {
-	const common = blurUniforms(sigma, edge, plain), rad = common.u_radius;
+export const boxKernel = (size: number): Kernel => ({size, weights: new Array(size * size).fill(1 / (size * size)), smooth: true});
+export const embossKernel: Kernel	= {size: 3, weights: [-2, -1, 0, -1, 0, 1, 0, 1, 2], bias: 0.5, grey: true};
+export const edgeKernel: Kernel		= {size: 3, weights: [-1, -1, -1, -1, 8, -1, -1, -1, -1], grey: true};
+
+/** The weights of a gaussian of this sigma, out to three sigmas either side (at least one), adding to 1 */
+export function gaussianWeights(sigma: number) {
+	const rad = Math.max(1, Math.ceil(sigma * 3)), w = new Float64Array(rad * 2 + 1);
+	let sum = 0;
+	for (let i = -rad; i <= rad; i++)
+		sum += w[i + rad] = Math.exp(-i * i / (2 * sigma * sigma));
+	return Float32Array.from(w, v => v / sum);
+}
+
+/** A kernel as a column (`col`, down) times a row (`row`, across), where it is one: every row of it a multiple of one row (of rank one).
+ *  The row's weights add up to 1 by size (so that what the first pass keeps is as big as the image's own), unless they add to nothing. */
+export function separate(kernel: Kernel): {row: Float32Array, col: Float32Array} | undefined {
+	const {size, weights} = kernel;
+	if (!Number.isInteger(size) || size % 2 !== 1 || weights.length !== size * size)
+		return undefined;
+	let p = 0;
+	for (let i = 1; i < weights.length; i++)
+		if (Math.abs(weights[i]) > Math.abs(weights[p]))
+			p = i;
+	const big = Math.abs(weights[p]), across = p % size, down = (p - across) / size;
+	if (big === 0)
+		return {row: new Float32Array(size), col: new Float32Array(size)};
+	const row = weights.slice(down * size, down * size + size), col = Array.from({length: size}, (_, j) => weights[j * size + across] / weights[p]);
+	for (let j = 0; j < size; j++)
+		for (let i = 0; i < size; i++)
+			if (Math.abs(weights[j * size + i] - col[j] * row[i]) > big * 1e-6)
+				return undefined;
+	const scale = row.reduce((a, w) => a + Math.abs(w), 0);
+	return {row: Float32Array.from(row, w => w / scale), col: Float32Array.from(col, w => w * scale)};
+}
+
+/** How blur.frag takes what it reads: a smoothing kernel (by default) weights colours by their alpha (`plain`, values on their own: a mask),
+ *  and sharpens by `sharpen`; any other takes the colours (`grey`: their luminance), adds `bias`, keeps within 0..1 (unless not `clamp`),
+ *  and leaves the alpha. Beyond the edges (`edge`) is the edge's own, or nothing (`fill`, that value, for a mask). */
+export interface SeparableOptions {
+	smooth?:	boolean;
+	plain?:		boolean;
+	sharpen?:	number;
+	grey?:		boolean;
+	bias?:		number;
+	clamp?:		boolean;
+	edge?:		'zero' | 'clamp';
+	fill?:		number;
+}
+
+function separableUniforms(o: SeparableOptions) {
+	const fill = o.fill ?? 0;
+	return {u_smooth: o.smooth === false ? 0 : 1, u_plain: o.plain ? 1 : 0, u_grey: o.grey ? 1 : 0, u_bias: o.bias ?? 0, u_clamp: o.clamp === false ? 0 : 1,
+		u_zero: o.edge === 'zero' ? 1 : 0, u_fill: [fill, fill, fill, fill]};
+}
+
+/** The passes of blur.frag for a kernel of `row` across and `col` down (each an odd number of weights, the middle one at the pixel): the
+ *  first along the rows into a float target, the second down the columns; and how far they look around a pixel. */
+export function separablePasses(row: Float32Array, col: Float32Array, o: SeparableOptions = {}) {
+	const common = separableUniforms(o), across = row.length >> 1, down = col.length >> 1;
 	const passes: ShadePass[] = [
-		{uniforms: {...common, u_step: [1, 0], u_first: 1, u_amount: 0}, grow: [0, rad], float: true},
-		{uniforms: {...common, u_step: [0, 1], u_first: 0, u_amount: sharpen}},
+		{uniforms: {...common, u_radius: across, u_step: [1, 0], u_first: 1, u_amount: 0}, weights: row, grow: [0, down], float: true},
+		{uniforms: {...common, u_radius: down, u_step: [0, 1], u_first: 0, u_amount: o.sharpen ?? 0}, weights: col},
 	];
-	return {passes, reach: rad};
+	return {passes, reach: Math.max(across, down)};
+}
+
+/** The passes of blur.frag for a gaussian of this sigma (and with a `sharpen` amount, the unsharp mask of that radius), and how far they
+ *  look around a pixel. Colours are weighted by their alpha; `plain` is for a one-channel image (a mask), blurred value by value. */
+export function blurPasses(plain: boolean, sigma: number, edge: 'zero' | 'clamp' = 'clamp', sharpen = 0) {
+	const w = gaussianWeights(sigma);
+	return separablePasses(w, w, {plain, edge, sharpen});
+}
+
+/** A kernel as a filter: blur.frag's two passes where it is separable, or convolve.frag's one (up to 7 by 7) where it is not, or where
+ *  what the first pass keeps could be below 0 and there are no float targets to keep it in. `clamp` as in SeparableOptions. Undefined for a
+ *  kernel that can be neither. */
+export function kernelFilter(kernel: Kernel, clamp = true): {program: 'blur' | 'convolve', passes: ShadePass[] | Record<string, any>, reach: number} | undefined {
+	const split = separate(kernel);
+	if (split && (kernel.smooth || canvas3d.gl.getExtension('EXT_color_buffer_float')))
+		return {program: 'blur', ...separablePasses(split.row, split.col, {smooth: !!kernel.smooth, grey: kernel.grey, bias: kernel.bias, clamp})};
+	if (!(kernel.size <= 7 && kernel.size % 2 === 1) || kernel.weights.length !== kernel.size * kernel.size)
+		return undefined;
+	const weights = new Float32Array(49);
+	weights.set(kernel.weights);
+	return {program: 'convolve', reach: kernel.size >> 1,
+		passes: {u_size: kernel.size, u_kernel: weights, u_bias: kernel.bias ?? 0, u_grey: kernel.grey ? 1 : 0, u_smooth: kernel.smooth ? 1 : 0, u_clamp: clamp ? 1 : 0}};
+}
+
+/** A kernel's weights as blur.frag reads them (u_weights): a one-channel float texture, 256 a row */
+export function weightsTexture(canvas3d: Canvas3D, weights: Float32Array) {
+	const across = Math.min(weights.length, 256), rows = Math.ceil(weights.length / 256), data = new Float32Array(across * rows);
+	data.set(weights);
+	return canvas3d.createTexture(across, rows, data, {format: 'r32f', min: 'nearest', mag: 'nearest'});
 }
 
 /** The pixels of `area` of an image blurred (see blurPasses), on the GPU */
@@ -840,11 +1097,13 @@ export function featherReach(mask: {feather?: number, image: {width: number, hei
  *  them taken to be `outside` (0..1): drawn into a target as much bigger each way as featherReach says, whose red is the blurred mask,
  *  which the caller deletes. Undefined where it cannot be made. */
 export function blurMask(canvas3d: Canvas3D, program: ShaderProgram, source: WebGLTexture, width: number, height: number, sigma: number, outside: number): Offscreen | undefined {
-	const gl = canvas3d.gl, common = blurUniforms(sigma, 'zero', true, outside), rad = Math.max(1, Math.ceil(sigma * 3));
+	const gl = canvas3d.gl, weights = gaussianWeights(sigma), rad = weights.length >> 1;
+	const common = {...separableUniforms({plain: true, edge: 'zero', fill: outside}), u_radius: rad, u_weights: 2, u_amount: 0, u_first: 1};
 	const w = width + rad * 2, h = height + rad * 2, limit = gl.getParameter(gl.MAX_TEXTURE_SIZE) as number;
 	if (Math.max(w, h) > limit)
 		return undefined;
 	const targets: Offscreen[] = [];
+	let kernel: WebGLTexture | undefined;
 	// (each pass draws all of the bigger rectangle, the first from the mask's own (0, 0) less the reach)
 	const pass = (read: WebGLTexture, origin: [number, number], step: [number, number], format: 'rgba16f' | 'rgba8') => {
 		const target = canvas3d.createOffscreen(w, h, format);
@@ -852,22 +1111,25 @@ export function blurMask(canvas3d: Canvas3D, program: ShaderProgram, source: Web
 		target.begin();
 		gl.viewport(0, 0, w, h);
 		canvas3d.bindTexture2D(read, 0);
-		program.draw({...common, u_image: 0, u_original: 0, u_origin: origin, u_originalAt: [0, 0], u_step: step, u_first: 1, u_amount: 0});
+		program.draw({...common, u_image: 0, u_original: 0, u_origin: origin, u_originalAt: [0, 0], u_step: step});
 		target.end();
 		return target;
 	};
 	try {
 		return unblended(canvas3d, () => {
+			canvas3d.bindTexture2D(kernel = weightsTexture(canvas3d, weights), 2);
 			const rows = pass(source, [-rad, -rad], [1, 0], gl.getExtension('EXT_color_buffer_float') ? 'rgba16f' : 'rgba8');
 			const out = pass(rows.texture, [0, 0], [0, 1], 'rgba8');
 			targets.pop();
 			return out;
-		});
+		}, [0, 2]);
 	} catch {
 		return undefined;
 	} finally {
 		for (const t of targets)
 			t.delete();
+		if (kernel)
+			canvas3d.deleteTexture(kernel);
 		program.use({u_fill: [0, 0, 0, 0]});		// (what else blurs with the program takes nothing beyond the edge)
 	}
 }
@@ -891,8 +1153,8 @@ export interface ShadeSink<T> {
 }
 
 /** The passes of a filter's fragment shader run against the texture of an image (`whole` its rect), the earlier ones over `area` and
- *  what they grow by, the last into the sink. Units: 0 is what the pass reads, 1 the image itself (`u_original`), and `extra`'s from 2.
- *  Nothing where it cannot be done. */
+ *  what they grow by, the last into the sink. Units: 0 is what the pass reads, 1 the image itself (`u_original`), `extra`'s from 2, and
+ *  after them a pass's weights (`u_weights`). Nothing where it cannot be done. */
 export function drawPasses<T>(canvas3d: Canvas3D, program: ShaderProgram,
 	source: WebGLTexture, whole: float2.extent, area: float2.extent,
 	passes: ShadePass[], floats: boolean,
@@ -901,13 +1163,17 @@ export function drawPasses<T>(canvas3d: Canvas3D, program: ShaderProgram,
 	const gl = canvas3d.gl;
 	// (a pass that wants a float target has bytes where there are none: less exact, but done)
 	const halfFloat = !!gl.getExtension('EXT_color_buffer_float');
-	const targets: Offscreen[] = [];
+	const targets: Offscreen[] = [], weights: WebGLTexture[] = [], weightsUnit = extra.length + 2;
 	try {
 		return unblended(canvas3d, () => {
 			let read = source, readAt = float2(0, 0);
 			canvas3d.bindTexture2D(source, 1);
 			extra.forEach((t, i) => canvas3d.bindTexture2D(t, i + 2));
 			for (const [i, pass] of passes.entries()) {
+				if (pass.weights) {
+					weights.push(weightsTexture(canvas3d, pass.weights));
+					canvas3d.bindTexture2D(weights.at(-1)!, weightsUnit);
+				}
 				const last		= i === passes.length - 1;
 				const [gx, gy]	= pass.grow ?? [0, 0];
 				const draws		= last ? sink.rect : new float2.extent(area.min.sub(float2(gx, gy)), area.max.add(float2(gx, gy))).intersect(whole);
@@ -921,7 +1187,7 @@ export function drawPasses<T>(canvas3d: Canvas3D, program: ShaderProgram,
 				const at = last && sink.placed ? draws.min : float2(0, 0);
 				gl.viewport(at.x, at.y, w, h);
 				canvas3d.bindTexture2D(read, 0);
-				program.draw({u_image: 0, u_original: 1, u_origin: [draws.min.x - readAt.x - at.x, draws.min.y - readAt.y - at.y], u_originalAt: [draws.min.x - at.x, draws.min.y - at.y], u_bounded: 0, ...pass.uniforms, ...(last ? sink.uniforms : undefined)});
+				program.draw({u_image: 0, u_original: 1, u_origin: [draws.min.x - readAt.x - at.x, draws.min.y - readAt.y - at.y], u_originalAt: [draws.min.x - at.x, draws.min.y - at.y], u_bounded: 0, ...(pass.weights ? {u_weights: weightsUnit} : undefined), ...pass.uniforms, ...(last ? sink.uniforms : undefined)});
 				if (last) {
 					const out = sink.read(w, h);
 					target.end();
@@ -932,12 +1198,14 @@ export function drawPasses<T>(canvas3d: Canvas3D, program: ShaderProgram,
 				readAt	= draws.min;
 			}
 			return undefined;
-		}, [0, 1, ...extra.map((_, i) => i + 2)]);
+		}, [0, 1, ...extra.map((_, i) => i + 2), weightsUnit]);
 	} catch {
 		return undefined;
 	} finally {
 		for (const t of targets)
 			t.delete();
+		for (const t of weights)
+			canvas3d.deleteTexture(t);
 	}
 }
 
@@ -948,13 +1216,22 @@ export function drawPasses<T>(canvas3d: Canvas3D, program: ShaderProgram,
 /** An area of an image run through a filter's fragment shader, as passes (the last drawing the area itself), in one go: nothing where it
  *  cannot be. An image of floats is kept in floats all the way, and comes back so. An image of one channel (a mask) is sampled as its red,
  *  and a shader writes its result to the red. */
-function shadeOnce(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels, area: float2.extent, passes: ShadePass[]): Pixels | undefined {
+function shadeOnce(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels, area: float2.extent, passes: ShadePass[], other?: Pixels): Pixels | undefined {
 	const gl	= canvas3d.gl, {x: aw, y: ah} = area.size();
 	const floats = image.data instanceof Float32Array, channels = image.channels ?? 4;
+	const texture = (p: Pixels) => {
+		const floats = p.data instanceof Float32Array, channels = p.channels ?? 4;
+		return canvas3d.createTexture(p.width, p.height, p.data, {min: 'nearest', mag: 'nearest', format: floats ? (channels === 1 ? 'r32f' : 'rgba32f') : (channels === 1 ? 'r8' : 'rgba8')});
+	};
 
-	let source: WebGLTexture | undefined;
+	let source: WebGLTexture | undefined, none: WebGLTexture | undefined, second: WebGLTexture | undefined;
 	try {
-		source = canvas3d.createTextureFromImage(image, {min: 'nearest', mag: 'nearest', format: floats ? (channels === 1 ? 'r32f' : 'rgba32f') : (channels === 1 ? 'r8' : 'rgba8')});
+		source = texture(image);
+		// (the other at unit 3, as the painter's preview has it, after its selection's coverage, which a pass of its own does not use)
+		if (other) {
+			none	= canvas3d.createTexture(1, 1, new Uint8ClampedArray(1), {format: 'r8', min: 'nearest', mag: 'nearest'});
+			second	= texture(other);
+		}
 		return drawPasses<Pixels>(canvas3d, program, source, imageRect(image), area, passes, floats, {
 			rect:	area,
 			owned:	true,
@@ -964,20 +1241,22 @@ function shadeOnce(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels, ar
 				readBack(gl, w, h, floats, data, w, channels);
 				return {data, width: w, height: h, channels: image.channels};
 			},
-		});
+		}, none && second ? [none, second] : []);
 	} catch {
 		return undefined;
 	} finally {
-		if (source)
-			canvas3d.deleteTexture(source);
+		for (const t of [source, none, second]) {
+			if (t)
+				canvas3d.deleteTexture(t);
+		}
 	}
 }
 
 /** shadeOnce in pieces where the image is too big to do at once (more than the GPU is given at once either way), for a shader that looks
  *  `reach` pixels around each one: each piece is given that much around it (as much as the image has), so that the pieces join up as the
  *  whole would. Nothing where there is no GPU to do it (the caller has the CPU's way), or the reach leaves no room for a piece. A single
- *  pass can be given as just its uniforms. */
-export function shade(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels, area: float2.extent, passes: ShadePass[] | Record<string, any>, reach = 0): Pixels | undefined {
+ *  pass can be given as just its uniforms. `other`, an image over the same pixels (a depth), is cut as the image is, and is at unit 3. */
+export function shade(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels, area: float2.extent, passes: ShadePass[] | Record<string, any>, reach = 0, other?: Pixels): Pixels | undefined {
 	if (area.empty() || !program)
 		return undefined;
 
@@ -991,7 +1270,8 @@ export function shade(canvas3d: Canvas3D, program: ShaderProgram, image: Pixels,
 	let ret: Pixels | undefined;
 	const done	= pieces(area, r => fits ? whole : r.grow(pad).intersect(whole), limit, (r, from) => {
 		const {x: sw, y: sh} = from.size();
-		const got = shadeOnce(canvas3d, program, resizePixels(image, -from.min.x, -from.min.y, sw, sh), r.translate(from.min.scale(-1)), list);
+		const piece = (p: Pixels) => resizePixels(p, -from.min.x, -from.min.y, sw, sh);
+		const got = shadeOnce(canvas3d, program, piece(image), r.translate(from.min.scale(-1)), list, other && piece(other));
 		if (!got)
 			return false;
 		if (r.min.eq(area.min) && r.max.eq(area.max))
@@ -1010,9 +1290,10 @@ export async function warpPixels<P extends Pixels>(image: P, carry: Carry, area:
 		: warp(canvas3d, await shader('warp'), image, carry, area, outside);
 }
 
-// An image with its selected pixels carried (see liftSelection), over what is left
-export async function warpSelected<P extends Pixels>(image: P, s: Shape, carry: Carry, background = 0) {
-	const {floating, rest} = liftSelection(image, s, background);
+// An image with its selected pixels carried (see liftSelection), over what is left (or `under`, which is drawn on: one channel's in place of the
+// background)
+export async function warpSelected<P extends Pixels>(image: P, s: Shape, carry: Carry, background = 0, under?: P) {
+	const lifted = liftSelection(image, s, background), floating = lifted.floating, rest = under ?? lifted.rest;
 	const area = carriedBounds(carry, s)?.intersect(imageRect(image)), grey = image.channels === 1, max = sampleMax(image);
 	if (area && !area.empty()) {
 		const warped = (await warpPixels(floating, carry, area)).data, w = area.size().x, d = rest.data;

@@ -1,11 +1,9 @@
 // The GPU's gaussian blur (blur.frag, through raster.ts's blur and blurMask) against the plain sum: every pixel the weighted sum of the
-// ones round it, in two dimensions at once. Run in a page (pagehost.js), where the viewer's modules load as it has them.
+// ones round it, in two dimensions at once; and kernels (raster.ts's kernelFilter: split into a row and a column where they can be)
+// against test/reference.ts's convolve. Run in a page (pagehost.js), where the viewer's modules load as it has them.
 // Run: npx tsc -b, then npx ts-node test/<this>.ts
-import * as fs from 'fs';
-import * as path from 'path';
-const {openPage} = require('./pagehost');
-
-const asset = (n: string) => fs.readFileSync(path.join(__dirname, '..', 'assets', n), 'utf8');
+import * as reference from './reference';
+const {openPage, asset} = require('./pagehost');		// (asset: a shader with its includes put in)
 
 (async () => {
 	const view = await openPage({modules: {R: 'bitmap/raster.js', gl: 'common/opengl.js', V: '@isopodlabs/maths/vector'}});
@@ -18,7 +16,7 @@ const asset = (n: string) => fs.readFileSync(path.join(__dirname, '..', 'assets'
 		let seed = 5; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
 
 		const c3 = new Canvas3D(document.getElementById('c'), {depth: false});
-		const program = c3.createProgram(code, rectGeometry);
+		const program = c3.createProgram(code.vert, code.frag, rectGeometry);
 		const whole = (w: number, h: number) => new float2.extent(float2(0, 0), float2(w, h));
 
 		// the sum itself: beyond the edges, `fill` (with 'zero') or the edge's own value
@@ -99,6 +97,49 @@ const asset = (n: string) => fs.readFileSync(path.join(__dirname, '..', 'assets'
 		return log;
 	}, {vert: asset('bitmap.vert'), frag: asset('blur.frag')});
 	console.log(out.join('\n'));
+
+	// kernels: which are separable, which program each is given, and what they make of noise
+	const w = 41, h = 29, noise = new Uint8ClampedArray(w * h * 4);
+	let seed = 11;
+	for (let i = 0; i < noise.length; i++) noise[i] = ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) >> 16) & 255 | (i % 4 === 3 ? 128 : 0);
+	const sobel: reference.Kernel = {size: 3, weights: [-1, 0, 1, -2, 0, 2, -1, 0, 1], bias: 0.5, grey: true};
+	const outer: reference.Kernel = {size: 5, weights: [1, 3, -2, 0, 4].flatMap(a => [2, -1, 0.5, 3, 1].map(b => a * b / 10))};
+	const box15 = {size: 15, weights: new Array(225).fill(1 / 225), smooth: true};
+	const got = await view.evaluate(async (image: any, sobel: any, outer: any) => {
+		const R = (window as any).R, {float2} = (window as any).V;
+		const run = async (k: any) => {
+			const f = R.kernelFilter(k);
+			const made = f && R.shade(R.canvas3d, await R.shader(f.program), image, new float2.extent(float2(0, 0), float2(image.width, image.height)), f.passes, f.reach);
+			return {program: f?.program, data: made && Array.from(made.data)};
+		};
+		const nine = {size: 9, weights: Array.from({length: 81}, (_, i) => i % 7 - 3)};
+		return {
+			separable:	[R.boxKernel(5), sobel, outer, R.embossKernel, R.edgeKernel, nine, {size: 3, weights: [0, 0, 0, 0, 0, 0, 0, 0, 0]}].map(k => !!R.separate(k)),
+			nine:		R.kernelFilter(nine) === undefined,
+			box15:		await run(R.boxKernel(15)),
+			box3:		await run(R.boxKernel(3)),
+			sobel:		await run(sobel),
+			outer:		await run(outer),
+			emboss:		await run(R.embossKernel),
+			edges:		await run(R.edgeKernel),
+			kernels:	{emboss: R.embossKernel, edges: R.edgeKernel},
+		};
+	}, {data: noise, width: w, height: h}, sobel, outer);
+
+	const log: string[] = [];
+	const check = (ok: boolean, what: string) => { if (!ok) log.push('FAIL: ' + what); };
+	check(got.separable.join() === 'true,true,true,false,false,false,true', `separable: box, sobel, a row times a column, the zero kernel; not emboss, edges, a 9 by 9 of rank 2 (${got.separable})`);
+	check(got.nine, 'a 9 by 9 kernel that is not separable is refused (convolve.frag goes to 7 by 7)');
+	const image = {data: noise, width: w, height: h};
+	for (const [name, kernel, program] of [['box15', box15, 'blur'], ['box3', {size: 3, weights: new Array(9).fill(1 / 9), smooth: true}, 'blur'], ['sobel', sobel, 'blur'],
+		['outer', outer, 'blur'], ['emboss', got.kernels.emboss, 'convolve'], ['edges', got.kernels.edges, 'convolve']] as const) {
+		const run = (got as any)[name], want = reference.convolve(image, kernel as reference.Kernel);
+		const worst = run.data ? run.data.reduce((m: number, v: number, i: number) => Math.max(m, Math.abs(v - want[i])), 0) : Infinity;
+		check(run.program === program && worst <= 2, `${name}: by ${run.program} (wanted ${program}), differs from the plain sum by ${worst}`);
+	}
+	log.push(log.length ? `${log.length} kernel problems` : 'kernels ok');
+	console.log(log.join('\n'));
+
 	await view.close();
-	process.exitCode = out.some(l => l.includes('FAIL')) ? 1 : 0;
+	process.exitCode = out.some(l => l.includes('FAIL')) || log.some(l => l.includes('FAIL')) ? 1 : 0;
 })();

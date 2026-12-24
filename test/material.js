@@ -7,7 +7,6 @@
 //
 // The shading itself cannot be run here (there is no GPU), so what is checked is the part that can be: the maths,
 // taken out of the shader the viewer actually ships, and glsl's own refract.
-const fs = require('fs');
 const { makeMap } = require('./glsl.js');
 const { evaluate } = require('./scadhost.js');
 const { FileReader } = require('../out/src/filereader.js');
@@ -18,21 +17,30 @@ let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };
 const near = (a, b, eps = 1e-9) => Math.abs(a - b) < eps;
 
-const TEMPLATE = fs.readFileSync(__dirname + '/../assets/sdf.frag', 'utf8');
-// lift a function's text out of the shader, so the test runs the shipped one rather than a copy of it
+// (the template as the page has it, its includes in it)
+const TEMPLATE = require('./pagehost.js').asset('sdf.frag');
+// lift a function's text out of the shader, so the test runs the shipped one rather than a copy of it: where it is defined (a type and its
+// name at the start of a line), not where it is called
 function fromTemplate(name) {
-	const at = TEMPLATE.indexOf(`${name}(`);
+	const def = new RegExp(`^\\w+\\s+${name}\\(`, 'm').exec(TEMPLATE);
+	const at = def ? def.index + def[0].length - name.length - 1 : -1;
 	if (at < 0)
 		throw new Error(`${name} is not in the template`);
 	const start = TEMPLATE.lastIndexOf('\n', TEMPLATE.lastIndexOf('\n', at) - 1) + 1;
 	let depth = 0, i = TEMPLATE.indexOf('{', at);
-	const from = i;
 	for (; i < TEMPLATE.length; i++) {
 		if (TEMPLATE[i] === '{') depth++;
 		else if (TEMPLATE[i] === '}' && --depth === 0) break;
 	}
 	return TEMPLATE.slice(start, i + 1);
 }
+
+// the shader's localLight with the camera's frame as the world's, lit as the page lights it (lights.glsl)
+const localLightText = () => ['keyTowards', 'fillTowards', 'diffuseLight', 'localLight'].map(fromTemplate).join('\n')
+	.replace(/u_basis/g, 'mat3(1.0)')
+	.replace(/u_keyLight/g, 'vec4(-0.4, 0.6, 0.7, 1.0)')
+	.replace(/u_fillLight/g, 'vec4(0.7, -0.2, 0.5, 0.35)')
+	.replace(/u_ambient/g, '0.25');
 
 const files = new FileReader();
 const build = async (src) => {
@@ -133,7 +141,7 @@ color("blue", 1.0, $roughness = 0.2) translate([3,0,0]) cube(1);`));
 		const { sdf } = await build(src);
 		const g = emitGlsl(sdf);
 		const channel = (component) => makeMap([...g.helpers, fromTemplate('fresnel'),
-			fromTemplate('localLight').replace(/u_basis/g, 'mat3(1.0)'),
+			localLightText(),
 			'vec2 map(vec3 p) {',
 			'\tvec3 view = vec3(0.0, 0.0, 1.0);',
 			'\tvec3 n = normalize(normalize(vec3(-0.4, 0.6, 0.7)) + view);',	// facing the key light: lobe at its peak
@@ -160,7 +168,7 @@ color("blue", 1.0, $roughness = 0.2) translate([3,0,0]) cube(1);`));
 	// grey 4% sitting on it
 	const { sdf: redSdf } = (await build('color("red", 1, $specular = 1, $roughness = 0.6) cube(1);'));
 	const rg = emitGlsl(redSdf);
-	const red = makeMap([...rg.helpers, fromTemplate('fresnel'), fromTemplate('localLight').replace(/u_basis/g, 'mat3(1.0)'),
+	const red = makeMap([...rg.helpers, fromTemplate('fresnel'), localLightText(),
 		'vec2 map(vec3 p) { vec3 view = vec3(0.0, 0.0, 1.0);',
 		'\tvec3 n = normalize(vec3(-0.4, 0.6, 0.7));',			// lit, but away from the highlight
 		'\tvec3 c = localLight(n, view, 1.0, 1.0); return vec2(c.x, c.y); }'].join('\n'))([1, 0, 0]);

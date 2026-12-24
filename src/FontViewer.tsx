@@ -3,12 +3,13 @@
 import * as vscode from 'vscode';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import * as path from 'path';
-import { type Font, parseSVGshape, makeCurve, bezier3Curve } from '@isopodlabs/binary_fonts';
+import { type Font, parseSVGshape } from '@isopodlabs/binary_fonts';
+import { makeCurve, bezier3Curve } from '@isopodlabs/planar';
 import type { MessageIn, MessageOut } from '../webview/fontEditor';
 
-import { setActiveViewer } from './extension';
+import { setActiveViewer, webviewPage, openWith } from './extension';
 import { embedded, type EmbeddedImage } from './embedded';
-import { webviewPage } from './BitmapViewer';
+import { modelBytes } from './models';
 
 import { FontModel, fontInfo, clean, glyphMarkup, glyphDetail, children, type EditStep, type FontChange } from './fontmodel';
 
@@ -75,7 +76,7 @@ export class FontDocument extends FontModel implements vscode.CustomDocument {
 		if (!this.bitmapEditable)
 			image.lose('this font\'s bitmaps cannot be written back');
 		this.bitmaps.set(id, {image, ppem});
-		await vscode.commands.executeCommand('vscode.openWith', image.uri, 'bitmap.viewer');
+		await openWith(image.uri, 'bitmap.viewer');
 	}
 
 	// the bitmaps being edited are what the font now holds: it may have been edited, undone or read again
@@ -224,6 +225,13 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 					vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`);
 				}
 				break;
+			case 'addCharacters':
+				try {
+					this.document.addCharacters(message.added, message.label);
+				} catch (error: any) {
+					vscode.window.showErrorMessage(`Font editor: ${error?.message ?? error}`);
+				}
+				break;
 			case 'editZones':
 				try {
 					this.document.editZones(message.id, message.zones, message.label, message.continues);
@@ -266,17 +274,13 @@ class FontViewer extends webview.Panel<MessageOut, MessageIn> {
 				break;
 			case 'getTable':
 				return children(this.fonts[this.face], message.path);
-			case 'fontModel': {
-				// the networks that draw missing letters, from the folder the settings name
-				const folder = vscode.workspace.getConfiguration('bitmaps').get<string>('deepvecfont.modelFolder');
-				try {
-					const data = await vscode.workspace.fs.readFile(vscode.Uri.file(path.join(folder ?? '', `${message.name}.onnx`)));
-					return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
-				} catch {
-					if (await vscode.window.showErrorMessage(`Fill missing letters needs ${message.name}.onnx in the folder named by the setting bitmaps.deepvecfont.modelFolder${folder ? `, and ${folder} does not have it` : ''}.`, 'Open Settings') === 'Open Settings')
-						vscode.commands.executeCommand('workbench.action.openSettings', 'bitmaps.deepvecfont.modelFolder');
-					return undefined;
-				}
+			case 'model': {
+				const data = await modelBytes(message.name);
+				return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength);
+			}
+			case 'glyphCurves': {
+				const font = this.fonts[this.face];
+				return Object.fromEntries(message.ids.map(id => [id, {curve: font.getGlyphCurves(id), composite: !!font.getGlyph(id)?.refs?.length}]));
 			}
 			case 'error':
 				vscode.window.showErrorMessage(`Font viewer: ${message.message}`);

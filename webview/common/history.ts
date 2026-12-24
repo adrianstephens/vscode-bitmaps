@@ -64,6 +64,12 @@ export class History {
 		this.push({undo, redo}, label);
 	}
 
+	/** Something set from `before` to `after` as one edit: `set` with `after` now, with `before` on an undo. */
+	change<T>(label: string, set: (v: T) => void, before: T, after: T) {
+		set(after);
+		this.record(label, () => set(before), () => set(after));
+	}
+
 	undo() {
 		this.endPreview();
 		this.settle();

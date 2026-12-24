@@ -6,10 +6,27 @@
 // What has the pointer and the keys over an element is a stack (Input): the view at the bottom, and over it whatever else takes presses
 // there -- the tools, an editor, a transform under way. A press, the wheel, a right click, the cursor and a key go to the top of the stack
 // first, and down it until one takes them.
+//
+// Fingers: one is the left button, but its press waits until it moves, or is let go (a tap), so that it can turn out to be something else.
+// Held still, it is a right click. With a second it is a pinch, which zooms and moves the view at once; a drag the first had begun ends.
 
 import { float2 } from '@isopodlabs/maths/vector';
 
 const CLICK = 4;	// how far (in window pixels) the pointer may go between press and release for it to be a click
+const TAP	= 8;	// and a finger, which is less steady
+const HELD	= 500;	// how long (ms) a finger is held still for a right click
+
+// a point of the window; and what a press is, as far as the view is concerned
+export interface At { clientX: number; clientY: number }
+export interface Press extends At { button: number; pointerType?: string }
+
+// two fingers: the point midway between them, and how far apart they are
+export interface Pinch extends At { apart: number }
+// what follows a pinch that has been taken, until a finger is lifted
+export interface PinchDrag {
+	move(to: Pinch): void;
+	end(): void;
+}
 
 // what follows a press that has been taken, until the button is let go
 export interface Drag {
@@ -25,7 +42,8 @@ export interface InputLayerHooks {
 	hover?(e: PointerEvent): string | undefined;				// the pointer is over it: the cursor it shows there; undefined: what those under it show (which have the pointer too)
 	leave?():	void;											// the pointer has gone, or one over it shows its cursor now
 	wheel?(e: WheelEvent): boolean;								// it takes the wheel
-	menu?(e: MouseEvent): boolean;								// it takes the right click: the browser's menu is not shown, and those under it do not see it
+	pinch?(from: Pinch): PinchDrag | undefined;					// it takes two fingers, and follows them
+	menu?(e: MouseEvent): boolean;								// it takes the right click (or a finger held still: its press): the browser's menu is not shown, and those under it do not see it
 	key?(e: KeyboardEvent): boolean;							// it takes a key (not one typed into a field, which is the field's)
 	keyUp?(e: KeyboardEvent): boolean;
 	covered?(by: number | undefined): void;						// the place of the nearest layer over it that holds the picture, or undefined if none does
@@ -47,15 +65,12 @@ export const Place = {
 	guides:		4,	// the grid's strips and the guides (which are there with an editor),
 	transform:	5,	// a transform under way,
 	panning:	6,	// the view again while it is held on to (Space),
-	fan:		7,	// the 3D view of a picture's layers
+	fan:		7,	// the 3D view of a picture's layers, where a press chooses a sheet
 } as const;
 
 const mac = navigator.platform.toLowerCase().includes('mac');
-
-/** Whether the command modifier is held: Cmd on a Mac, Ctrl elsewhere. */
-export const command = (e: {metaKey: boolean, ctrlKey: boolean}) => mac ? e.metaKey : e.ctrlKey;
-/** Whether a click with the left button is really a right click: Ctrl with it, on a Mac. */
-export const ctrlClick = (e: {ctrlKey: boolean}) => mac && e.ctrlKey;
+export const command	= (e: {metaKey: boolean, ctrlKey: boolean}) => mac ? e.metaKey : e.ctrlKey;
+export const ctrlClick	= (e: {ctrlKey: boolean}) => mac && e.ctrlKey;
 
 // a key typed into a field (or its copy and paste), which is the field's
 export function typing(target: EventTarget | null) {
@@ -64,12 +79,17 @@ export function typing(target: EventTarget | null) {
 		|| (t.tagName === 'INPUT' && !['checkbox', 'radio', 'range', 'button', 'color'].includes((t as HTMLInputElement).type)));
 }
 
+// When the page last gained the focus. Clicking an inactive window activates it first, so the page has the focus when that click arrives,
+// but the click's time (when it was made) is before the focus's: a press from before the focus is the one that gave it, not meant for the tools
+let focusedAt = -Infinity;
+window.addEventListener('focus', e => focusedAt = e.timeStamp);
+
 export interface InputLayer {
-	enabled: boolean;
-	layer: InputLayerHooks;
-	place: number;
-	by?: number
-	remove(): void;
+	enabled:	boolean;
+	layer:		InputLayerHooks;
+	place:		number;
+	by?:		number
+	remove():	void;
 };
 
 export class Input {
@@ -83,10 +103,14 @@ export class Input {
 		return input;
 	}
 
-	private layers:		InputLayer[] = [];	// from the top
+	private layers:		InputLayer[] = [];				// from the top
 	private hovered		= new Set<InputLayerHooks>();	// those the pointer is over, as the last move had it
-	private drag:		Drag | undefined;			// a press being followed
+	private drag:		Drag | undefined;				// a press being followed
+	private finish:		((e?: PointerEvent) => void) | undefined;	// ends it, where the pointer is or where it last was
 	private last:		{e: PointerEvent, element: HTMLElement} | undefined;	// where the pointer last moved, for the cursor
+	private fingers		= new Map<number, PointerEvent>();	// those down, where each is now
+	private waiting:	number | undefined;					// the timer of a finger whose press has yet to be made
+	private pinching:	PinchDrag | undefined;
 
 	private constructor(element: HTMLElement | SVGElement) {
 		this.include(element);
@@ -104,8 +128,17 @@ export class Input {
 	include(element: HTMLElement | SVGElement) {
 		const el = element as HTMLElement;		// (as one or the other has, it has a style)
 		Input.all.set(el, this);
-		el.addEventListener('pointerdown', e => this.down(e, el));
+		el.addEventListener('pointerdown', e => {
+			if (!document.hasFocus() || e.timeStamp <= focusedAt)
+				return;
+			if (e.pointerType === 'touch')
+				this.finger(e, el);
+			else if (!this.fingers.size)
+				this.down(e, el);
+		});
 		el.addEventListener('pointermove', e => {
+			if (e.pointerType === 'touch')		// (a finger is only there while it is down)
+				return;
 			this.last = {e, element: el};
 			if (!this.drag)
 				this.hover(e, el);
@@ -119,7 +152,8 @@ export class Input {
 				e.preventDefault();
 		}, {passive: false});
 		el.addEventListener('contextmenu', e => {
-			if (this.layers.some(({layer, enabled}) => enabled && layer.menu?.(e)))
+			// (some browsers send this for a finger held still, some do not: see finger)
+			if (!document.hasFocus() || (e as PointerEvent).pointerType === 'touch' || (this.layers.some(({layer, enabled}) => enabled && layer.menu?.(e))))
 				e.preventDefault();
 		});
 	}
@@ -150,9 +184,9 @@ export class Input {
 		}
 	}
 
-	// a press taken by a layer is being followed
+	// a press taken by a layer is being followed (or fingers are down)
 	get dragging() {
-		return !!this.drag;
+		return !!this.drag || this.fingers.size > 0;
 	}
 
 	// the cursor shown again, as the layers have it now (one has changed what it shows)
@@ -204,6 +238,71 @@ export class Input {
 		this.refresh();
 	}
 
+	private finger(down: PointerEvent, element: HTMLElement) {
+		if (this.drag && !this.fingers.size)		// (the mouse or a pen has it)
+			return;
+		this.fingers.set(down.pointerId, down);
+		element.setPointerCapture(down.pointerId);
+
+		// the press, if it was waiting to be made
+		const press = () => {
+			if (this.waiting === undefined)
+				return false;
+			clearTimeout(this.waiting);
+			this.waiting = undefined;
+			return true;
+		};
+		const between = (): Pinch => {
+			const [a, b] = this.fingers.values();
+			return {clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2, apart: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY)};
+		};
+
+		if (this.fingers.size === 1) {
+			this.waiting = window.setTimeout(() => {
+				this.waiting = undefined;
+				this.layers.some(({layer, enabled}) => enabled && layer.menu?.(down));
+			}, HELD);
+		} else {
+			press();
+			this.finish?.();
+			if (this.fingers.size === 2) {
+				const from = between();
+				for (const {layer, enabled} of this.layers)
+					if (enabled && (this.pinching = layer.pinch?.(from)))
+						break;
+			}
+		}
+
+		const move = (e: PointerEvent) => {
+			if (e.pointerId !== down.pointerId)
+				return;
+			this.fingers.set(e.pointerId, e);
+			if (this.pinching)
+				this.pinching.move(between());
+			else if (this.waiting !== undefined && Math.hypot(e.clientX - down.clientX, e.clientY - down.clientY) >= TAP && press())
+				this.down(down, element);
+		};
+		const up = (e: PointerEvent) => {
+			if (e.pointerId !== down.pointerId)
+				return;
+			element.removeEventListener('pointermove', move);
+			element.removeEventListener('pointerup', up);
+			element.removeEventListener('pointercancel', up);
+			element.removeEventListener('lostpointercapture', up);
+			if (press() && e.type === 'pointerup') {
+				this.down(down, element);
+				this.finish?.(e);
+			}
+			this.fingers.delete(e.pointerId);
+			this.pinching?.end();
+			this.pinching = undefined;
+		};
+		element.addEventListener('pointermove', move);
+		element.addEventListener('pointerup', up);
+		element.addEventListener('pointercancel', up);
+		element.addEventListener('lostpointercapture', up);
+	}
+
 	private down(down: PointerEvent, element: HTMLElement) {
 		// (Ctrl with the left button, on a Mac, is the right button's click: it is for the menu, not for a drag)
 		if (this.drag || (down.button === 0 && ctrlClick(down)))
@@ -212,9 +311,10 @@ export class Input {
 		if (!drag || drag === true)
 			return;
 
-		element.setPointerCapture(down.pointerId);
+		if (down.pointerType !== 'touch')		// (a finger's is taken already)
+			element.setPointerCapture(down.pointerId);
 		this.drag = drag;
-		let moved = false;
+		let moved = false, last = down;
 		const move = (e: PointerEvent) => {
 			if (e.pointerId !== down.pointerId)
 				return;
@@ -222,12 +322,17 @@ export class Input {
 			const events = drag.coalesced ? e.getCoalescedEvents?.() ?? [] : [];
 			for (const c of events.length ? events : [e])
 				drag.move?.(c);
+			last = e;
 		};
 		// the end of a drag is the pointer's release, or its capture being lost (a context menu opening takes the release)
 		const end = (e: PointerEvent) => {
-			if (e.pointerId !== down.pointerId || this.drag !== drag)
+			if (e.pointerId === down.pointerId)
+				finish(e);
+		};
+		const finish = this.finish = (e = last) => {
+			if (this.drag !== drag)
 				return;
-			this.drag = undefined;
+			this.drag = this.finish = undefined;
 			element.removeEventListener('pointermove', move);
 			element.removeEventListener('pointerup', end);
 			element.removeEventListener('pointercancel', end);
@@ -256,15 +361,15 @@ export abstract class Navigate<A, H extends NavigateHooks = NavigateHooks, E ext
 	dragging	= false;
 //	enabled		= true;						// a view which is not in use leaves the pointer and the wheel to the page
 
-	constructor(protected canvas: E, protected hooks: H) {}
+	constructor(public canvas: E, protected hooks: H) {}
 
 	// the point of the picture under a point of the window, which a drag or a zoom holds on to
 	protected abstract anchorAt(clientX: number, clientY: number): A;
 	// a press of this button on the anchor: how the view follows the pointer from then on; undefined if the button does
 	// nothing to the view
-	protected abstract grab(anchor: A, event: PointerEvent): ((event: PointerEvent) => void) | undefined;
-	// the view zoomed about the anchor, by this factor (more than 1 is nearer)
-	protected abstract zoom(anchor: A, factor: number, event: {clientX: number, clientY: number}): void;
+	protected abstract grab(anchor: A, event: Press): ((event: At) => void) | undefined;
+	// the view zoomed about the anchor, by this factor (as the wheel or a pinch gives it); in 3D, no nearer to it than `near`
+	protected abstract zoom(anchor: A, factor: number, event: At, near?: number): void;
 
 	// the view put where it starts, or to fit what it shows; or to the size things are (for a 2D view, 100%)
 	fit() {
@@ -305,9 +410,32 @@ export abstract class Navigate<A, H extends NavigateHooks = NavigateHooks, E ext
 		};
 	}
 
-	// (a right click is a turn of the camera, or a click for the menu: which, it knows when the button is let go)
-	menu() {
+	// (a right click is a turn of the camera, or a click for the menu: which, it knows when the button is let go; a finger's is the menu's)
+	menu(event: MouseEvent) {
+		if ((event as PointerEvent).pointerType === 'touch')
+			this.hooks.contextMenu?.(event.clientX, event.clientY);
 		return !!this.hooks.contextMenu;
+	}
+
+	// Two fingers hold on to the point between them: it stays between them as they move, and what is around it grows as they part
+	pinch(from: Pinch): PinchDrag {
+		const anchor = this.anchorAt(from.clientX, from.clientY);
+		this.dragging = true;
+		this.hooks.dragStart?.();
+		return {
+			move: to => {
+				this.zoom(anchor, this.pinchFactor(Math.max(to.apart, 1) / Math.max(from.apart, 1)), from, 0);
+				this.grab(anchor, {button: 0, clientX: from.clientX, clientY: from.clientY})?.(to);
+				from = to;
+				this.hooks.redraw();
+			},
+			end: () => { this.dragging = false; },
+		};
+	}
+
+	// how far fingers this many times as far apart zoom
+	protected pinchFactor(apart: number) {
+		return apart;
 	}
 
 	// how far the wheel zooms (more than 1 is nearer)

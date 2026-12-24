@@ -1,5 +1,6 @@
 #version 300 es
-// A mesh, or its lines, placed by its instance's transform and seen by the camera
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
+// A mesh, or its lines, placed by its instance's transform and seen by the camera (and bent, where it is soft: soft.glsl)
 in vec3		a_position;
 in vec3		a_normal;	// zero where the file gives none, and the face's own is used
 in vec4		a_color;
@@ -16,11 +17,21 @@ flat out float	v_face;
 flat out float	v_edges;
 out vec3		v_bary;
 
+#ifdef SOFT
+#include "soft.glsl"
+#endif
+
 void main() {
-	vec4 world	= u_model * vec4(a_position, 1.0);
+	vec3 at		= a_position, normal = a_normal;
+#ifdef SOFT
+	mat3 turn;
+	at			= bent(a_position, turn);
+	normal		= transpose(inverse(turn)) * a_normal;
+#endif
+	vec4 world	= u_model * vec4(at, 1.0);
 	v_world		= world.xyz;
 	// the transforms here are rotations, scales and mirrors, so the inverse transpose is what turns a normal
-	v_normal	= transpose(inverse(mat3(u_model))) * a_normal;
+	v_normal	= transpose(inverse(mat3(u_model))) * normal;
 	v_color		= a_color;
 	v_uv		= a_uv;
 	v_face		= a_face;

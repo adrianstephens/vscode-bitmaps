@@ -3,8 +3,10 @@
 // are primitives, and the combinators are exactly the SDF operations the scad constructs mean. Each term can be
 // emitted as glsl for the raymarcher, or evaluated here, which is how the model can be measured without a GPU.
 import { vec, E3, float2, float3, float3x3, float3x4, safeNormalise } from '@isopodlabs/maths/vector';
-import { curveDistance, bezier2Curve, parseCurve } from '@isopodlabs/binary_fonts';
+import { Curve, bezier2Curve, parseCurve, convexHull, discHull, traceOutline, type Disc } from '@isopodlabs/planar';
+import { solid, faceTriangles, closestOnTriangle, type mesher } from '@isopodlabs/binary_meshes';
 import { eigenSymmetric } from '@isopodlabs/maths/linear';
+import type { Part } from './evaluate';
 import type { FieldFn, ColorFn, DisplaceFn, Texture, TexturePlace } from './fnsurface';
 
 function normalize(v: float3) {
@@ -17,7 +19,7 @@ export const Box2		= float2.extent;
 export const Box3		= float3.extent
 export interface Hull3	{planes: {n: float3, d: number}[], faces: float3[][]}
 
-export class SDF {
+export class SDF implements mesher.SDF {
 	constructor(public root: Sdf) {}
 	
 	bounds()	{ return bounds3(this.root); }
@@ -75,12 +77,12 @@ function describe(s: Sdf): string {
 // operand's own shape, so `dilate` never has to know what that shape was. q is A*Aᵗ of the operand's linear part
 // (null when it is an unscaled ball, where the support is just r whatever the direction), and offset moves it.
 export interface Support {
-	r:		number;
-	q:		float3x3 | null;	// null when the operand is a ball, whose support is r whatever the direction
-	bound:	number;				// how far the operand can reach from the origin, for the bounding box
+	r:			number;
+	q:			float3x3 | null;	// null when the operand is a ball, whose support is r whatever the direction
+	bound:		number;				// how far the operand can reach from the origin, for the bounding box
 }
 
-export interface TriMesh {
+interface TriMesh {
 	k:			'trimesh';
 	points:		float3[];			// the welded corners
 	tris:		Uint32Array;		// three corners a triangle, in the hierarchy's leaf order
@@ -95,120 +97,6 @@ export interface TriMesh {
 	triData:	Float32Array;
 }
 
-export interface Heightmap {
-	k:			'heightmap';
-	cols:		number;
-	rows:		number;
-	heights:	Float32Array;		// row-major, row 0 at y = 0
-	bottom:		number;
-	top:		number;
-	tile:		number;				// cells to a side of a tile
-	tilesX:		number;
-	tilesY:		number;
-	nearTop:	Float32Array;		// per tile: the highest point in it and the tiles round it
-	nearSlope:	Float32Array;		// per tile: 1 / sqrt(1 + L^2), L the steepest slope in it and the tiles round it
-	wrap?:		Wrap;				// absent for OpenSCAD's own flat surface(); see Wrap
-	tiled?:		Tiled;				// absent for a grid that ends; read by wrap(), which see
-}
-
-export type Sdf3 =
-	| {k: 'empty'}
-	| {k: 'sphere', r: number}
-	| {k: 'box', size: float3, center: boolean}
-	| {k: 'cylinder', r: number, h: number, center: boolean}
-	| {k: 'ngonPrism', r: number, h: number, center: boolean, n: number}
-	// a smooth taper (cylinder(r1, r2) with r1 != r2 and no $fn): a faceted one is built as a real polyhedron
-	// instead (see evaluate.ts's 'cylinder' case), the same choice already made for a plain faceted cylinder
-	| {k: 'cone', r1: number, r2: number, h: number, center: boolean}
-	| {k: 'planes', planes: {n: float3, d: number}[], points: float3[], faces: float3[][]}
-	| {k: 'domain', m: float3x4, scale: number, body: Sdf}		// the body is built in the frame m
-	| Warp														// the body is built flat and bent into a revolution
-	| {k: 'dilate', body: Sdf, support: Support}				// body grown by the operand's support function
-	// hull() of exactly two same-radius spheres/circles is a capsule/stadium, not a dilated solid hull (a solid hull
-	// needs 4 non-coplanar points; two spheres give only a segment) -- see hullOf() below
-	| {k: 'capsule', a: float3, b: float3, r: number}
-	// the exact hull of two balls of different radii (a "round cone"): a capsule generalised to r1 != r2, one
-	// spherical cap at each end and a smoothly tangent conical collar between them -- degenerates to capsule at
-	// r1 = r2 and to a sharp point capped by a single sphere at r1 = 0 or r2 = 0. Built for a mixed hull() (see
-	// weightedHull3 below), whose edges connect points that may carry any radius, including zero for a sharp corner.
-	| {k: 'roundCone', a: float3, b: float3, r1: number, r2: number}
-	// surface(): a height at each point of a grid (x the column, y the row, a unit apart), over a solid down to `bottom`
-	// -- built by heightmap(), which says what the tiles are for
-	| Heightmap
-	// surface_fn() and implicit_fn(): a scalar field kept as a function, compiled to glsl for the raymarcher and to JS
-	// for the rest (see fnsurface.ts), inside the box it is asked for
-	| {k: 'fnfield', fn: FieldFn, box: Box3}
-	| TriMesh													// import()ed meshes and polyhedron()s that are not convex
-	| Displace													// the body's surface moved along its normal by a function
-
-export type Sdf2 =
-	// 2-D shapes: fields of the plane that no z can change. They are not solids, so a union skips them for bounds
-	// and anything left at the top level is reported rather than drawn as the infinite prism the field describes.
-	| {k: 'circle2', r: number, n: number}						// n = 0 is a smooth circle, otherwise an n-gon
-	| {k: 'square2', size: float2, center: boolean}
-	| {k: 'polygon2', paths: float2[][]}						// each path a closed loop; more than one is holes/islands by even-odd fill
-	// a closed path of lines and quadratic Beziers (text()'s glyph outlines, in the font's own curves rather than a
-	// flattened polygon), each path its own start point and the segments that lead from it back around to it again
-	| {k: 'curvepath2', paths: bezier2Curve }
-	| {k: 'stadium2', a: float2, b: float2, r: number}			// hull() of two same-radius circles: 'capsule''s 2-D form
-	| {k: 'offset', r: number, body: Sdf}						// offset(r): the shape grown by a disc
-	| {k: 'extrude', h: number, center: boolean, body: Sdf}		// linear_extrude of a 2-D shape
-	| {k: 'revolve', angle: number, body: Sdf}					// rotate_extrude of a 2-D shape, about z
-
-export type Sdf = Sdf2 | Sdf3
-	| {k: 'union', children: Sdf[]}
-	| {k: 'intersection', children: Sdf[]}
-	| {k: 'difference', base: Sdf, cuts: Sdf[]}
-	| {k: 'material', mat: Material, body: Sdf};				// color()/$variables round the body, which they tint
-
-export const empty: Sdf = {k: 'empty'};
-
-// displace(): the body's surface moved out along its normal by h, a function of the point (and the normal, when it asks).
-// With `base`, h is read where a point stands over the body's surface -- the point less the normal times the body's
-// distance -- which is how a mesh is displaced; without it, where the point itself is, which is the same for an h that
-// does not change along the normal and saves differencing the body for the normal when h does not ask for it.
-// Its field is the body's distance less h, which changes by up to 1 + slope per unit, so it is divided by that to stay a
-// bound; and since no h is outside lo..hi, the body's own distance less hi (or lo, inside) is a bound too, which is what
-// is used away from the moved surface, where it is the longer step. See displaceDistance.
-export interface Displace {
-	k:		'displace';
-	fn:		DisplaceFn;
-	lo:		number;			// the least h can be, and the most, both found by looking and padded by the slope
-	hi:		number;
-	slope:	number;			// a bound on how fast h changes
-	base:	boolean;		// h is read at the body's surface under the point, rather than at the point
-	eps:	number;			// the step the body's normal is differenced over
-	box:	Box3;
-	body:	Sdf;
-}
-
-export function scaleHeightmap(map: Heightmap, zscale: number, mirrorx: boolean, mirrory: boolean) {
-	const heights = Float64Array.from(map.heights, v => zscale * v);
-	if (mirrorx) {
-		for (let j = 0; j < map.rows; j++)
-			for (let i = 0; i < map.cols >> 1; i++) {
-				const k = j * map.cols + i, k2 = j * map.cols + map.cols - 1 - i;
-				[heights[k], heights[k2]] = [heights[k2], heights[k]];
-			}
-	}
-	if (mirrory) {
-		for (let j = 0; j < map.rows >> 1; j++)
-			for (let i = 0; i < map.cols; i++) {
-				const k = j * map.cols + i, k2 = (map.rows - 1 - j) * map.cols + i;
-				[heights[k], heights[k2]] = [heights[k2], heights[k]];
-			}
-	}
-	return heights;
-}
-
-// Which of a grid's axes repeat: surface()'s `tiled`, false, true or [x, y]. A tiled grid is a tile laid over and
-// over rather than a surface that ends: its columns repeat, and if asked its rows do too. It is only meaningful once
-// the grid is wrapped (see Wrap); a flat surface() still lays out the one rectangle it is, because without a surface
-// to tile over there is no period for the pattern to have.
-export interface Tiled {
-	x:		boolean;
-	y:		boolean;
-}
 
 // A heightmap's grid bent into space rather than laid on the plane: the columns become a turn about z and the rows a
 // height (a cylinder) or a latitude (a sphere), and r is the surface it is bent around -- the base. Both kinds are
@@ -237,6 +125,71 @@ export interface Wrap {
 	part?:	boolean;			// the grid covers only the arc its own width is: the columns end rather than close
 }
 
+
+// Which of a grid's axes repeat: surface()'s `tiled`, false, true or [x, y]. A tiled grid is a tile laid over and
+// over rather than a surface that ends: its columns repeat, and if asked its rows do too. It is only meaningful once
+// the grid is wrapped (see Wrap); a flat surface() still lays out the one rectangle it is, because without a surface
+// to tile over there is no period for the pattern to have.
+export interface Tiled {
+	x:		boolean;
+	y:		boolean;
+}
+
+export interface HeightmapNode {
+	k:			'heightmap';
+	cols:		number;
+	rows:		number;
+	heights:	Float32Array;		// row-major, row 0 at y = 0
+	bottom:		number;
+	top:		number;
+	tile:		number;				// cells to a side of a tile
+	tilesX:		number;
+	tilesY:		number;
+	nearTop:	Float32Array;		// per tile: the highest point in it and the tiles round it
+	nearSlope:	Float32Array;		// per tile: 1 / sqrt(1 + L^2), L the steepest slope in it and the tiles round it
+	wrap?:		Wrap;				// absent for OpenSCAD's own flat surface(); see Wrap
+	tiled?:		Tiled;				// absent for a grid that ends; read by wrap(), which see
+}
+
+// What a surface is made of. rgb and opacity come from color(); everything else from `$` variables, which OpenSCAD
+// ignores, so a file that sets them is still a valid scad file and simply renders without the effect there.
+export interface Material {
+	rgb:		float3;
+	opacity:	number;		// color()'s alpha: how much light it does not let through
+	specular:	number;		// how strong the highlight is; where it falls is the Fresnel term's business
+	roughness:	number;		// how wide the highlight and the reflection are
+	ior:		number;		// the refractive index: 1 is air, which bends nothing
+	metallic:	number;		// 1 puts the colour in the reflection and lets nothing through
+	translucency?: number;	// how fast light lit behind a diffusing plastic dies away through it, per unit (mm) of thickness: a lithophane's e^(-αt); absent or 0 for none
+	colorFn?:	ColorFn;	// a colour that is a function of the point, in place of rgb (which is then only what is shown where a pixel has no point to ask)
+}
+interface MaterialNode {
+	k:		'material',
+	mat?:	Material,
+	part?:	Part,
+	body:	Sdf
+};
+
+// displace(): the body's surface moved out along its normal by h, a function of the point (and the normal, when it asks).
+// With `base`, h is read where a point stands over the body's surface -- the point less the normal times the body's
+// distance -- which is how a mesh is displaced; without it, where the point itself is, which is the same for an h that
+// does not change along the normal and saves differencing the body for the normal when h does not ask for it.
+// Its field is the body's distance less h, which changes by up to 1 + slope per unit, so it is divided by that to stay a
+// bound; and since no h is outside lo..hi, the body's own distance less hi (or lo, inside) is a bound too, which is what
+// is used away from the moved surface, where it is the longer step. See displaceDistance.
+interface DisplaceNode {
+	k:		'displace';
+	fn:		DisplaceFn;
+	lo:		number;			// the least h can be, and the most, both found by looking and padded by the slope
+	hi:		number;
+	slope:	number;			// a bound on how fast h changes
+	base:	boolean;		// h is read at the body's surface under the point, rather than at the point
+	eps:	number;			// the step the body's normal is differenced over
+	box:	Box3;
+	body:	Sdf;
+}
+
+
 // A shape bent into a revolution rather than laid flat: its x becomes a turn about z, its y a height (a cylinder) or
 // a latitude (a sphere), and its z a thickness standing out from the surface of radius r. This is what wrapping a
 // heightmap around a sphere or a cylinder is (see Heightmap's own `wrap`, which is this specialised to a grid bent as
@@ -256,7 +209,7 @@ export interface Wrap {
 // unless the bend was given one (`h`), which is the surface's second dimension as a cylinder primitive has it. A
 // body given one is fitted to it -- its rows are spread over the axis rather than sizing it -- so `h` says how long
 // the tube is rather than how long the body is, and the body's z still says how thick it stands off r.
-interface Warp {
+interface WarpNode {
 	k:		'warp';
 	kind:	'cylinder' | 'sphere';
 	r:		number;
@@ -265,17 +218,63 @@ interface Warp {
 	body:	Sdf;
 }
 
-// a glsl float literal, always with a decimal point so it is not read as an int
-function f(x: number): string {
-	if (!Number.isFinite(x))
-		return x > 0 ? '1e20' : '-1e20';
-	if (Number.isInteger(x) && Math.abs(x) < 1e15)
-		return `${x}.0`;
-	return String(x);
-}
+type Sdf3 =
+	| {k: 'empty'}
+	| {k: 'sphere', r: number}
+	| {k: 'box', size: float3, center: boolean}
+	| {k: 'cylinder', r: number, h: number, center: boolean}
+	| {k: 'ngonPrism', r: number, h: number, center: boolean, n: number}
+	// a smooth taper (cylinder(r1, r2) with r1 != r2 and no $fn): a faceted one is built as a real polyhedron
+	// instead (see field.ts's 'cylinder' builder), the same choice already made for a plain faceted cylinder
+	| {k: 'cone', r1: number, r2: number, h: number, center: boolean}
+	| {k: 'planes', planes: {n: float3, d: number}[], points: float3[], faces: float3[][]}
+	| {k: 'domain', m: float3x4, scale: number, body: Sdf}		// the body is built in the frame m
+	| WarpNode														// the body is built flat and bent into a revolution
+	| {k: 'dilate', body: Sdf, support: Support}				// body grown by the operand's support function
+	// hull() of exactly two same-radius spheres/circles is a capsule/stadium, not a dilated solid hull (a solid hull
+	// needs 4 non-coplanar points; two spheres give only a segment) -- see hullOf() below
+	| {k: 'capsule', a: float3, b: float3, r: number}
+	// the exact hull of two balls of different radii (a "round cone"): a capsule generalised to r1 != r2, one
+	// spherical cap at each end and a smoothly tangent conical collar between them -- degenerates to capsule at
+	// r1 = r2 and to a sharp point capped by a single sphere at r1 = 0 or r2 = 0. Built for a mixed hull() (see
+	// weightedHull3 below), whose edges connect points that may carry any radius, including zero for a sharp corner.
+	| {k: 'roundCone', a: float3, b: float3, r1: number, r2: number}
+	// surface(): a height at each point of a grid (x the column, y the row, a unit apart), over a solid down to `bottom`
+	// -- built by heightmap(), which says what the tiles are for
+	| HeightmapNode
+	// surface_fn() and implicit_fn(): a scalar field kept as a function, compiled to glsl for the raymarcher and to JS
+	// for the rest (see fnsurface.ts), inside the box it is asked for
+	| {k: 'fnfield', fn: FieldFn, box: Box3}
+	| TriMesh													// import()ed meshes and polyhedron()s that are not convex
+	| DisplaceNode													// the body's surface moved along its normal by a function
 
-const v3 = (v: float3) => `vec3(${f(v.x)}, ${f(v.y)}, ${f(v.z)})`;
-const v2 = (v: float2) => `vec2(${f(v.x)}, ${f(v.y)})`;
+type Sdf2 =
+	// 2-D shapes: fields of the plane that no z can change. They are not solids, so a union skips them for bounds
+	// and anything left at the top level is reported rather than drawn as the infinite prism the field describes.
+	| {k: 'circle2', r: number, n: number}						// n = 0 is a smooth circle, otherwise an n-gon
+	| {k: 'square2', size: float2, center: boolean}
+	| {k: 'polygon2', paths: float2[][]}						// each path a closed loop; more than one is holes/islands by even-odd fill
+	// a closed path of lines and quadratic Beziers (text()'s glyph outlines, in the font's own curves rather than a
+	// flattened polygon), each path its own start point and the segments that lead from it back around to it again; the
+	// vertices for the shaders, and the same as a Curve for the CPU's distances (see curvePath2)
+	| {k: 'curvepath2', paths: bezier2Curve, curve: Curve}
+	| {k: 'stadium2', a: float2, b: float2, r1: number, r2: number}	// hull() of two circles: 'roundCone''s 2-D form
+	| {k: 'offset', r: number, body: Sdf}						// offset(r): the shape grown by a disc
+	| {k: 'extrude', h: number, center: boolean, body: Sdf}		// linear_extrude of a 2-D shape
+	| {k: 'revolve', angle: number, body: Sdf}					// rotate_extrude of a 2-D shape, about z
+
+export type Sdf = Sdf2 | Sdf3
+	| {k: 'union', children: Sdf[]}
+	| {k: 'intersection', children: Sdf[]}
+	| {k: 'difference', base: Sdf, cuts: Sdf[]}
+	// color()/$variables round the body, which they tint; or the call that drew the body, which names it (see Part)
+	| MaterialNode;
+
+
+export const empty: Sdf = {k: 'empty'};
+
+/** A curvepath2 of the paths, with the Curve its distances are measured on */
+export const curvePath2 = (paths: bezier2Curve): Sdf => ({k: 'curvepath2', paths, curve: Curve.from(paths)});
 
 export function union(children: Sdf[]): Sdf {
 	const flat = children.flatMap(c => c.k === 'union' ? c.children : [c]).filter(c => c.k !== 'empty');
@@ -284,7 +283,7 @@ export function union(children: Sdf[]): Sdf {
 
 // Whether the frame only turns and scales evenly, in which case a distance measured inside it needs nothing but
 // that scale: a similarity preserves the shape of the field. A frame that stretches one axis does not, and a shape
-// built in one has to be moved into its parent instead of being scaled (see place in evaluate.ts).
+// built in one has to be moved into its parent instead of being scaled (see place in field.ts).
 export function isConformal(m: vec<float3, E3>): boolean {
 	const a = m.x.dot(m.x);
 	const eps = 1e-9 * a;
@@ -294,9 +293,6 @@ export function isConformal(m: vec<float3, E3>): boolean {
 		&& Math.abs(m.x.dot(m.z)) <= eps
 		&& Math.abs(m.y.dot(m.z)) <= eps;
 }
-const expand2 = (s: number) => float2(s, s);
-const expand3 = (s: number) => float3(s, s, s);
-
 
 export function walk(s: Sdf, callback: (s: Sdf, process: (s: Sdf) => Sdf) => Sdf): Sdf {
 	const recurse = (s: Sdf): Sdf => callback(s, process);
@@ -333,10 +329,14 @@ export function walk(s: Sdf, callback: (s: Sdf, process: (s: Sdf) => Sdf) => Sdf
 	return recurse(s);
 }
 
+//-----------------------------------------------------------------------------
+// trimesh
+//-----------------------------------------------------------------------------
 
+// A node of the hierarchy is eight floats: (box min, link) and (box max, parent). The link is the right child, the left being the node
+// after it, or for a leaf -(first triangle * LEAF + how many): see treeUp in sdflib.glsl.
 const LEAF = 4;
 export const TRI_TEXELS = 10;
-
 
 // Reorders order[lo..hi] so the element at k is the one a sort by key would put there, with nothing after it keyed
 // lower and nothing before it keyed higher (Hoare's selection): the median split, without sorting either half. Mutates order.
@@ -362,78 +362,6 @@ function select(order: Uint32Array, lo: number, hi: number, k: number, key: (t: 
 		else
 			return;
 	}
-}
-
-
-// A face's triangles, keeping its winding: its corners flattened onto the plane of its Newell normal and ear-clipped,
-// so that a concave face (the L-shaped end of an L) is covered by its own area and not its hull's.
-function triangulate(loop: number[], points: float3[]): number[][] {
-	if (loop.length <= 3)
-		return loop.length === 3 ? [loop] : [];
-	let n = float3(0, 0, 0);
-	loop.forEach((i, k) => n = n.add(points[i].cross(points[loop[(k + 1) % loop.length]])));
-	// the two axes the normal is least along, ordered so the face runs anticlockwise in them
-	const drop = Math.abs(n.x) >= Math.abs(n.y) && Math.abs(n.x) >= Math.abs(n.z) ? 'x' : Math.abs(n.y) >= Math.abs(n.z) ? 'y' : 'z';
-	const [u, v] = ({x: ['y', 'z'], y: ['z', 'x'], z: ['x', 'y']} as const)[drop];
-	const flip = n[drop] < 0 ? -1 : 1;
-	const at = (i: number) => [points[i][u], points[i][v] * flip];
-	const turn = (a: number, b: number, c: number) => {
-		const [ax, ay] = at(a), [bx, by] = at(b), [cx, cy] = at(c);
-		return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
-	};
-	const within = (p: number, a: number, b: number, c: number) => turn(a, b, p) > 0 && turn(b, c, p) > 0 && turn(c, a, p) > 0;
-
-	const left = [...loop], out: number[][] = [];
-	while (left.length > 3) {
-		const ear = left.findIndex((b, k) => {
-			const a = left[(k + left.length - 1) % left.length], c = left[(k + 1) % left.length];
-			return turn(a, b, c) > 0 && !left.some(p => p !== a && p !== b && p !== c && within(p, a, b, c));
-		});
-		// a face with no ear folds over itself; its first corner is taken as one, as a fan would
-		const k = Math.max(ear, 0);
-		out.push([left[(k + left.length - 1) % left.length], left[k], left[(k + 1) % left.length]]);
-		left.splice(k, 1);
-	}
-	out.push(left);
-	return out;
-}
-
-// The nearest point of triangle abc to p, and which part of it that is: 0 the face, 1..3 the edges ab, bc, ca, and
-// 4..6 the corners a, b, c (Ericson's regions, in Real-Time Collision Detection)
-function nearest(px: number, py: number, pz: number, d: Float32Array, at: number): {qx: number, qy: number, qz: number, part: number} {
-	const ax = d[at], ay = d[at + 1], az = d[at + 2];
-	const bx = d[at + 4], by = d[at + 5], bz = d[at + 6];
-	const cx = d[at + 8], cy = d[at + 9], cz = d[at + 10];
-	const abx = bx - ax, aby = by - ay, abz = bz - az, acx = cx - ax, acy = cy - ay, acz = cz - az;
-	const apx = px - ax, apy = py - ay, apz = pz - az;
-	const d1 = abx * apx + aby * apy + abz * apz, d2 = acx * apx + acy * apy + acz * apz;
-	if (d1 <= 0 && d2 <= 0)
-		return {qx: ax, qy: ay, qz: az, part: 4};
-	const bpx = px - bx, bpy = py - by, bpz = pz - bz;
-	const d3 = abx * bpx + aby * bpy + abz * bpz, d4 = acx * bpx + acy * bpy + acz * bpz;
-	if (d3 >= 0 && d4 <= d3)
-		return {qx: bx, qy: by, qz: bz, part: 5};
-	const vc = d1 * d4 - d3 * d2;
-	if (vc <= 0 && d1 >= 0 && d3 <= 0) {
-		const v = d1 / (d1 - d3);
-		return {qx: ax + abx * v, qy: ay + aby * v, qz: az + abz * v, part: 1};
-	}
-	const cpx = px - cx, cpy = py - cy, cpz = pz - cz;
-	const d5 = abx * cpx + aby * cpy + abz * cpz, d6 = acx * cpx + acy * cpy + acz * cpz;
-	if (d6 >= 0 && d5 <= d6)
-		return {qx: cx, qy: cy, qz: cz, part: 6};
-	const vb = d5 * d2 - d1 * d6;
-	if (vb <= 0 && d2 >= 0 && d6 <= 0) {
-		const w = d2 / (d2 - d6);
-		return {qx: ax + acx * w, qy: ay + acy * w, qz: az + acz * w, part: 3};
-	}
-	const va = d3 * d6 - d5 * d4;
-	if (va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0) {
-		const w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-		return {qx: bx + (cx - bx) * w, qy: by + (cy - by) * w, qz: bz + (cz - bz) * w, part: 2};
-	}
-	const den = 1 / (va + vb + vc), v = vb * den, w = vc * den;
-	return {qx: ax + abx * v + acx * w, qy: ay + aby * v + acy * w, qz: az + abz * v + acz * w, part: 0};
 }
 
 // the field of a polyhedron, or undefined when no face of it has any area
@@ -470,8 +398,8 @@ export function trimesh(corners: float3[], faces: number[][]): TriMesh | undefin
 		if (loop.length === 3)
 			add(loop[0], loop[1], loop[2]);
 		else
-			for (const [a, b, c] of triangulate(loop, points))
-				add(a, b, c);
+			for (const [a, b, c] of faceTriangles(points, loop))
+				add(loop[a], loop[b], loop[c]);
 	}
 	const count = tri.length / 3;
 	if (count === 0)
@@ -530,7 +458,7 @@ export function trimesh(corners: float3[], faces: number[][]): TriMesh | undefin
 		}
 	const nodes = new Float32Array(2 * count * 8);		// a leaf holds at least one triangle, so at most 2 count - 1 nodes
 	let used = 0;
-	const build = (first: number, n: number): number => {
+	const build = (first: number, n: number, parent: number): number => {
 		const at = used++;
 		const bmin = [Infinity, Infinity, Infinity], bmax = [-Infinity, -Infinity, -Infinity];
 		const cmin = [Infinity, Infinity, Infinity], cmax = [-Infinity, -Infinity, -Infinity];
@@ -547,19 +475,19 @@ export function trimesh(corners: float3[], faces: number[][]): TriMesh | undefin
 		const pad = 1e-6 * Math.max(1, ...bmin.map(Math.abs), ...bmax.map(Math.abs));
 		nodes.set([bmin[0] - pad, bmin[1] - pad, bmin[2] - pad], at * 8);
 		nodes.set([bmax[0] + pad, bmax[1] + pad, bmax[2] + pad], at * 8 + 4);
+		nodes[at * 8 + 7] = parent;
 		if (n <= LEAF) {
-			nodes[at * 8 + 3] = -(first + 1);
-			nodes[at * 8 + 7] = n;
+			nodes[at * 8 + 3] = -(first * LEAF + n);
 			return at;
 		}
 		const axis = [0, 1, 2].reduce((best, a) => cmax[a] - cmin[a] > cmax[best] - cmin[best] ? a : best, 0);
 		const half = n >> 1;
 		select(order, first, first + n - 1, first + half, t => mid[t * 3 + axis]);
-		nodes[at * 8 + 3] = build(first, half);
-		nodes[at * 8 + 7] = build(first + half, n - half);
+		build(first, half, at);
+		nodes[at * 8 + 3] = build(first + half, n - half, at);
 		return at;
 	};
-	build(0, count);
+	build(0, count, 0);
 
 	const tris = new Uint32Array(count * 3), triData = new Float32Array(count * TRI_TEXELS * 4);
 	for (let k = 0; k < count; k++) {
@@ -585,7 +513,7 @@ export function trimesh(corners: float3[], faces: number[][]): TriMesh | undefin
 	return {k: 'trimesh', points, tris, closed, min: float3(box[0][0], box[1][0], box[2][0]), max: float3(box[0][1], box[1][1], box[2][1]), nodes: nodes.slice(0, used * 8), triData};
 }
 
-// which of a triangle's ten vec4s holds the pseudonormal of each part nearest() names
+// which of a triangle's ten vec4s holds the pseudonormal of each part closestOnTriangle() names
 const PART_NORMAL = [3, 4, 5, 6, 7, 8, 9];
 
 function trimeshDistance(s: TriMesh, p: float3): number {
@@ -596,13 +524,13 @@ function trimeshDistance(s: TriMesh, p: float3): number {
 		const {node, gap} = stack.pop()!;
 		if (gap > 0 && gap >= best)
 			continue;
-		const left = nodes[node * 8 + 3], right = nodes[node * 8 + 7];
-		if (left < 0) {
-			const first = -left - 1;
-			for (let k = first; k < first + right; k++) {
+		const link = nodes[node * 8 + 3];
+		if (link < 0) {
+			const first = Math.floor((-link - 1) / LEAF);
+			for (let k = first; k < -link - first * (LEAF - 1); k++) {
 				const at = k * TRI_TEXELS * 4;
-				const {qx, qy, qz, part} = nearest(p.x, p.y, p.z, data, at);
-				const dx = p.x - qx, dy = p.y - qy, dz = p.z - qz, d2 = dx * dx + dy * dy + dz * dz;
+				const {x, y, z, part} = closestOnTriangle(p.x, p.y, p.z, data[at], data[at + 1], data[at + 2], data[at + 4], data[at + 5], data[at + 6], data[at + 8], data[at + 9], data[at + 10]);
+				const dx = p.x - x, dy = p.y - y, dz = p.z - z, d2 = dx * dx + dy * dy + dz * dz;
 				if (d2 < best) {
 					best = d2;
 					const n = at + PART_NORMAL[part] * 4;
@@ -610,6 +538,7 @@ function trimeshDistance(s: TriMesh, p: float3): number {
 				}
 			}
 		} else {
+			const left = node + 1, right = link;
 			const gl = boxDistance2(p, nodes, left * 8), gr = boxDistance2(p, nodes, right * 8);
 			// the farther child goes on first so that the nearer is taken off first
 			if (gl < gr)
@@ -632,7 +561,7 @@ function bounds3(s: Sdf): Box3 | undefined {
 		case 'empty':
 			return undefined;
 		case 'sphere':
-			return new Box3(expand3(-s.r), expand3(s.r));
+			return new Box3(float3.broadcast(-s.r), float3.broadcast(s.r));
 		case 'box': {
 			const h = s.center ? s.size.scale(0.5) : float3(0, 0, 0);
 			return new Box3(h.neg(), s.size.sub(h));
@@ -655,10 +584,10 @@ function bounds3(s: Sdf): Box3 | undefined {
 			return new Box3(min, max);
 		}
 		case 'capsule':
-			return new Box3(s.a.min(s.b).sub(expand3(s.r)), s.a.max(s.b).add(expand3(s.r)));
+			return new Box3(s.a.min(s.b).sub(float3.broadcast(s.r)), s.a.max(s.b).add(float3.broadcast(s.r)));
 		case 'roundCone': {
 			const r = Math.max(s.r1, s.r2);
-			return new Box3(s.a.min(s.b).sub(expand3(r)), s.a.max(s.b).add(expand3(r)));
+			return new Box3(s.a.min(s.b).sub(float3.broadcast(r)), s.a.max(s.b).add(float3.broadcast(r)));
 		}
 		case 'heightmap': {
 			if (!s.wrap)
@@ -666,7 +595,7 @@ function bounds3(s: Sdf): Box3 | undefined {
 			// a wrapped map lives on a surface of radius r: the sphere's own box, or the cylinder's, rows one apart
 			const R = Math.max(s.wrap.r + Math.max(s.top, s.bottom), 0), h = (s.rows - 1) / 2 * (s.wrap.row ?? 1);
 			return s.wrap.kind === 'sphere'
-				? new Box3(expand3(-R), expand3(R))
+				? new Box3(float3.broadcast(-R), float3.broadcast(R))
 				: new Box3(float3(-R, -R, -h), float3(R, R, h));
 		}
 		case 'fnfield':
@@ -724,7 +653,7 @@ function bounds3(s: Sdf): Box3 | undefined {
 			// pole (a sphere, which the turn's own angle then cuts a lune out of)
 			const R = s.r + (s.box.max.z - s.box.min.z);	// the body's floor sits on r, its top is the thickness
 			if (s.kind === 'sphere')
-				return new Box3(expand3(-R), expand3(R));
+				return new Box3(float3.broadcast(-R), float3.broadcast(R));
 			// the axis the bend was given, or the body's own height -- which is what h defaults to, the body fitted
 			// to an axis of its own length being the body itself
 			const h = (s.axis ?? (s.box.max.y - s.box.min.y)) / 2;
@@ -741,7 +670,7 @@ function bounds3(s: Sdf): Box3 | undefined {
 				const e = float3(r * Math.sqrt(Math.max(0, 1 - d.x * d.x)), r * Math.sqrt(Math.max(0, 1 - d.y * d.y)), r * Math.sqrt(Math.max(0, 1 - d.z * d.z)));
 				return new Box3(b.min.sub(e), b.max.add(e));
 			}
-			return new Box3(b.min.sub(expand3(s.support.bound)), b.max.add(expand3(s.support.bound)));
+			return new Box3(b.min.sub(float3.broadcast(s.support.bound)), b.max.add(float3.broadcast(s.support.bound)));
 		}
 		case 'material':
 			return bounds3(s.body);
@@ -774,13 +703,13 @@ export function bounds2(s: Sdf): Box2 | undefined {
 		case 'material':
 			return bounds2(s.body);
 		case 'circle2':
-			return new Box2(expand2(-s.r), expand2(s.r));
+			return new Box2(float2.broadcast(-s.r), float2.broadcast(s.r));
 		case 'square2': {
 			const h = s.center ? s.size.scale(0.5) : float2(0, 0);
 			return new Box2(h.neg(), s.size.sub(h));
 		}
 		case 'polygon2': {
-			let min = expand2(Infinity), max = expand2(-Infinity);
+			let min = float2.broadcast(Infinity), max = float2.broadcast(-Infinity);
 			let any = false;
 			for (const path of s.paths)
 				for (const p of path) {
@@ -798,10 +727,10 @@ export function bounds2(s: Sdf): Box2 | undefined {
 		}
 		case 'offset': {
 			const b = bounds2(s.body);
-			return b ? new Box2(b.min.sub(expand2(s.r)), b.max.add(expand2(s.r))) : undefined;
+			return b ? new Box2(b.min.sub(float2.broadcast(s.r)), b.max.add(float2.broadcast(s.r))) : undefined;
 		}
 		case 'stadium2':
-			return new Box2(s.a.min(s.b).sub(expand2(s.r)), s.a.max(s.b).add(expand2(s.r)));
+			return new Box2(s.a.sub(float2.broadcast(s.r1)).min(s.b.sub(float2.broadcast(s.r2))), s.a.add(float2.broadcast(s.r1)).max(s.b.add(float2.broadcast(s.r2))));
 		case 'union': case 'intersection':
 			return s.children.reduce((a, c) => union(a, bounds2(c)), undefined as Box2 | undefined);
 		case 'difference':
@@ -811,7 +740,7 @@ export function bounds2(s: Sdf): Box2 | undefined {
 			const b = bounds2(s.body);
 			if (!b)
 				return undefined;
-			let min = expand2(Infinity), max = expand2(-Infinity);
+			let min = float2.broadcast(Infinity), max = float2.broadcast(-Infinity);
 			for (let i = 0; i < 4; i++) {
 				const p = s.m.mulPos(float3(i & 1 ? b.max.x : b.min.x, i & 2 ? b.max.y : b.min.y, 0)).xy;
 				min = min.min(p);
@@ -839,7 +768,7 @@ export function emptyReason(sdf: Sdf, warnings: string[]): string | undefined {
 
 // The corners of a shape that has a known finite set of them, so a frame around it can be taken from those, or one
 // that cannot be folded into the shape's own distance formula can be rebuilt from its transformed corners instead
-// (see place(), in evaluate.ts). undefined for a shape whose box is the honest answer -- a sphere, a cylinder's
+// (see place(), in field.ts). undefined for a shape whose box is the honest answer -- a sphere, a cylinder's
 // round side, anything already a combinator of several bodies rather than one with corners of its own.
 export function verticesOf3(s: Sdf): float3[] | undefined {
 	switch (s.k) {
@@ -889,34 +818,6 @@ export function verticesOf2(s: Sdf): float2[] | undefined {
 	}
 }
 
-// The box a term can be culled by: a 3-D term's own bounds. A 2-D one (a glyph of a text(), or one circle of several,
-// before the lot is extruded) has none, being no solid, but its field does not depend on z, so the box of its plane
-// carried out to infinity in z bounds it just as well -- and gives a union of them the same culling any other union
-// gets, instead of every glyph being asked at every step.
-function cullBox(s: Sdf): Box3 | undefined {
-	const b = bounds3(s);
-	if (b || !is2d(s))
-		return b;
-	const b2 = bounds2(s);
-	return b2 && new Box3(float3(b2.min.x, b2.min.y, -Infinity), float3(b2.max.x, b2.max.y, Infinity));
-}
-
-// the largest extent of a box that has one -- the padding is a fraction of it, and an unbounded axis must not make
-// every other axis's padding unbounded too
-function finiteSize(b: Box3): number {
-	return Math.max(0, ...[b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z].filter(Number.isFinite));
-}
-
-// A term's box is worked out once: the terms of a union are asked at every sample, and a box takes a walk of the tree.
-const boxes = new WeakMap<Sdf, Box3 | null>();
-function boxOf(s: Sdf): Box3 | undefined {
-	let b = boxes.get(s);
-	if (b === undefined) {
-		b = cullBox(s) ?? null;
-		boxes.set(s, b);
-	}
-	return b ?? undefined;
-}
 
 function boxDistance2(p: float3, n: Float32Array, at: number): number {
 	const dx = Math.max(n[at] - p.x, 0, p.x - n[at + 4]);
@@ -925,6 +826,11 @@ function boxDistance2(p: float3, n: Float32Array, at: number): number {
 	return dx * dx + dy * dy + dz * dz;
 }
 
+// the largest extent of a box that has one -- the padding is a fraction of it, and an unbounded axis must not make
+// every other axis's padding unbounded too
+function finiteSize(b: Box3): number {
+	return Math.max(0, ...[b.max.x - b.min.x, b.max.y - b.min.y, b.max.z - b.min.z].filter(Number.isFinite));
+}
 
 // how far p is from a box (0 inside it, and for a term with no box, which could be anywhere)
 function boxDistance3(b: Box3 | undefined, p: float3): number {
@@ -938,6 +844,30 @@ function boxDistance3(b: Box3 | undefined, p: float3): number {
 		Math.max(b.min.z - pad - p.z, 0, p.z - b.max.z - pad));
 }
 
+// The box a term can be culled by: a 3-D term's own bounds. A 2-D one (a glyph of a text(), or one circle of several,
+// before the lot is extruded) has none, being no solid, but its field does not depend on z, so the box of its plane
+// carried out to infinity in z bounds it just as well -- and gives a union of them the same culling any other union
+// gets, instead of every glyph being asked at every step.
+function cullBox(s: Sdf): Box3 | undefined {
+	const b = bounds3(s);
+	if (b || !is2d(s))
+		return b;
+	const b2 = bounds2(s);
+	return b2 && new Box3(float3(b2.min.x, b2.min.y, -Infinity), float3(b2.max.x, b2.max.y, Infinity));
+}
+
+
+// A term's box is worked out once: the terms of a union are asked at every sample, and a box takes a walk of the tree.
+const boxes = new WeakMap<Sdf, Box3 | null>();
+function boxOf(s: Sdf): Box3 | undefined {
+	let b = boxes.get(s);
+	if (b === undefined) {
+		b = cullBox(s) ?? null;
+		boxes.set(s, b);
+	}
+	return b ?? undefined;
+}
+
 //-----------------------------------------------------------------------------
 // evaluating the field here, so the model can be measured without a GPU
 //-----------------------------------------------------------------------------
@@ -949,7 +879,7 @@ interface Face {
 	centre:	float3;
 	u:		float3;
 	v:		float3;
-	tris:	[float2, float2, float2][];		// a fan, wound anticlockwise as seen from outside
+	verts:	float2[];		// the corners, wound anticlockwise as seen from outside
 }
 
 // A face's frame is worked out once: it depends on nothing but the face, and the field asks for it at every sample.
@@ -984,37 +914,44 @@ function faceFrame(face: float3[], n: float3): Face | undefined {
 			return undefined;
 		const v = n.cross(u);
 
-		const flat = (p: float3) => float2(p.dot(u), p.dot(v));
-		const flatCentre: float2 = flat(centre);
-		const corners = face.map(p => flat(p).sub(flatCentre));
+		const flat		= (p: float3) => float2(p.dot(u), p.dot(v));
+		const verts	= face.map(p => flat(p.sub(centre)));
 
 		let area = 0;
-		for (let i = 0; i < corners.length; i++) {
-			const a = corners[i], b = corners[(i + 1) % corners.length];
+		for (let i = 0; i < verts.length; i++) {
+			const a = verts[i], b = verts[(i + 1) % verts.length];
 			area += a.x * b.y - b.x * a.y;
 		}
 		if (area < 0)
-			corners.reverse();
+			verts.reverse();
 
-		const tris: [float2, float2, float2][] = [];
-		for (let i = 1; i + 1 < corners.length; i++)
-			tris.push([corners[0], corners[i], corners[i + 1]]);
-		return {centre, u, v, tris};
+		return {centre, u, v, verts};
 	}
 }
 
+// which side of the edge pr the point r is (negative on its right), and its squared distance from the edge
+function edge(p: float2, r: float2, s: float2) {
+	const e = s.sub(p), w = r.sub(p);
+	const len2 = e.dot(e);
+	const t = len2 > 0 ? Math.max(0, Math.min(1, w.dot(e) / len2)) : 0;
+	const dx = w.x - t * e.x, dy = w.y - t * e.y;
+	return {side: e.x * w.y - e.y * w.x, d2: dx * dx + dy * dy};
+}
 
-// the signed distance in 2-D from q to the triangle, negative inside it
-function tri2(q: float2, a: float2, b: float2, c: float2): number {
-	const edge = (p: float2, r: float2, s: float2) => {
-		const e = s.sub(p), w = r.sub(p);
-		const t = Math.max(0, Math.min(1, w.dot(e) / e.dot(e) || 1));
-		const dx = w.x - t * e.x, dy = w.y - t * e.y;
-		return {side: e.x * w.y - e.y * w.x, d2: dx * dx + dy * dy};
-	};
-	const e0 = edge(a, q, b), e1 = edge(b, q, c), e2 = edge(c, q, a);
-	const d = Math.sqrt(Math.min(e0.d2, e1.d2, e2.d2));
-	return e0.side < 0 || e1.side < 0 || e2.side < 0 ? d : -d;
+// the signed distance in 2-D from q to a polygon, negative inside it by the crossing count, as sdLine2 in sdflib.glsl counts
+function poly2(q: float2, v: float2[]): number {
+	let d2 = Infinity;
+	let inside = false;
+	let a = v[v.length - 1];
+	for (const b of v) {
+		const e = edge(a, q, b);
+		d2 = Math.min(d2, e.d2);
+		if ((q.y >= a.y) !== (q.y >= b.y) && (e.side < 0) === (a.y > b.y))
+			inside = !inside;
+		a = b;
+	}
+	const d = Math.sqrt(d2);
+	return inside ? -d : d;
 }
 
 // Whether a union should be culled by its terms' boxes. Three or more terms always: a union asks all of them at every
@@ -1085,7 +1022,7 @@ function pickDifference(s: Sdf & {k: 'difference'}, p: float3): {value: number, 
 // The distance in the plane to a (possibly multi-path) polygon, signed by an odd-even crossing test run across every
 // path's edges with one shared parity -- the standard test, which handles a concave outline and, with more than one
 // path, holes or islands (a hole's own crossings flip the parity back); it is what makes polygon() a field rather
-// than a stack of half-planes. The per-edge test below is the one maths' crossesRay (and line2.crossesRay) run: it is
+// than a stack of half-planes. The per-edge test below is the one planar's crossesRay runs: it is
 // written out rather than called because this is a per-edge inner loop, where the call measured ~20% slower -- and
 // going through line2.closestPoint for the distance on top of that allocates, ~11x slower again.
 function polygonDistance2(px: number, py: number, paths: float2[][]): number {
@@ -1136,7 +1073,7 @@ function ngonDistance(x: number, y: number, r: number, n: number): number {
 // which handles r1 or r2 being 0 (a point) as a special case of the same formula rather than needing one of its
 // own. Adapted from its canonical form (the axis along y, centred on the origin) to this evaluator's z-up axis and
 // z0/z1 span by recentring p.z on the cone's own mid-height and using half of z1 - z0 in place of its h. Kept in
-// step by hand with sdCone in sdflib.frag, since nothing generates either from the other.
+// step by hand with sdCone in sdflib.glsl, since nothing generates either from the other.
 function coneDistance(s: Sdf & {k: 'cone'}, p: float3): number {
 	const z0 = s.center ? -s.h / 2 : 0, z1 = s.center ? s.h / 2 : s.h;
 	const hy = (z1 - z0) / 2;
@@ -1158,7 +1095,7 @@ function coneDistance(s: Sdf & {k: 'cone'}, p: float3): number {
 // nor a plain cone need worry about: coincident centres (whichever radius is bigger is the whole answer), and a
 // radius difference bigger than the distance between the centres (the smaller ball is entirely in the bigger one's
 // shadow along the axis, so again the bigger ball alone is the answer). Kept in step by hand with sdRoundCone in
-// sdflib.frag, since nothing generates either from the other.
+// sdflib.glsl, since nothing generates either from the other.
 function roundConeDistance(p: float3, a: float3, b: float3, r1: number, r2: number): number {
 	const ba = b.sub(a);
 	const l2 = ba.dot(ba);
@@ -1193,7 +1130,7 @@ function evalSdf(s: Sdf, p: float3): number {
 		case 'box': {
 			// the box spans [h, h+size] with h = center ? -size/2 : 0, so its *centre* is 0 when centered and
 			// size/2 otherwise -- not the other way round, which is a displacement of size/2 in every axis
-			const c = s.center ? expand3(0) : s.size.scale(0.5);
+			const c = s.center ? float3.broadcast(0) : s.size.scale(0.5);
 			const q = float3(Math.abs(p.x - c.x) - s.size.x / 2, Math.abs(p.y - c.y) - s.size.y / 2, Math.abs(p.z - c.z) - s.size.z / 2);
 			const outside = float3(Math.max(q.x, 0), Math.max(q.y, 0), Math.max(q.z, 0)).len();
 			return outside + Math.min(Math.max(q.x, q.y, q.z), 0);
@@ -1220,10 +1157,7 @@ function evalSdf(s: Sdf, p: float3): number {
 					continue;
 				const d = p.sub(frame.centre);
 				const q = float2(d.dot(frame.u), d.dot(frame.v));
-				let inside = Infinity;
-				for (const t of frame.tris)
-					inside = Math.min(inside, tri2(q, t[0], t[1], t[2]));
-				const region = Math.max(inside, 0);
+				const region = Math.max(poly2(q, frame.verts), 0);
 				best = Math.min(best, Math.hypot(perp, region));
 			}
 			return plane > 0 ? best : -best;
@@ -1254,7 +1188,7 @@ function evalSdf(s: Sdf, p: float3): number {
 		case 'polygon2':
 			return polygonDistance2(p.x, p.y, s.paths);
 		case 'curvepath2':
-			return curveDistance(p.xy, s.paths);
+			return s.curve.distance(p.xy, 'evenodd');
 		case 'offset':
 			return evalSdf(s.body, p) - s.r;
 		case 'extrude': {
@@ -1317,11 +1251,8 @@ function evalSdf(s: Sdf, p: float3): number {
 			return trimeshDistance(s, p);
 		case 'displace':
 			return displaceDistance(s, p);
-		case 'stadium2': {
-			const pa = float2(p.x, p.y).sub(s.a), ba = s.b.sub(s.a);
-			const h = Math.max(0, Math.min(1, pa.dot(ba) / (ba.dot(ba) || 1)));
-			return Math.hypot(pa.x - ba.x * h, pa.y - ba.y * h) - s.r;
-		}
+		case 'stadium2':
+			return roundConeDistance(float3(p.x, p.y, 0), float3(s.a.x, s.a.y, 0), float3(s.b.x, s.b.y, 0), s.r1, s.r2);
 	}
 }
 
@@ -1329,9 +1260,9 @@ function evalSdf(s: Sdf, p: float3): number {
 // the field over 1 + slope (the smaller of it and the body's distance less lo, inside). The second can only be the larger
 // within (hi - lo) / slope of the shell h can reach, so beyond that the first is taken without asking h -- exactly where
 // the two agree, which keeps the estimate continuous.
-const displaceReach = (s: Displace) => s.slope > 0 ? (s.hi - s.lo) / s.slope : 1e30;
+const displaceReach = (s: DisplaceNode) => s.slope > 0 ? (s.hi - s.lo) / s.slope : 1e30;
 
-function displaceDistance(s: Displace, p: float3): number {
+function displaceDistance(s: DisplaceNode, p: float3): number {
 	const d = evalSdf(s.body, p), reach = displaceReach(s);
 	if (d - s.hi > reach)
 		return d - s.hi;
@@ -1369,7 +1300,7 @@ function analyticNormal(s: Sdf, p: float3, eps: number): float3 | undefined {
 		case 'sphere':
 			return p;
 		case 'box': {
-			const c = s.center ? expand3(0) : s.size.scale(0.5);
+			const c = s.center ? float3.broadcast(0) : s.size.scale(0.5);
 			const d = p.sub(c);
 			const q = [Math.abs(d.x) - s.size.x / 2, Math.abs(d.y) - s.size.y / 2, Math.abs(d.z) - s.size.z / 2];
 			const sign = [d.x < 0 ? -1 : 1, d.y < 0 ? -1 : 1, d.z < 0 ? -1 : 1];
@@ -1408,10 +1339,7 @@ function analyticNormal(s: Sdf, p: float3, eps: number): float3 | undefined {
 				if (frame) {
 					const d = p.sub(frame.centre);
 					const q = float2(d.dot(frame.u), d.dot(frame.v));
-					let inside = Infinity;
-					for (const t of frame.tris)
-						inside = Math.min(inside, tri2(q, t[0], t[1], t[2]));
-					region = Math.max(inside, 0);
+					region = Math.max(poly2(q, frame.verts), 0);
 				}
 				const h = Math.hypot(perp, region);
 				if (h < best) {
@@ -1495,7 +1423,7 @@ function stretchOf(inv: float3x4): number {
 
 // two unit vectors square to d and to each other
 function perpendicular(d: float3): [float3, float3] {
-	const a = normalize(Math.abs(d.x) < 0.6 ? d.cross(float3(1, 0, 0)) : d.cross(float3(0, 1, 0)));
+	const a = normalize(d.perp());
 	return [a, d.cross(a)];
 }
 
@@ -1521,7 +1449,6 @@ function bandAbout(dir: float3, mid: number, half: number): Sdf {
 	return {k: 'domain', m: float3x4(a, b, dir, dir.scale(mid)), scale: 1, body: {k: 'box', size: float3(BAND_WIDTH, BAND_WIDTH, 2 * half), center: true}};
 }
 
-const fanOf = (frame: Face) => [frame.tris[0][0], frame.tris[0][1], ...frame.tris.map(t => t[2])];
 const pointKey = (p: float3) => `${Math.round(p.x * 1e6)},${Math.round(p.y * 1e6)},${Math.round(p.z * 1e6)}`;
 
 // A prism grown by a disc lying square to its axis: the prism's cross-section grown by the disc, kept between the caps,
@@ -1545,7 +1472,7 @@ function decomposeBrush(b: PlaneBrush, r: number): Sdf | undefined {
 		const frame = faceFrame(face, pl.n);
 		if (!frame)
 			return undefined;
-		kids.push(slabOver(pl.n, pl.d, r, frame, fanOf(frame)));
+		kids.push(slabOver(pl.n, pl.d, r, frame, frame.verts));
 		for (const p of sides.faces[i]) {
 			const at = withAxis(p, b.mid);
 			corners.set(pointKey(at), at);
@@ -1658,10 +1585,7 @@ function restrict(s: Sdf, c: float3, r: number): Restricted {
 	}
 }
 
-export interface Plane {
-	n:	float3;		// a unit normal; the plane is the points x with n.x = d
-	d:	number;
-}
+type Plane = mesher.Plane;
 
 // whether a solid is a convex polyhedron under transforms, so that a ball's growth of it leaves each face a plane
 function convexPolyhedral(s: Sdf): boolean {
@@ -1962,37 +1886,20 @@ function polyhedronOf(body: Sdf): Hull3| undefined {
 // hull()
 //-----------------------------------------------------------------------------
 
-// The 2-D convex hull of a point set, counter-clockwise, or undefined if the points do not span an area (fewer than
-// three left after dedupe, or all collinear). The standard monotone chain (Andrew's) construction.
-export function convexHull2(points: float2[]): float2[] | undefined {
-	const sorted = [...points].sort((a, b) => a.x - b.x || a.y - b.y);
-	const uniq: float2[] = [];
-	for (const p of sorted)
-		if (!uniq.length || Math.hypot(p.x - uniq[uniq.length - 1].x, p.y - uniq[uniq.length - 1].y) > 1e-9)
-			uniq.push(p);
-	if (uniq.length < 3)
-		return undefined;
-	const cross = (o: float2, a: float2, b: float2) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
-	const chain = (seq: float2[]) => {
-		const h: float2[] = [];
-		for (const p of seq) {
-			while (h.length >= 2 && cross(h[h.length - 2], h[h.length - 1], p) <= 1e-9)
-				h.pop();
-			h.push(p);
-		}
-		h.pop();
-		return h;
-	};
-	const hull = chain(uniq).concat(chain([...uniq].reverse()));
-	return hull.length >= 3 ? hull : undefined;
+// The `planes` primitive of a convex polyhedron: each face's plane from its first corners, which a hull's are not in line
+function planesBody({points, faces}: {points: float3[], faces: number[][]}): Sdf & {k: 'planes'} {
+	const polys = faces.map(f => f.map(i => points[i]));
+	return {k: 'planes', planes: polys.map(([a, b, c]) => {
+		const n = normalize(b.sub(a).cross(c.sub(a)));
+		return {n, d: n.dot(a)};
+	}), points, faces: polys};
 }
 
-// The 3-D convex hull of a point set, as the planes and polygons the `planes` primitive carries (every face a
-// triangle -- adjacent coplanar faces are not merged, which costs a few extra terms in the field but nothing in
-// correctness), or undefined if the points are coincident, collinear or coplanar. The standard incremental
-// construction: seed a tetrahedron from four non-degenerate points, then for each remaining point, remove the faces
-// it can see and re-roof the hole with new faces to that point, walking outward from the horizon between the visible
-// and hidden faces.
+// the convex hull of points as the `planes` primitive, or undefined if they are flat
+export function hullBody(points: float3[]): (Sdf & {k: 'planes'}) | undefined {
+	const hull = solid.convexHull(points);
+	return hull && planesBody(hull);
+}
 
 // The half-space constraints (n.x <= d) an intersection amounts to, if it is nothing but boxes under nothing but
 // domain transforms and colour -- the way a convex polyhedron is often built by hand (a dodecahedron as six tilted
@@ -2049,16 +1956,7 @@ function halfSpacesOf(s: Sdf): {n: float3, d: number}[] | undefined {
 	}
 }
 
-// Three planes meet at one point (Cramer's rule on n0.x = d0 etc, by the scalar triple product), unless their
-// normals are coplanar, which a polyhedron's own three mutually adjacent faces never are.
-function threePlanes(a: {n: float3, d: number}, b: {n: float3, d: number}, c: {n: float3, d: number}, eps: number): float3 | undefined {
-	const det = a.n.dot(b.n.cross(c.n));
-	if (Math.abs(det) < eps)
-		return undefined;
-	return b.n.cross(c.n).scale(a.d).add(c.n.cross(a.n).scale(b.d)).add(a.n.cross(b.n).scale(c.d)).scale(1 / det);
-}
-
-// Caps the O(n^3) vertex search below -- cheap even here (n^3 checks against n planes each is still well under a
+// Caps solid.halfSpaceHull's O(n^3) vertex search -- cheap even here (n^3 checks against n planes each is still well under a
 // second at this size), so generous rather than tight. A hand-built polyhedron rarely needs more than a few dozen
 // half-spaces on its own, but intersection_for() can hand this an *intermediate* shape with many more: five tilted,
 // still-oversized slabs with no sixth to cap them yet have real vertices out along their own far, otherwise-inert
@@ -2066,7 +1964,7 @@ function threePlanes(a: {n: float3, d: number}, b: {n: float3, d: number}, c: {n
 const POLYTOPE_MAX_PLANES = 160;
 
 // The convex polyhedron an intersection() of half-spaces describes, as an explicit 'planes' body -- the same shape
-// convexHull3(points) would give a hull() of its vertices, and for the same reason: a body that knows its own faces
+// hullBody(points) would give a hull() of its vertices, and for the same reason: a body that knows its own faces
 // measures its true distance everywhere, not just near a face's own normal, which is what a plain intersection's
 // max() of its children only does (each child's box-distance is exact close to its own face, but past an edge it
 // overstates the distance to the polyhedron, the corner's true nearest point). That difference does not show on the
@@ -2075,123 +1973,15 @@ const POLYTOPE_MAX_PLANES = 160;
 // pushes each face out without rounding the edges and corners between them. Undefined if the intersection is not
 // built only from boxes (see halfSpacesOf), or if the half-spaces it does have do not bound a solid.
 export function polytopeOfIntersection(children: Sdf[]): Sdf | undefined {
-	const planes: {n: float3, d: number}[] = [];
+	const planes: Plane[] = [];
 	for (const c of children) {
 		const v = halfSpacesOf(c);
 		if (!v)
 			return undefined;
 		planes.push(...v);
 	}
-	if (planes.length < 4 || planes.length > POLYTOPE_MAX_PLANES)
-		return undefined;
-
-	// a vertex of the polytope is where three of its planes meet and every other plane still holds there -- the
-	// standard route from a half-space description to a point set, handed to convexHull3 exactly as hull() of an
-	// explicit vertex set is
-	const scale = Math.max(1, ...planes.map(pl => Math.abs(pl.d)));
-	const eps = 1e-9 * scale;
-	const points: float3[] = [];
-	for (let i = 0; i < planes.length; i++)
-		for (let j = i + 1; j < planes.length; j++)
-			for (let k = j + 1; k < planes.length; k++) {
-				const x = threePlanes(planes[i], planes[j], planes[k], 1e-9);
-				if (x && planes.every(pl => pl.n.dot(x) <= pl.d + eps))
-					points.push(x);
-			}
-
-	const hull = convexHull3(points);
-	// only the planes convexHull3 actually kept as a face survive: one collected from a box's far, uninvolved side
-	// (nothing this polytope ever reaches) is redundant and does not appear as one of its faces
-	return hull && {k: 'planes', planes: hull.planes, points: [...new Set(hull.faces.flat())], faces: hull.faces};
-}
-
-export function convexHull3(points: float3[]): Hull3 | undefined {
-	const pts: float3[] = [];
-	for (const p of points)
-		if (!pts.some(q => p.sub(q).len() < 1e-9))
-			pts.push(p);
-	if (pts.length < 4)
-		return undefined;
-
-	let scale = 0;
-	for (const p of pts)
-		scale = Math.max(scale, Math.abs(p.x), Math.abs(p.y), Math.abs(p.z));
-	const eps = 1e-9 * Math.max(1, scale);
-
-	// four points that do not all lie on one plane, to seed a tetrahedron
-	let i0 = 0, i1 = -1, i2 = -1, i3 = -1;
-	for (let i = 1; i < pts.length; i++)
-		if (pts[i].sub(pts[i0]).len() > eps) { i1 = i; break; }
-	if (i1 < 0)
-		return undefined;						// every point coincides
-	const dir = pts[i1].sub(pts[i0]);
-	for (let i = 0; i < pts.length; i++) {
-		if (i === i0 || i === i1)
-			continue;
-		if (dir.cross(pts[i].sub(pts[i0])).len() > eps) { i2 = i; break; }
-	}
-	if (i2 < 0)
-		return undefined;						// every point is collinear
-	const seedNormal = pts[i1].sub(pts[i0]).cross(pts[i2].sub(pts[i0]));
-	for (let i = 0; i < pts.length; i++) {
-		if (i === i0 || i === i1 || i === i2)
-			continue;
-		if (Math.abs(seedNormal.dot(pts[i].sub(pts[i0]))) > eps) { i3 = i; break; }
-	}
-	if (i3 < 0)
-		return undefined;						// every point is coplanar
-
-	let faces: {a: number, b: number, c: number}[] = [];
-	const centroid = pts[i0].add(pts[i1]).add(pts[i2].add(pts[i3])).scale(0.25);
-	const orient = (a: number, b: number, c: number) => {
-		const n = pts[b].sub(pts[a]).cross(pts[c].sub(pts[a]));
-		return n.dot(centroid.sub(pts[a])) > 0 ? {a, b: c, c: b} : {a, b, c};
-	};
-	faces.push(orient(i0, i1, i2), orient(i0, i1, i3), orient(i0, i2, i3), orient(i1, i2, i3));
-
-	const used = new Set([i0, i1, i2, i3]);
-	const faceNormal = (f: {a: number, b: number, c: number}) => pts[f.b].sub(pts[f.a]).cross(pts[f.c].sub(pts[f.a]));
-
-	for (let idx = 0; idx < pts.length; idx++) {
-		if (used.has(idx))
-			continue;
-		const p = pts[idx];
-		const visible = faces.map(f => faceNormal(f).dot(p.sub(pts[f.a])) > eps);
-		if (!visible.some(v => v))
-			continue;							// inside the hull built so far
-
-		// the horizon: each edge of a visible face whose reverse is not also a visible face's edge
-		const key = (a: number, b: number) => a + '_' + b;
-		const visibleEdges = new Set<string>();
-		for (let fi = 0; fi < faces.length; fi++) {
-			if (!visible[fi])
-				continue;
-			const f = faces[fi];
-			for (const [a, b] of [[f.a, f.b], [f.b, f.c], [f.c, f.a]])
-				visibleEdges.add(key(a, b));
-		}
-		const horizon: [number, number][] = [];
-		for (let fi = 0; fi < faces.length; fi++) {
-			if (!visible[fi])
-				continue;
-			const f = faces[fi];
-			for (const [a, b] of [[f.a, f.b], [f.b, f.c], [f.c, f.a]])
-				if (!visibleEdges.has(key(b, a)))
-					horizon.push([a, b]);
-		}
-
-		faces = faces.filter((_, fi) => !visible[fi]);
-		for (const [a, b] of horizon)
-			faces.push({a, b, c: idx});
-		used.add(idx);
-	}
-
-	const planes = faces.map(f => {
-		const n = normalize(faceNormal(f));
-		return {n, d: n.dot(pts[f.a])};
-	});
-	const outFaces = faces.map(f => [pts[f.a], pts[f.b], pts[f.c]]);
-	return {planes, faces: outFaces};
+	const hull = planes.length <= POLYTOPE_MAX_PLANES ? solid.halfSpaceHull(planes) : undefined;
+	return hull && planesBody(hull);
 }
 
 // The world-space point set of an already-placed body that has a known finite one: recurses through union() (a
@@ -2226,14 +2016,12 @@ export function hullVertices3(s: Sdf): float3[] | undefined {
 // a sphere is its own centre and radius. A cylinder is deliberately not one of these: its ends are flat discs, and a
 // ball at each end centre would round them off and overshoot the true hull. Anything with a curved side that isn't a
 // sphere -- a cylinder, an offset, a cut -- has no such reduction, so hull() then has to fall back to a union.
-export interface WeightedPoint { p: float3, r: number }
-
-export function weightedPoints3(s: Sdf): WeightedPoint[] | undefined {
+export function weightedPoints3(s: Sdf): solid.Ball[] | undefined {
 	switch (s.k) {
 		case 'material':
 			return weightedPoints3(s.body);
 		case 'union': {
-			const out: WeightedPoint[] = [];
+			const out: solid.Ball[] = [];
 			for (const c of s.children) {
 				const v = weightedPoints3(c);
 				if (!v)
@@ -2263,128 +2051,27 @@ export function weightedPoints3(s: Sdf): WeightedPoint[] | undefined {
 	}
 }
 
-// The two planes tangent to the balls at three points, one either side of the triangle they make: unit normal n with
-// n.p_i + r_i = d for all three. With every radius equal this is the triangle's plane pushed out by r either way (and
-// with r = 0 the plain plane); with unequal radii it is tilted towards the smaller balls. Split n into its part in
-// the triangle's own plane, which the two edge equations fix, plus t along its normal, which the unit length fixes.
-// Empty when the points are collinear, or the radii differ by more than the triangle is wide (no tangent plane).
-function tangentPlanes(pts: float3[], radii: number[]): {n: float3, d: number, points: float3[]}[] {
-	const e1 = pts[1].sub(pts[0]), e2 = pts[2].sub(pts[0]);
-	const c1 = radii[0] - radii[1], c2 = radii[0] - radii[2];
-	const g11 = e1.dot(e1), g12 = e1.dot(e2), g22 = e2.dot(e2);
-	const det = g11 * g22 - g12 * g12;
-	if (det < 1e-12 * g11 * g22)
-		return [];
-	const a = (c1 * g22 - c2 * g12) / det, b = (c2 * g11 - c1 * g12) / det;
-	const par = e1.scale(a).add(e2.scale(b));
-	const t2 = 1 - par.dot(par);
-	if (t2 < 0)
-		return [];
-	const fn = normalize(e1.cross(e2)), t = Math.sqrt(t2);
-	return (t < 1e-12 ? [1] : [1, -1]).map(sign => {
-		const n = par.add(fn.scale(sign * t));
-		return {n, d: n.dot(pts[0]) + radii[0], points: pts.map((p, i) => p.add(n.scale(radii[i])))};
-	});
-}
-
-// hull() of a mix of round and sharp things. The hull of balls is bounded by planes tangent to three of them with
-// every other ball on or inside, and by round collars along the edges between neighbouring balls -- so those faces
-// are found directly, by trying every triple with at least one ball in it (a triple of sharp points is a plain face
-// of the hull of the centres, which the core below already has). The ordinary hull of the centres can not be trusted
-// to say which points are neighbours: a ball reaching past a flat face of it -- the bow of a boat, poking above the
-// deck line of the boxes behind it -- replaces that face with a ramp the unweighted hull knows nothing about.
-// Every piece is convex and inside the true hull on its own, which is what lets a union of them be exact: the core
-// (the hull of the centres), for each face the slab between its centre triangle and its tangent triangle, and for
-// each edge a round cone (a plain capsule where the two ends match), whose end caps are the vertex spheres too. The
-// tangent planes are deliberately never combined into one polyhedron: a `planes` node takes its sign from the
-// intersection of its half-spaces, which has sharp spikes past every rounded vertex.
-// With every radius 0 this is the plain vertex hull and with every radius equal it is what a Minkowski sum with a
-// ball draws, but heavier than either, which is why hull() only reaches it after they have failed. Gives up
-// (undefined) beyond a size where trying every triple stops being cheap.
-export function weightedHull3(input: WeightedPoint[]): Sdf | undefined {
-	// two points at one place are one ball: the bigger radius
-	const points: WeightedPoint[] = [];
-	for (const w of input) {
-		const same = points.find(q => q.p.sub(w.p).len() < 1e-9);
-		if (!same)
-			points.push(w);
-		else if (w.r > same.r)
-			same.r = w.r;
-	}
-	if (points.length === 2) {
-		const [A, B] = points;
-		return Math.abs(A.r - B.r) < 1e-9 * Math.max(1, A.r, B.r)
-			? {k: 'capsule', a: A.p, b: B.p, r: A.r}
-			: {k: 'roundCone', a: A.p, b: B.p, r1: A.r, r2: B.r};
-	}
-	if (points.length < 3 || points.length > 64)
-		return undefined;
-
-	const children: Sdf[] = [];
-	const core = convexHull3(points.map(w => w.p));
-	if (core)
-		children.push({k: 'planes', planes: core.planes, points: [...new Set(core.faces.flat())], faces: core.faces});
-
-	const edges = new Set<string>();
-	let faces = 0;
-	for (let i = 0; i < points.length; i++) {
-		for (let j = i + 1; j < points.length; j++) {
-			for (let k = j + 1; k < points.length; k++) {
-				const tri = [points[i], points[j], points[k]];
-				if (tri.every(w => w.r === 0))
-					continue;
-				for (const t of tangentPlanes(tri.map(w => w.p), tri.map(w => w.r))) {
-					const scale = Math.max(1, Math.abs(t.d));
-					if (points.some(w => t.n.dot(w.p) + w.r > t.d + 1e-7 * scale))
-						continue;
-					const slab = convexHull3([...tri.map(w => w.p), ...t.points]);
-					if (!slab)
-						continue;
-					children.push({k: 'planes', planes: slab.planes, points: [...new Set(slab.faces.flat())], faces: slab.faces});
-					faces++;
-					for (const [x, y] of [[i, j], [j, k], [i, k]])
-						edges.add(`${x}_${y}`);
-				}
-			}
-		}
-	}
-	if (faces === 0)
-		return undefined;
-	for (const key of edges) {
-		const [x, y] = key.split('_').map(Number), A = points[x], B = points[y];
-		if (A.r === 0 && B.r === 0)
-			continue;		// a plain edge between two sharp corners: the faces either side meet exactly there
-		children.push(Math.abs(A.r - B.r) < 1e-9 * Math.max(1, A.r, B.r)
-			? {k: 'capsule', a: A.p, b: B.p, r: A.r}
-			: {k: 'roundCone', a: A.p, b: B.p, r1: A.r, r2: B.r});
-	}
-	return children.length === 1 ? children[0] : {k: 'union', children};
-}
-
-// The 2-D form of hullVertices3: a polygon, a square, or an n-gon circle's vertices, again recursing through
-// union() and domain(). A smooth circle (n = 0) has no finite vertex set -- it is handled by sameRadiusCircles()
-// below instead, or falls through to the union fallback.
-export function hullVertices2(s: Sdf): float2[] | undefined {
-	switch (s.k) {
-		case 'material':
-			return hullVertices2(s.body);
-		case 'union': {
-			const out: float2[] = [];
-			for (const c of s.children) {
-				const v = hullVertices2(c);
-				if (!v)
-					return undefined;
-				out.push(...v);
-			}
-			return out;
-		}
-		case 'domain': {
-			const local = hullVertices2(s.body);
-			return local?.map(p => { const q = s.m.mulPos(float3(p.x, p.y, 0)); return float2(q.x, q.y); });
-		}
-		default:
-			return verticesOf2(s);
-	}
+// hull() of a mix of round and sharp things, as solid.ballHull finds it: the planes touching three or more balls, and the edges
+// between neighbouring balls. Every piece is convex and inside the true hull on its own, which is what lets a union of them be
+// exact: the core (the hull of the centres), for each plane the slab between its centres and where they touch it, and for each
+// edge a round cone (a plain capsule where the two ends match), whose end caps are the balls too. The tangent planes are
+// deliberately never combined into one polyhedron: a `planes` node takes its sign from the intersection of its half-spaces,
+// which has sharp spikes past every rounded vertex. With every radius 0 this is the plain vertex hull and with every radius
+// equal it is what a Minkowski sum with a ball draws, but heavier than either, which is why hull() only reaches it after they
+// have failed.
+export function weightedHull3(input: solid.Ball[]): Sdf | undefined {
+	const {balls, planes, edges} = solid.ballHull(input);
+	if (balls.length === 1)
+		return balls[0].r > 0 ? {k: 'domain', m: float3.translate(balls[0].p), scale: 1, body: {k: 'sphere', r: balls[0].r}} : undefined;
+	const children: Sdf[] = [
+		...[hullBody(balls.map(b => b.p))].filter(c => !!c),
+		...planes.filter(({around}) => around.some(i => balls[i].r > 0)).flatMap(({n, around}) => hullBody(around.flatMap(i => [balls[i].p, balls[i].p.add(n.scale(balls[i].r))])) ?? []),
+		...edges.filter(({a, b}) => balls[a].r > 0 || balls[b].r > 0).map(({a, b}): Sdf => {
+			const A = balls[a], B = balls[b];
+			return Math.abs(A.r - B.r) < 1e-9 * Math.max(1, A.r, B.r) ? {k: 'capsule', a: A.p, b: B.p, r: A.r} : {k: 'roundCone', a: A.p, b: B.p, r1: A.r, r2: B.r};
+		}),
+	];
+	return children.length > 1 ? {k: 'union', children} : children[0];
 }
 
 // Whether every leaf of an already-placed body is a sphere, and every one is the same radius: hull() of such spheres
@@ -2477,10 +2164,10 @@ export function hullOfCylinders(body: Sdf): Sdf | undefined {
 	// where the feet are, in the plane they stand on
 	const [a, b] = perpendicular(first.axis);
 	const feet = rods.map(c => float2(c.base.sub(first.base).dot(a), c.base.sub(first.base).dot(b)));
-	const hull = convexHull2(feet);
+	const hull = convexHull(feet);
 	let shape: Sdf;
 	if (hull) {
-		shape = {k: 'offset', r: first.r, body: {k: 'polygon2', paths: [hull]}};
+		shape = {k: 'offset', r: first.r, body: {k: 'polygon2', paths: [hull.map(i => feet[i])]}};
 	} else {
 		// all in a line (or all in one place): the two furthest apart are its ends
 		let [p, q] = [feet[0], feet[0]], far = 0;
@@ -2490,47 +2177,67 @@ export function hullOfCylinders(body: Sdf): Sdf | undefined {
 					far = u.sub(v).len();
 					[p, q] = [u, v];
 				}
-		shape = far > tol ? {k: 'stadium2', a: p, b: q, r: first.r} : {k: 'circle2', r: first.r, n: 0};
+		shape = far > tol ? {k: 'stadium2', a: p, b: q, r1: first.r, r2: first.r} : {k: 'circle2', r: first.r, n: 0};
 	}
 	return {k: 'domain', m: float3x4(a, b, first.axis, first.base), scale: 1, body: {k: 'extrude', h: first.h, center: false, body: shape}};
 }
 
-// The 2-D form of sameRadiusSpheres: every leaf a smooth circle, all the same radius.
-function circleList(s: Sdf, out: {centre: float2, r: number}[]): boolean {
+// The 2-D form of weightedPoints3: a smooth circle is a disc, a polygon, square or n-gon circle its corners as discs of radius
+// 0, through union() and domain() (conformal ones only where a disc has a radius).
+export function weightedPoints2(s: Sdf): Disc[] | undefined {
 	switch (s.k) {
 		case 'material':
-			return circleList(s.body, out);
-		case 'union':
-			return s.children.every(c => circleList(c, out));
-		case 'circle2':
-			if (s.n >= 3)
-				return false;					// an n-gon circle has finite vertices already -- hullVertices2 handles it
-			out.push({centre: float2(0, 0), r: s.r});
-			return true;
-		case 'domain': {
-			if (!isConformal(s.m))
-				return false;
-			const inner: {centre: float2, r: number}[] = [];
-			if (!circleList(s.body, inner))
-				return false;
-			for (const {centre, r} of inner) {
-				const p = s.m.mulPos(float3(centre.x, centre.y, 0));
-				out.push({centre: float2(p.x, p.y), r: r * s.scale});
+			return weightedPoints2(s.body);
+		case 'union': {
+			const out: Disc[] = [];
+			for (const c of s.children) {
+				const v = weightedPoints2(c);
+				if (!v)
+					return undefined;
+				out.push(...v);
 			}
-			return true;
+			return out;
+		}
+		case 'domain': {
+			const inner = weightedPoints2(s.body);
+			if (!inner || (inner.some(d => d.radius !== 0) && !isConformal(s.m)))
+				return undefined;
+			return inner.map(({centre, radius}) => {
+				const q = s.m.mulPos(float3(centre.x, centre.y, 0));
+				return {centre: float2(q.x, q.y), radius: radius * s.scale};
+			});
 		}
 		default:
-			return false;
+			return s.k === 'circle2' && s.n < 3 ? [{centre: float2(0, 0), radius: s.r}] : verticesOf2(s)?.map(centre => ({centre, radius: 0}));
 	}
 }
-export function sameRadiusCircles(body: Sdf): {centres: float2[], r: number} | undefined {
-	const found: {centre: float2, r: number}[] = [];
-	if (!circleList(body, found) || found.length === 0)
+
+// hull() of discs of any radii, 0 for a sharp corner. Sharp corners alone are a polygon, discs all alike that polygon offset;
+// otherwise, as weightedHull3, a union of convex pieces each inside the hull: the hull of the centres, and the hull of each
+// two discs next to each other round it. Whatever the pieces miss, planar's discHull outline would wind round without the
+// centres' polygon doing so, which cannot be.
+export function weightedHull2(discs: Disc[]): Sdf | undefined {
+	const	r		= discs[0]?.radius ?? 0;
+	const	core	= convexHull(discs.map(d => d.centre));
+	const	polygon	= core && {k: 'polygon2' as const, paths: [core.map(i => discs[i].centre)]};
+	if (polygon && discs.every(d => Math.abs(d.radius - r) <= 1e-9 * Math.max(1, r)))
+		return r > 0 ? {k: 'offset', r, body: polygon} : polygon;
+
+	const	hull	= discHull(discs);
+	if (!hull)
 		return undefined;
-	const r = found[0].r;
-	if (found.some(f => Math.abs(f.r - r) > 1e-9 * Math.max(1, Math.abs(r))))
-		return undefined;
-	return {centres: found.map(f => f.centre), r};
+	if (hull.around.length === 1) {
+		const d = discs[hull.around[0]];
+		return {k: 'domain', m: float3.translate(float3(d.centre.x, d.centre.y, 0)), scale: 1, body: {k: 'circle2', r: d.radius, n: 0}};
+	}
+	const	pairs	= new Map(hull.around.map((i, k) => [i, hull.around[(k + 1) % hull.around.length]] as const)
+		.filter(([i, j]) => discs[i].radius > 0 || discs[j].radius > 0)
+		.map(([i, j]) => [`${Math.min(i, j)} ${Math.max(i, j)}`, [i, j] as const]));
+	const	children: Sdf[] = [
+		...(polygon ? [polygon] : []),
+		...[...pairs.values()].map(([i, j]): Sdf => ({k: 'stadium2', a: discs[i].centre, b: discs[j].centre, r1: discs[i].radius, r2: discs[j].radius})),
+	];
+	return children.length > 1 ? {k: 'union', children} : children[0];
 }
 
 // A Minkowski operand whose linear part is flat in one direction is a brush with no thickness along it -- in the
@@ -2668,7 +2375,7 @@ const HEIGHTMAP_TILE = 8;
 // lowest height that surface() adds, is simply the innermost shell there.
 // `tiled` says which of the grid's axes repeat once it is wrapped, and is carried for wrap() to read: it is the flat
 // grid's own property, since it is the grid -- not the bend -- that is a tile (see Tiled).
-export function heightmap(cols: number, rows: number, heights: ArrayLike<number>, bottom: number, wrap?: Wrap, tiled?: Tiled): Heightmap {
+export function heightmap(cols: number, rows: number, heights: ArrayLike<number>, bottom: number, wrap?: Wrap, tiled?: Tiled): HeightmapNode {
 	const h = Float32Array.from(heights);
 	if (wrap) {
 		let floor = Math.min(bottom, h[0]);
@@ -2772,7 +2479,7 @@ function wrapSteps(wrap: Wrap, cols: number, rows: number) {
 // A wrapped map's height at a continuous column (periodic: column `cols` is column 0 again) and row, by the same four
 // triangles as heightAt, which share the cell's centre -- the grid has no edge across, so the cell index wraps rather
 // than clamping.
-function heightAtWrap(s: Heightmap, cu: number, cv: number): number {
+function heightAtWrap(s: HeightmapNode, cu: number, cv: number): number {
 	const cy = Math.min(Math.max(cv, 0), s.rows - 1);
 	const cj = Math.min(Math.floor(cy), s.rows - 2);
 	const dv = cy - cj - 0.5;
@@ -2803,8 +2510,8 @@ function heightAtWrap(s: Heightmap, cu: number, cv: number): number {
 // slope bounds the gap, and far above it the neighbourhood's highest point does better still.
 
 // The surface's height at (x, y), clamped into the grid, and the four triangles' corners each cell is made of --
-// shared with sdHeightmap in sdflib.frag, which must agree with it.
-function heightAt(s: Heightmap, x: number, y: number): number {
+// shared with sdHeightmap in sdflib.glsl, which must agree with it.
+function heightAt(s: HeightmapNode, x: number, y: number): number {
 	const cx = Math.min(Math.max(x, 0), s.cols - 1), cy = Math.min(Math.max(y, 0), s.rows - 1);
 	const ci = Math.min(Math.floor(cx), s.cols - 2), cj = Math.min(Math.floor(cy), s.rows - 2);
 	const du = cx - ci - 0.5, dv = cy - cj - 0.5;
@@ -2821,11 +2528,11 @@ function heightAt(s: Heightmap, x: number, y: number): number {
 }
 
 // The height grid's field: OpenSCAD's flat map, or that grid bent round an axis.
-function heightmapDistance(s: Heightmap, p: float3): number {
+function heightmapDistance(s: HeightmapNode, p: float3): number {
 	return s.wrap ? wrappedHeightmapDistance(s, s.wrap, p) : flatHeightmapDistance(s, p);
 }
 
-function flatHeightmapDistance(s: Heightmap, p: float3): number {
+function flatHeightmapDistance(s: HeightmapNode, p: float3): number {
 	const W = s.cols - 1, H = s.rows - 1;
 	// the box it stands in
 	const qx = Math.abs(p.x - W / 2) - W / 2, qy = Math.abs(p.y - H / 2) - H / 2, qz = Math.abs(p.z - (s.bottom + s.top) / 2) - (s.top - s.bottom) / 2;
@@ -2908,7 +2615,7 @@ function meridianCut(p: float3, a: number, b: number, d: number): number {
 // down the other side and the longitude turns with it, as it does going over a globe's pole, so the far side reads
 // the mirrored row through the shifted columns. That fold is smooth only where it lands on a pole -- the two sides
 // meet at the pole row's own mean height, but their slopes differ -- which is the price of tiling a sphere's rows.
-function wrappedHeightmapDistance(s: Heightmap, wrap: Wrap, p: float3): number {
+function wrappedHeightmapDistance(s: HeightmapNode, wrap: Wrap, p: float3): number {
 	const H = s.rows - 1;
 	const sphere = wrap.kind === 'sphere';
 	// the radius the map's surface is at, which is length(p) on a sphere and the distance from the axis on a cylinder
@@ -2993,7 +2700,7 @@ function wrappedHeightmapDistance(s: Heightmap, wrap: Wrap, p: float3): number {
 	if (wrap.part)
 		d = meridianCut(p, 0, (s.cols - 1) * (wrap.sx ?? 1) / wrap.r, d);
 	// a cylinder ends where its rows do: the axis they are laid on is `h` when the bend was given one, and the grid's
-	// own scaled height otherwise, one row of it per row (see the wrap case in evaluate.ts, which sets `row`)
+	// own scaled height otherwise, one row of it per row (see the wrap builder in field.ts, which sets `row`)
 	return sphere ? d : Math.max(d, Math.abs(p.z) - H / 2 * (wrap.row ?? 1));
 }
 
@@ -3006,7 +2713,7 @@ function wrappedHeightmapDistance(s: Heightmap, wrap: Wrap, p: float3): number {
 // units are arbitrary, so a wrap fits it, and one a circumference round or more is fitted to the whole turn instead
 // -- while its y is a length on a cylinder (centred on the axis, which is the body's own height unless the bend was
 // given one, `h`) and the whole pole-to-pole latitude on a sphere, and its z is a length everywhere.
-function warpPoint(s: Warp, p: float3): float3 {
+function warpPoint(s: WarpNode, p: float3): float3 {
 	const sphere = s.kind === 'sphere';
 	const rad = sphere ? Math.hypot(p.x, p.y, p.z) : Math.hypot(p.x, p.y);
 	const rr = Math.max(rad, 1e-9);
@@ -3049,7 +2756,7 @@ function warpPoint(s: Warp, p: float3): float3 {
 // stretch at the point, and it falls along the way to the surface, so the field read up to five times the distance it
 // was meant to bound and the marcher overshot every cliff. A height grid gets its scale exactly on the fused path
 // instead, where the columns and rows carry their own arc; this one stays the honest bound for everything else.
-function warpStretch(s: Warp, p: float3, q: float3, d0: number, g: float3): number {
+function warpStretch(s: WarpNode, p: float3, q: float3, d0: number, g: float3): number {
 	const sphere = s.kind === 'sphere';
 	const rad = sphere ? Math.hypot(p.x, p.y, p.z) : Math.hypot(p.x, p.y);
 	const sin = sphere ? Math.sqrt(Math.max(0, 1 - Math.min(1, (p.z / Math.max(rad, 1e-9)) ** 2))) : 1;
@@ -3083,7 +2790,7 @@ function warpStretch(s: Warp, p: float3, q: float3, d0: number, g: float3): numb
 	return Math.min(1, Math.hypot(x * u.x, y * u.y, u.z));
 }
 
-function warpDistance(s: Warp, p: float3): number {
+function warpDistance(s: WarpNode, p: float3): number {
 	const q = warpPoint(s, p), d0 = evalSdf(s.body, q);
 	// the body's own gradient, a step each way in its own space, to say which way the nearest surface lies
 	const e = Math.max(1e-3, Math.abs(d0) * 1e-2);
@@ -3178,7 +2885,7 @@ function projectExact(s: Sdf, m: float3x4, cut: boolean): Sdf | undefined {
 			return empty;
 		case 'material': {
 			const body = projectExact(s.body, m, cut);
-			return body && (body.k === 'empty' ? empty : {k: 'material', mat: s.mat, body});
+			return body && (body.k === 'empty' ? empty : {...s, body});
 		}
 		case 'union': {
 			const children: Sdf[] = [];
@@ -3214,14 +2921,16 @@ function projectExact(s: Sdf, m: float3x4, cut: boolean): Sdf | undefined {
 		const circle: Sdf = {k: 'circle2', r: r * m.x.len(), n: 0};
 		return c.x === 0 && c.y === 0 ? circle : {k: 'domain', m: float3.translate(float3(c.x, c.y, 0)), scale: 1, body: circle};
 	}
-	// two equal balls' shadow is a stadium
-	if (s.k === 'capsule' && isConformal(m)) {
+	// two balls' shadow is the hull of two discs
+	if ((s.k === 'capsule' || s.k === 'roundCone') && isConformal(m)) {
 		const a = m.mulPos(s.a), b = m.mulPos(s.b), scale = m.x.len();
-		return {k: 'stadium2', a: float2(a.x, a.y), b: float2(b.x, b.y), r: s.r * scale};
+		const [r1, r2] = s.k === 'capsule' ? [s.r, s.r] : [s.r1, s.r2];
+		return {k: 'stadium2', a: float2(a.x, a.y), b: float2(b.x, b.y), r1: r1 * scale, r2: r2 * scale};
 	}
 	const points = convexPoints(s);
-	const hull = points && convexHull2(points.map(p => { const q = m.mulPos(p); return float2(q.x, q.y); }));
-	return hull ? {k: 'polygon2', paths: [hull]} : points ? empty : undefined;
+	const flat = points?.map(p => { const q = m.mulPos(p); return float2(q.x, q.y); });
+	const hull = flat && convexHull(flat);
+	return hull ? {k: 'polygon2', paths: [hull.map(i => flat[i])]} : points ? empty : undefined;
 }
 
 // The least of the field along z at (x, y), over the z the solid spans. The field changes by no more than the distance
@@ -3241,108 +2950,6 @@ function shadowDistance(s: Sdf, x: number, y: number, z0: number, z1: number, to
 	}
 }
 
-// The outline of {f < 0} over the box, by marching squares on a grid of cells of side h, joined into closed loops
-// (for polygon2's even-odd fill), and each thinned to within a quarter cell of itself.
-function traceOutline(f: (x: number, y: number) => number, box: Box2, h: number): float2[][] {
-	const nx = Math.max(1, Math.ceil((box.max.x - box.min.x) / h)), ny = Math.max(1, Math.ceil((box.max.y - box.min.y) / h));
-	const x0 = box.min.x, y0 = box.min.y;
-	const v = new Float64Array((nx + 1) * (ny + 1));
-	for (let j = 0; j <= ny; j++)
-		for (let i = 0; i <= nx; i++)
-			v[j * (nx + 1) + i] = f(x0 + i * h, y0 + j * h);
-	const at = (i: number, j: number) => v[j * (nx + 1) + i];
-
-	// an edge's crossing, keyed by the edge so the two cells either side of it meet at the same point
-	const points = new Map<number, float2>();
-	const crossing = (i: number, j: number, horizontal: boolean): number => {
-		const key = 2 * (j * (nx + 1) + i) + (horizontal ? 0 : 1);
-		if (!points.has(key)) {
-			const a = at(i, j), b = horizontal ? at(i + 1, j) : at(i, j + 1);
-			const t = a === b ? 0.5 : Math.min(1, Math.max(0, a / (a - b)));
-			points.set(key, horizontal ? float2(x0 + (i + t) * h, y0 + j * h) : float2(x0 + i * h, y0 + (j + t) * h));
-		}
-		return key;
-	};
-
-	// each segment runs with the inside on its left, so every crossing starts exactly one and ends exactly one
-	const next = new Map<number, number>();
-	for (let j = 0; j < ny; j++) {
-		for (let i = 0; i < nx; i++) {
-			const bottom = () => crossing(i, j, true), top = () => crossing(i, j + 1, true);
-			const left = () => crossing(i, j, false), right = () => crossing(i + 1, j, false);
-			const inside = [at(i, j) < 0, at(i + 1, j) < 0, at(i + 1, j + 1) < 0, at(i, j + 1) < 0];	// counter-clockwise from bottom left
-			const code = (inside[0] ? 1 : 0) | (inside[1] ? 2 : 0) | (inside[2] ? 4 : 0) | (inside[3] ? 8 : 0);
-			const seg = (a: number, b: number) => next.set(a, b);
-			switch (code) {
-				case 1:  seg(left(), bottom()); break;
-				case 2:  seg(bottom(), right()); break;
-				case 3:  seg(left(), right()); break;
-				case 4:  seg(right(), top()); break;
-				case 6:  seg(bottom(), top()); break;
-				case 7:  seg(left(), top()); break;
-				case 8:  seg(top(), left()); break;
-				case 9:  seg(top(), bottom()); break;
-				case 11: seg(top(), right()); break;
-				case 12: seg(right(), left()); break;
-				case 13: seg(right(), bottom()); break;
-				case 14: seg(bottom(), left()); break;
-				case 5: case 10: {
-					// a saddle: the centre decides whether the two inside corners are joined across it
-					const joined = (at(i, j) + at(i + 1, j) + at(i + 1, j + 1) + at(i, j + 1)) / 4 < 0;
-					if (code === 5) {
-						if (joined) { seg(left(), top()); seg(right(), bottom()); }
-						else		{ seg(left(), bottom()); seg(right(), top()); }
-					} else {
-						if (joined) { seg(bottom(), left()); seg(top(), right()); }
-						else		{ seg(bottom(), right()); seg(top(), left()); }
-					}
-					break;
-				}
-			}
-		}
-	}
-
-	const loops: float2[][] = [];
-	for (const start of next.keys()) {
-		if (!next.has(start))
-			continue;
-		const loop: float2[] = [];
-		for (let k: number | undefined = start; k !== undefined && next.has(k); ) {
-			loop.push(points.get(k)!);
-			const n: number = next.get(k)!;
-			next.delete(k);
-			k = n;
-		}
-		const thin = simplifyLoop(loop, h / 4);
-		if (thin.length >= 3)
-			loops.push(thin);
-	}
-	return loops;
-}
-
-// Douglas-Peucker on a closed loop: split at the point furthest from the first, then thin each half as a polyline
-function simplifyLoop(loop: float2[], tol: number): float2[] {
-	if (loop.length < 4)
-		return loop;
-	let far = 0, best = -1;
-	loop.forEach((p, i) => { const d = Math.hypot(p.x - loop[0].x, p.y - loop[0].y); if (d > best) { best = d; far = i; } });
-	const thin = (pts: float2[]): float2[] => {
-		const a = pts[0], b = pts[pts.length - 1];
-		const ex = b.x - a.x, ey = b.y - a.y, len = Math.hypot(ex, ey);
-		let worst = -1, at = 0;
-		for (let i = 1; i < pts.length - 1; i++) {
-			const d = len > 0
-				? Math.abs(ex * (pts[i].y - a.y) - ey * (pts[i].x - a.x)) / len
-				: Math.hypot(pts[i].x - a.x, pts[i].y - a.y);
-			if (d > worst) { worst = d; at = i; }
-		}
-		if (worst <= tol)
-			return [a];
-		return [...thin(pts.slice(0, at + 1)), ...thin(pts.slice(at))];
-	};
-	return [...thin(loop.slice(0, far + 1)), ...thin([...loop.slice(far), loop[0]])];
-}
-
 // How finely a traced projection is drawn: cells across its larger side.
 const TRACE_CELLS = 200;
 
@@ -3355,7 +2962,7 @@ export function projection(body: Sdf, cut: boolean): {sdf: Sdf, traced?: number}
 			return union(s.children.map(walk));
 		if (s.k === 'material') {
 			const b = walk(s.body);
-			return b.k === 'empty' ? empty : {k: 'material', mat: s.mat, body: b};
+			return b.k === 'empty' ? empty : {...s, body: b};
 		}
 		const exact = projectExact(s, float3x4.identity(), cut);
 		if (exact)
@@ -3383,17 +2990,6 @@ export function projection(body: Sdf, cut: boolean): {sdf: Sdf, traced?: number}
 // the material of a surface, at a point or in the shader
 //-----------------------------------------------------------------------------
 
-// What a surface is made of. rgb and opacity come from color(); everything else from `$` variables, which OpenSCAD
-// ignores, so a file that sets them is still a valid scad file and simply renders without the effect there.
-export interface Material {
-	rgb:		float3;
-	opacity:	number;		// color()'s alpha: how much light it does not let through
-	specular:	number;		// how strong the highlight is; where it falls is the Fresnel term's business
-	roughness:	number;		// how wide the highlight and the reflection are
-	ior:		number;		// the refractive index: 1 is air, which bends nothing
-	metallic:	number;		// 1 puts the colour in the reflection and lets nothing through
-	colorFn?:	ColorFn;	// a colour that is a function of the point, in place of rgb (which is then only what is shown where a pixel has no point to ask)
-}
 
 // The viewer's own material: what geometry no color() and no `$` variable mentions is drawn in. The index of
 // refraction defaults to that of a plastic rather than to 1, because it does two jobs: it bends light through a
@@ -3409,7 +3005,7 @@ export function sameMaterial(a: Material, b: Material): boolean {
 	return Math.abs(a.rgb.x - b.rgb.x) < 1e-9 && Math.abs(a.rgb.y - b.rgb.y) < 1e-9 && Math.abs(a.rgb.z - b.rgb.z) < 1e-9 &&
 		Math.abs(a.opacity - b.opacity) < 1e-9 && Math.abs(a.specular - b.specular) < 1e-9 &&
 		Math.abs(a.roughness - b.roughness) < 1e-9 && Math.abs(a.ior - b.ior) < 1e-9 &&
-		Math.abs(a.metallic - b.metallic) < 1e-9 && a.colorFn === b.colorFn;
+		Math.abs(a.metallic - b.metallic) < 1e-9 && Math.abs((a.translucency ?? 0) - (b.translucency ?? 0)) < 1e-9 && a.colorFn === b.colorFn;
 }
 
 // Every material in the field with the default at index 0, in the order they are met. Both the emitter and the mirror
@@ -3418,9 +3014,9 @@ export function sameMaterial(a: Material, b: Material): boolean {
 function materialWalk(root: Sdf): {ids: Map<Sdf, number>, byMat: Map<Material, number>, palette: Material[]} {
 	const ids = new Map<Sdf, number>(), byMat = new Map<Material, number>(), palette: Material[] = [DEFAULT_MATERIAL];
 	walk(root, (s, process) => {
-		if (s.k=== 'material') {
+		if (s.k === 'material' && s.mat) {
 			// the same material written twice is one entry, so the palette stays as short as it can be
-			let i = palette.findIndex(m => sameMaterial(m, s.mat));
+			let i = palette.findIndex(m => sameMaterial(m, s.mat!));
 			if (i < 0) {
 				palette.push(s.mat);
 				i = palette.length - 1;
@@ -3437,55 +3033,198 @@ export function materials(root: Sdf) {
 	return materialWalk(root).palette;
 }
 
-// The material shown at a point, by the rule the shader uses: the nearest operand wins a union, the operand bounding
-// an intersection does, and cut faces keep the material of what they were cut out of, which is what OpenSCAD shows.
-export function evalMaterial(root: Sdf, p: float3, ids = materialWalk(root).byMat): number {
-	const walk = (s: Sdf, p: float3, mat: number): number => {
+// What the surface at a point belongs to, by the rule the shader uses for its material: the nearest operand wins a union,
+// the operand bounding an intersection does, and cut faces keep what they were cut out of, which is what OpenSCAD shows.
+// `tag` folds each material node met on the way down into what is known so far, starting from `outer`.
+function ownerAt<T>(root: Sdf, p: float3, outer: T, tag: (s: Extract<Sdf, {k: 'material'}>, outer: T) => T): T {
+	const walk = (s: Sdf, p: float3, got: T): T => {
 		switch (s.k) {
 			case 'material':
-				return walk(s.body, p, ids.get(s.mat) ?? mat);
+				return walk(s.body, p, tag(s, got));
 			case 'union': {
-				let best = 1e20, id = mat;
+				let best = 1e20, id = got;
 				for (const c of s.children) {
 					const d = evalSdf(c, p);
 					if (d < best) {
 						best = d;
-						id = walk(c, p, mat);
+						id = walk(c, p, got);
 					}
 				}
 				return id;
 			}
 			case 'intersection': {
-				let best = -1e20, id = mat;
+				let best = -1e20, id = got;
 				for (const c of s.children) {
 					const d = evalSdf(c, p);
 					if (d > best) {
 						best = d;
-						id = walk(c, p, mat);
+						id = walk(c, p, got);
 					}
 				}
 				return id;
 			}
 			case 'difference':
-				// only the base chooses: the faces a cut exposes are the base's own material
-				return walk(s.base, p, mat);
+				// only the base chooses: the faces a cut exposes are the base's own
+				return walk(s.base, p, got);
 			case 'domain':
 				// the body's parts are compared where the point is in the body's frame
-				return walk(s.body, inverseOrIdentity(s.m).mulPos(p), mat);
+				return walk(s.body, inverseOrIdentity(s.m).mulPos(p), got);
 			case 'revolve':
-				return walk(s.body, float3(Math.hypot(p.x, p.y), p.z, 0), mat);
+				return walk(s.body, float3(Math.hypot(p.x, p.y), p.z, 0), got);
 			case 'offset': case 'extrude': case 'displace':
-				return walk(s.body, p, mat);
+				return walk(s.body, p, got);
 			default:
-				return mat;			// a dilate is measured through a helper that carries no colour
+				return got;			// a dilate is measured through a helper that carries no colour
 		}
 	};
-	return walk(root, p, 0);
+	return walk(root, p, outer);
+}
+
+// The material shown at a point, as an index into materials()
+export function evalMaterial(root: Sdf, p: float3, ids = materialWalk(root).byMat): number {
+	return ownerAt(root, p, 0, (s, mat) => s.mat ? ids.get(s.mat) ?? mat : mat);
+}
+
+//-----------------------------------------------------------------------------
+// parts: the calls that drew the model
+//-----------------------------------------------------------------------------
+
+type PartNode = MaterialNode & {part: Part};
+const isPart = (s: Sdf): s is PartNode => s.k === 'material' && !!s.part;
+
+
+// the body inside any parts round it
+export function withoutPart(s: Sdf): Sdf {
+	while (isPart(s))
+		s = s.body;
+	return s;
+}
+
+// The parts the surface at a point is in, outermost first
+export function partsAt(root: Sdf, p: float3): Part[] {
+	type Chain = {part: Part, up: Chain} | undefined;
+	const out: Part[] = [];
+	for (let c = ownerAt<Chain>(root, p, undefined, (s, up) => s.part ? {part: s.part, up} : up); c; c = c.up)
+		out.unshift(c.part);
+	return out;
+}
+
+// The parts the model is made of side by side, which are what is labelled and what names an export's objects: those at the
+// top of the field (through unions, the bases of differences, and colours), or, where that is one part with nothing beside it,
+// the parts it is made of, if there are several. So a file that ends with print_plate() has the parts on the plate, and one
+// that draws body() alone has body, not the helpers it is built from. `within` is the parts they are all inside, and `loose`
+// says whether something that is no part is drawn beside them.
+export function labelledParts(root: Sdf): {parts: PartNode[], within: Set<Sdf>, loose: boolean} {
+	const level = (s: Sdf) => {
+		const parts: PartNode[] = [];
+		let loose = false;
+		const go = (s: Sdf) => {
+			if (isPart(s))
+				parts.push(s);
+			else if (s.k === 'union')
+				s.children.forEach(go);
+			else if (s.k === 'difference')
+				go(s.base);
+			else if (s.k === 'material')
+				go(s.body);
+			else if (s.k !== 'empty')
+				loose = true;
+		};
+		go(s);
+		return {parts, loose};
+	};
+	const within = new Set<Sdf>();
+	let at = level(root);
+	while (at.parts.length === 1 && !at.loose) {
+		const inner = level(at.parts[0].body);
+		if (inner.parts.length < 2)
+			break;
+		within.add(at.parts[0]);
+		at = inner;
+	}
+	return {...at, within};
+}
+
+// One of labelledParts' parts as the model has it -- what is cut from it above kept, and nothing beside it -- or, with none,
+// what is drawn beside them all (empty when nothing is).
+export function partField(root: Sdf, within: Set<Sdf>, part?: PartNode): Sdf {
+	const go = (s: Sdf): Sdf => {
+		if (isPart(s) && !within.has(s))
+			return s === part ? s : empty;
+		switch (s.k) {
+			case 'union':
+				return union(s.children.map(go));
+			case 'difference': {
+				const base = go(s.base);
+				return base.k === 'empty' ? empty : {...s, base};
+			}
+			case 'material': {
+				const body = go(s.body);
+				return body.k === 'empty' ? empty : {...s, body};
+			}
+			case 'empty':
+				return empty;
+			default:
+				return part ? empty : s;
+		}
+	};
+	return go(root);
+}
+
+// A point to hang a part's label from: on top of it seen from above, as near over its middle as the model shows it there
+// (not cut away, nor covered by something standing on it). Undefined when no column tried finds one.
+export function labelAnchor(root: Sdf, part: PartNode): float3 | undefined {
+	const box = bounds3(part.body);
+	if (!box || ![...box.min._values, ...box.max._values].every(Number.isFinite))
+		return undefined;
+	const size = box.max.sub(box.min), mid = box.min.add(size.scale(0.5));
+	const eps = Math.max(1e-4, 1e-3 * size.len());
+	// how many times the part's field may be asked, so a part with nowhere to hang from (all covered) costs an edit little
+	let budget = 8000;
+
+	// columns over the box, nearest its middle first: a coarse grid, then finer ones for a part too thin for it to find (a ring)
+	for (const n of [7, 21, 63]) {
+		const columns: float2[] = [];
+		for (let i = 0; i < n; i++)
+			for (let j = 0; j < n; j++)
+				columns.push(float2(box.min.x + size.x * (i + 0.5) / n, box.min.y + size.y * (j + 0.5) / n));
+		columns.sort((a, b) => Math.hypot(a.x - mid.x, a.y - mid.y) - Math.hypot(b.x - mid.x, b.y - mid.y));
+
+		for (const c of columns) {
+			let z = box.max.z + eps * 10;
+			for (let step = 0; step < 256 && z > box.min.z - eps; step++) {
+				if (--budget < 0)
+					return undefined;
+				const p = float3(c.x, c.y, z);
+				const d = evalSdf(part.body, p);
+				if (d < eps) {
+					// the model's surface too, open to the sky (not a face another part stands on), and shown as this part
+					if (Math.abs(evalSdf(root, p)) < eps * 4 && evalSdf(root, float3(p.x, p.y, p.z + eps * 4)) > eps && partsAt(root, p).includes(part.part))
+						return p;
+					break;
+				}
+				z -= d;
+			}
+		}
+	}
+	return undefined;
 }
 
 //-----------------------------------------------------------------------------
 // emit as glsl
 //-----------------------------------------------------------------------------
+
+// a glsl float literal, always with a decimal point so it is not read as an int
+function f(x: number): string {
+	if (!Number.isFinite(x))
+		return x > 0 ? '1e20' : '-1e20';
+	if (Number.isInteger(x) && Math.abs(x) < 1e15)
+		return `${x}.0`;
+	return String(x);
+}
+
+const v3 = (v: float3) => `vec3(${f(v.x)}, ${f(v.y)}, ${f(v.z)})`;
+const v2 = (v: float2) => `vec2(${f(v.x)}, ${f(v.y)})`;
 
 // The distance from `p` to the box `c` lives in, as glsl, or undefined when it has none (it reaches to infinity). The box
 // is padded a hair so that rounding in the glsl cannot make a point on the surface look outside it.
@@ -3494,7 +3233,7 @@ function boxDistOf(c: Sdf, p: string): string | undefined {
 	if (!b)
 		return undefined;
 	const pad = Math.max(1e-6, 1e-4 * finiteSize(b));
-	return `boxDist(${p}, ${v3(b.min.sub(expand3(pad)))}, ${v3(b.max.add(expand3(pad)))})`;
+	return `boxDist(${p}, ${v3(b.min.sub(float3.broadcast(pad)))}, ${v3(b.max.add(float3.broadcast(pad)))})`;
 }
 
 
@@ -3506,22 +3245,22 @@ function boxDistOf(c: Sdf, p: string): string | undefined {
 // emitted as code: the shader grows with every leaf (a 2000-leaf tree was 26,000 lines and took 14 seconds to
 // compile, and culling it by boxes as a union of 3 or more is made 1.8 MB and minutes), long before culling could save
 // the marcher anything. So it is emitted as data instead: each leaf's transform, parameters, material and box go in a
-// texture, with a bounding-volume hierarchy over the boxes, and one small function in sdflib.frag (sdBatch) walks the
+// texture, with a bounding-volume hierarchy over the boxes, and one small function in sdflib.glsl (sdBatch) walks the
 // hierarchy nearest box first, skipping whatever cannot beat the best found. The shader no longer grows with the
 // number of leaves, and a step costs about log N rather than N.
 //
-// Texels are RGBA32F. A node is two: (box min, left) and (box max, right), where left is a node index, or for a leaf
-// -(leaf index + 1). A leaf is five: three rows of the map into its own space (q = M p + t, distances then scaled), then
+// Texels are RGBA32F. A node is two: (box min, link) and (box max, parent), where the link is the right child (the left is the node after
+// it), or for a leaf -(leaf index + 1). A leaf is five: three rows of the map into its own space (q = M p + t, distances then scaled), then
 // (scale, kind, material, param 0) and (param 1, param 2, param 3, order).
 // Enough leaves, or enough segments among fewer: a text of a dozen glyphs is a union of a dozen leaves, and a hundred
 // unrolled segments each.
 const BATCH_MIN = 16, BATCH_MAX = 65536, BATCH_SEGMENTS = 48;
-const BATCH_KINDS = {sphere: 0, box: 1, cylinder: 2, square2: 3, circle2: 4, path2: 5};
+const BATCH_KINDS = {sphere: 0, box: 1, cylinder: 2, square2: 3, circle2: 4, path2: 5, pathPrism: 6};
 
 interface BatchLeaf {
 	kind:		number;
 	params:		number[];		// four
-	segs?:		number[];		// a path's segments, eight floats each: (start, end) and (control, kind), see batchPath in sdflib.frag
+	segs?:		number[];		// a path's segments, eight floats each: (start, end) and (control, kind), see batchPath in sdflib.glsl
 	m:			float3x4;		// the map from the union's space into the shape's own
 	scale:		number;
 	material:	number;
@@ -3553,7 +3292,13 @@ function batchLeaf(term: Sdf, mat: number, ids: Map<Sdf, number>): Omit<BatchLea
 			break;
 		}
 	}
+	// an outline: its segments, how far it is grown, and the height of the prism it is the section of, if it is
+	const path = (segs: number[], grown = 0, h?: number) => segs.length
+		? {...leaf(h === undefined ? BATCH_KINDS.path2 : BATCH_KINDS.pathPrism, 0, 0, h ?? 0, grown), segs}
+		: undefined;
 	const leaf = (kind: number, ...params: number[]) => ({kind, params: [params[0] ?? 0, params[1] ?? 0, params[2] ?? 0, params[3] ?? 0], m, scale, material: mat});
+	// whether an outline is where and what it is in: neither moved nor coloured on its own
+	const same = (body: Pick<BatchLeaf, 'm' | 'scale' | 'material'>) => body.m === IDENTITY_MAP && body.scale === 1 && body.material === mat;
 	switch (s.k) {
 		case 'sphere':		return leaf(BATCH_KINDS.sphere, s.r);
 		case 'box':			return leaf(BATCH_KINDS.box, s.size.x, s.size.y, s.size.z, s.center ? 1 : 0);
@@ -3566,7 +3311,7 @@ function batchLeaf(term: Sdf, mat: number, ids: Map<Sdf, number>): Omit<BatchLea
 				Line(a: float2, b: float2)					{ segs.push(a.x, a.y, b.x, b.y, 0, 0, 0, 0); },
 				Bezier2(a: float2, c: float2, b: float2)	{ segs.push(a.x, a.y, b.x, b.y, c.x, c.y, 1, 0); }
 			});
-			return segs.length ? {...leaf(BATCH_KINDS.path2), segs} : undefined;
+			return path(segs);
 		}
 		case 'polygon2': {
 			// each edge, the last back to the first, as a straight segment of a path
@@ -3576,7 +3321,19 @@ function batchLeaf(term: Sdf, mat: number, ids: Map<Sdf, number>): Omit<BatchLea
 					const b = path[(i + 1) % path.length];
 					segs.push(a.x, a.y, b.x, b.y, 0, 0, 0, 0);
 				});
-			return segs.length ? {...leaf(BATCH_KINDS.path2), segs} : undefined;
+			return path(segs);
+		}
+		case 'offset': {
+			const body = batchLeaf(s.body, mat, ids);
+			return body?.segs && same(body) ? path(body.segs, body.params[3] + s.r) : undefined;
+		}
+		case 'extrude': {
+			const body = batchLeaf(s.body, mat, ids);
+			if (!body?.segs || !same(body) || body.kind !== BATCH_KINDS.path2)
+				return undefined;
+			if (!s.center)
+				m = composeMaps(float3x4(float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1), float3(0, 0, -s.h / 2)), m);
+			return path(body.segs, body.params[3], s.h);
 		}
 		default:			return undefined;
 	}
@@ -3594,13 +3351,14 @@ function flattenUnion(children: Sdf[], out: Sdf[] = []): Sdf[] {
 }
 
 // A hierarchy over the leaves' boxes, by splitting at the median of the longest axis of their centres -- an axis a
-// 2-D shape has no extent along (its box runs to infinity in z) is never the one split on. Node 0 is the root.
-interface BatchNode { lo: float3, hi: float3, left: number, right: number }
+// 2-D shape has no extent along (its box runs to infinity in z) is never the one split on. Node 0 is the root, and a node's left
+// child is the one after it; its link is its right child, or for a leaf -(leaf index + 1).
+interface BatchNode { lo: float3, hi: float3, link: number, parent: number }
 function buildHierarchy(leaves: BatchLeaf[]): BatchNode[] {
 	const nodes: BatchNode[] = [];
 	const clamp = (v: number) => Math.max(-1e20, Math.min(1e20, v));
 	const centre = (l: BatchLeaf, axis: 'x' | 'y' | 'z') => (l.box.min[axis] + l.box.max[axis]) / 2;
-	const build = (items: number[]): number => {
+	const build = (items: number[], parent: number): number => {
 		const at = nodes.length;
 		nodes.push(undefined as unknown as BatchNode);
 		let lo = float3(Infinity, Infinity, Infinity), hi = float3(-Infinity, -Infinity, -Infinity);
@@ -3609,7 +3367,7 @@ function buildHierarchy(leaves: BatchLeaf[]): BatchNode[] {
 			hi = hi.max(leaves[i].box.max);
 		}
 		if (items.length === 1) {
-			nodes[at] = {lo, hi, left: -(items[0] + 1), right: 0};
+			nodes[at] = {lo, hi, link: -(items[0] + 1), parent};
 			return at;
 		}
 		let axis: 'x' | 'y' | 'z' = 'x', spread = -1;
@@ -3620,11 +3378,11 @@ function buildHierarchy(leaves: BatchLeaf[]): BatchNode[] {
 		}
 		const sorted = [...items].sort((a, b) => (centre(leaves[a], axis) || 0) - (centre(leaves[b], axis) || 0) || a - b);
 		const half = sorted.length >> 1;
-		const left = build(sorted.slice(0, half)), right = build(sorted.slice(half));
-		nodes[at] = {lo, hi, left, right};
+		build(sorted.slice(0, half), at);
+		nodes[at] = {lo, hi, link: build(sorted.slice(half), at), parent};
 		return at;
 	};
-	build(leaves.map((_, i) => i));
+	build(leaves.map((_, i) => i), 0);
 	for (const n of nodes) {
 		n.lo = float3(clamp(n.lo.x), clamp(n.lo.y), clamp(n.lo.z));
 		n.hi = float3(clamp(n.hi.x), clamp(n.hi.y), clamp(n.hi.z));
@@ -3640,7 +3398,7 @@ function emitBatch(e: Emit, leaves: BatchLeaf[], p: string): string {
 	for (const n of nodes) {
 		const pad = Math.max(1e-6, 1e-4 * Math.max(0, ...[n.hi.x - n.lo.x, n.hi.y - n.lo.y, n.hi.z - n.lo.z].filter(d => d < 1e19)));
 		const grow = (v: number, d: number) => Math.abs(v) >= 1e19 ? v : v + d;
-		e.data.push(grow(n.lo.x, -pad), grow(n.lo.y, -pad), grow(n.lo.z, -pad), n.left, grow(n.hi.x, pad), grow(n.hi.y, pad), grow(n.hi.z, pad), n.right);
+		e.data.push(grow(n.lo.x, -pad), grow(n.lo.y, -pad), grow(n.lo.z, -pad), n.link, grow(n.hi.x, pad), grow(n.hi.y, pad), grow(n.hi.z, pad), n.parent);
 	}
 	// a path's segments follow the leaves, and its leaf says where they start and how many there are
 	let segAt = leafBase + leaves.length * 5;
@@ -3651,7 +3409,7 @@ function emitBatch(e: Emit, leaves: BatchLeaf[], p: string): string {
 	});
 	leaves.forEach((l, i) => {
 		const {x, y, z, w} = l.m;
-		const params = l.segs ? [segStart[i], l.segs.length / 8, 0, 0] : l.params;
+		const params = l.segs ? [segStart[i], l.segs.length / 8, l.params[2], l.params[3]] : l.params;
 		e.data.push(
 			x.x, y.x, z.x, w.x,
 			x.y, y.y, z.y, w.y,
@@ -3663,7 +3421,7 @@ function emitBatch(e: Emit, leaves: BatchLeaf[], p: string): string {
 		if (l.segs)
 			e.data.push(...l.segs);
 	const grid = emitGrid(e, leaves);
-	return grid < 0 ? `sdBatch(${p}, ${nodeBase}, ${leafBase})` : `sdBatchGrid(${p}, ${nodeBase}, ${leafBase}, ${grid})`;
+	return `sdBatch(${p}, ${nodeBase}, ${leafBase}, ${grid})`;
 }
 
 // A grid over the plane for a union of 2-D shapes, which the hierarchy cannot serve well when the shapes are long and
@@ -3686,7 +3444,7 @@ function emitGrid(e: Emit, leaves: BatchLeaf[]): number {
 	const lip: number[] = [];
 	for (const l of leaves) {
 		// only shapes of the plane that depend on the plane alone, and sit somewhere
-		if (!l.term || l.kind < BATCH_KINDS.square2 || l.m.z.x !== 0 || l.m.z.y !== 0
+		if (!l.term || l.kind < BATCH_KINDS.square2 || l.kind > BATCH_KINDS.path2 || l.m.z.x !== 0 || l.m.z.y !== 0
 			|| !finite(l.box.min.x) || !finite(l.box.max.x) || !finite(l.box.min.y) || !finite(l.box.max.y))
 			return -1;
 		x0 = Math.min(x0, l.box.min.x); x1 = Math.max(x1, l.box.max.x);
@@ -3760,12 +3518,14 @@ function emitGrid(e: Emit, leaves: BatchLeaf[]): number {
 }
 
 interface Emit {
-	helpers: string[];		// the functions the map body calls
-	body: string[];			// the body of map(), without the return
-	n: number;				// names helpers apart
-	ids: Map<Sdf, number>;	// each color() and the material index it emits
-	data: number[];			// floats for the batch texture (see batchUnion), four to a texel
-	textures: Map<Texture, number>;	// the texel each texture() a function reads starts at
+	helpers:	string[];				// the functions the map body calls
+	body:		string[];				// the body of map(), without the return
+	n:			number;					// names helpers apart
+	ids:		Map<Sdf, number>;		// each color() and the material index it emits
+	palette:	Material[];				// the materials those are
+	plain?:		boolean;				// only the outside is asked for, so a union need not keep its materials apart (see opMedia)
+	data:		number[];				// floats for the batch texture (see batchUnion), four to a texel
+	textures:	Map<Texture, number>;	// the texel each texture() a function reads starts at
 }
 
 // Where a texture's pixels are in the batch texture, put there the first time a function reads it
@@ -3780,15 +3540,6 @@ function texturePlace(e: Emit): TexturePlace {
 		return at;
 	};
 }
-
-// The combinators carry the material of the operand that decided the result, so map() can return both at once. They
-// keep the earlier operand on a tie, which is the rule evalMaterial() uses here.
-const OP_HELPERS = `// each term is (distance, material), so the colour survives the combinators
-vec2 opUnion(vec2 a, vec2 b) { return a.x <= b.x ? a : b; }
-vec2 opIntersect(vec2 a, vec2 b) { return a.x >= b.x ? a : b; }
-vec2 opSubtract(vec2 a, vec2 b) { return -b.x > a.x ? vec2(-b.x, a.y) : a; }
-// how far p is from a box: what a term can be no closer than, which lets a union skip the terms that cannot matter
-float boxDist(vec3 p, vec3 lo, vec3 hi) { return length(max(max(lo - p, p - hi), vec3(0.0))); }`;
 
 // The palette the material indices select from, one function per property so the shader carries its own materials
 // with no uniform. Each is an if-chain rather than an array because the test harness reads these functions too, and a
@@ -3812,19 +3563,87 @@ function materialFunction(palette: Material[], place: TexturePlace): string {
 			lines.push(m.colorFn.glsl(name, place));
 		}
 	});
-	accessor('matColor', 'vec3', m => fns.has(m) ? `${fns.get(m)}(g_hit, g_normal)` : v3(m.rgb));
-	accessor('matOpacity', 'float', m => f(m.opacity));
-	accessor('matSpec', 'float', m => f(m.specular));
-	accessor('matRough', 'float', m => f(m.roughness));
-	accessor('matIor', 'float', m => f(m.ior));
-	accessor('matMetal', 'float', m => f(m.metallic));
+	accessor('matColor',	'vec3', m => fns.has(m) ? `${fns.get(m)}(g_hit, g_normal)` : v3(m.rgb));
+	accessor('matOpacity',	'float', m => f(m.opacity));
+	accessor('matSpec',		'float', m => f(m.specular));
+	accessor('matRough',	'float', m => f(m.roughness));
+	accessor('matIor',		'float', m => f(m.ior));
+	accessor('matMetal',	'float', m => f(m.metallic));
+	// what is lit from behind shows through only where something is translucent: the shader asks how thick it is (a march of its own,
+	// and so a copy of the field) only then
+	if (palette.some(m => m.translucency)) {
+		lines.push('#define TRANSLUCENT');
+		accessor('matTranslucency', 'float', m => f(m.translucency ?? 0));
+	}
 	return lines.join('\n');
+}
+
+// light goes through it (as the shader has it: see throughMedium in sdf.frag)
+const transmits = (m: Material) => m.opacity < 0.99;
+
+// the materials a term is made of inside, by index, `mat` being the one in force outside it
+function materialsIn(s: Sdf, mat: number, ids: Map<Sdf, number>, out = new Set<number>()): Set<number> {
+	switch (s.k) {
+		case 'empty':
+			break;
+		case 'material':
+			materialsIn(s.body, ids.get(s) ?? mat, ids, out);
+			break;
+		case 'union': case 'intersection':
+			s.children.forEach(c => materialsIn(c, mat, ids, out));
+			break;
+		case 'difference':
+			materialsIn(s.base, mat, ids, out);		// what is cut away colours nothing
+			break;
+		case 'domain': case 'warp': case 'offset': case 'extrude': case 'revolve': case 'displace':
+			materialsIn(s.body, mat, ids, out);
+			break;
+		default:
+			out.add(mat);
+	}
+	return out;
+}
+
+// A union's terms by what they are made of, where light goes through some of it and so meets what is inside: each transparent
+// material's together, and each term of several materials by itself, in the order written, an earlier one displacing a later; then the
+// opaque ones, which displace them all (`over` 'all'). `over` 'some' is a term with something opaque in it, which displaces what is before it.
+// Undefined where it makes no difference: nothing is transparent, or everything is the same.
+interface MediaGroup { terms: Sdf[], over?: 'all' | 'some' }
+function mediaGroups(e: Emit, terms: Sdf[], mat: number): MediaGroup[] | undefined {
+	if (!e.palette.some(transmits))
+		return undefined;
+	const opaque: Sdf[] = [], groups = new Map<number | Sdf, MediaGroup>();
+	for (const term of terms) {
+		const mats = [...materialsIn(term, mat, e.ids)], clear = mats.filter(m => transmits(e.palette[m]));
+		if (!clear.length) {
+			opaque.push(term);
+		} else if (mats.length === 1) {
+			const group = groups.get(mats[0]);
+			if (group)
+				group.terms.push(term);
+			else
+				groups.set(mats[0], {terms: [term]});
+		} else {
+			groups.set(term, {terms: [term], over: clear.length < mats.length ? 'some' : undefined});
+		}
+	}
+	const all = [...groups.values()];
+	if (opaque.length)
+		all.push({terms: opaque, over: 'all'});
+	return groups.size && all.length > 1 ? all : undefined;
 }
 
 // The distance to `s` at `p`, as statements writing the variable `v`. A nested term gets its own variable so the
 // combinators read as the operations they are, and a transformed term gets its own point for the frame it is built in.
 function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: string, mat: number) {
 	const line = (text: string) => out.push(indent + text);
+	// what moves its body's surface by the body's distance needs that to be to the outside, not to where a material ends inside
+	if (!e.plain && (s.k === 'dilate' || s.k === 'offset' || s.k === 'warp' || s.k === 'displace')) {
+		e.plain = true;
+		emit(e, out, v, s, p, indent, mat);
+		e.plain = false;
+		return;
+	}
 	switch (s.k) {
 		case 'empty':
 			line(`vec2 ${v} = vec2(1e20, ${f(mat)});`);
@@ -3832,18 +3651,14 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 		case 'sphere':
 			line(`vec2 ${v} = vec2(length(${p}) - ${f(s.r)}, ${f(mat)});`);
 			return;
-		case 'box': {
-			const h = s.size.scale(0.5);
-			const c = s.center ? float3(0, 0, 0) : h;
-			line(`vec3 ${v}_q = abs(${p} - ${v3(c)}) - ${v3(h)};`);
-			line(`vec2 ${v} = vec2(length(max(${v}_q, vec3(0.0))) + min(max(${v}_q.x, max(${v}_q.y, ${v}_q.z)), 0.0), ${f(mat)});`);
+		case 'box':
+			line(`vec2 ${v} = vec2(sdBox(${p}, ${v3(s.size)}, ${s.center}), ${f(mat)});`);
 			return;
-		}
 		case 'cylinder':
-			line(`vec2 ${v} = vec2(max(length(${p}.xy) - ${f(s.r)}, ${s.center ? `abs(${p}.z) - ${f(s.h / 2)}` : `max(-${p}.z, ${p}.z - ${f(s.h)})`}), ${f(mat)});`);
+			line(`vec2 ${v} = vec2(sdCylinder(${p}, ${f(s.r)}, ${f(s.h)}, ${s.center}), ${f(mat)});`);
 			return;
 		case 'ngonPrism':
-			line(`vec2 ${v} = vec2(max(sdNgon(${p}.xy, ${f(s.r)}, ${f(s.n)}), ${s.center ? `abs(${p}.z) - ${f(s.h / 2)}` : `max(-${p}.z, ${p}.z - ${f(s.h)})`}), ${f(mat)});`);
+			line(`vec2 ${v} = vec2(max(sdNgon(${p}.xy, ${f(s.r)}, ${f(s.n)}), sdSlab(${p}.z, ${f(s.h)}, ${s.center})), ${f(mat)});`);
 			return;
 		case 'cone': {
 			const z0 = s.center ? -s.h / 2 : 0, z1 = s.center ? s.h / 2 : s.h;
@@ -3856,6 +3671,9 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			// exactly the rounding: a plane bound lets a face reach out past its own edges, so a polyhedron grown
 			// by a ball would come out sharp-edged and too big. Each face is measured to its own polygon instead,
 			// skipped as soon as its plane is further away than the best found (nothing beyond it can be nearer).
+			// The corners are constants in the code, an edge to a line, each folded in by sdLine2 (sdflib.glsl), as a
+			// batched path's are: a loop over them, from an array or the batch texture, was twice as slow a frame on the
+			// GPU, and inlined at every call it was far slower to compile.
 			const name = `sdPoly${e.n++}`;
 			const lines = [`float ${name}(vec3 p) {`, `\tfloat plane = -1e20, best = 1e20;`];
 			for (let i = 0; i < s.planes.length; i++) {
@@ -3865,19 +3683,19 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 				lines.push(`\t\tfloat perp = dot(p, ${v3(pl.n)}) - ${f(pl.d)};`);
 				lines.push(`\t\tplane = max(plane, perp);`);
 				lines.push(`\t\tfloat a = abs(perp);`);
-				lines.push(`\t\tif (a < best) {`);
 				if (frame) {
+					lines.push(`\t\tif (a < best) {`);
 					lines.push(`\t\t\tvec3 r = p - ${v3(frame.centre)};`);
 					lines.push(`\t\t\tvec2 q = vec2(dot(r, ${v3(frame.u)}), dot(r, ${v3(frame.v)}));`);
-					lines.push(`\t\t\tfloat within = 1e20;`);
-					for (const t of frame.tris)
-						lines.push(`\t\t\twithin = min(within, sdTri2(q, ${v2(t[0])}, ${v2(t[1])}, ${v2(t[2])}));`);
-					lines.push(`\t\t\tfloat region = max(within, 0.0);`);
+					lines.push(`\t\t\tfloat d2 = 1e20, sgn = 1.0;`);
+					const c = frame.verts.map(v2);
+					c.forEach((b, k) => lines.push(`\t\t\tsgn *= sdLine2(q, d2, ${c[(k || c.length) - 1]}, ${b});`));
+					lines.push(`\t\t\tfloat region = sgn < 0.0 ? 0.0 : sqrt(d2);`);
 					lines.push(`\t\t\tbest = min(best, sqrt(perp * perp + region * region));`);
+					lines.push(`\t\t}`);
 				} else {
-					lines.push(`\t\t\tbest = min(best, a);`);
+					lines.push(`\t\tbest = min(best, a);`);
 				}
-				lines.push(`\t\t}`);
 				lines.push(`\t}`);
 			}
 			lines.push(`\treturn plane > 0.0 ? best : -best;`);
@@ -3889,8 +3707,26 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 		case 'union': {
 			line(`vec2 ${v} = vec2(1e20, ${f(mat)});`);
 			let kids: Sdf[] = s.children.filter(c => c.k !== 'empty');
-			// Simple shapes in bulk go out as data (see above), with the other terms left to the code paths below.
 			const flat = flattenUnion(s.children);
+			// Different materials that light goes through some of are kept apart (see opMedia), each asked as a union of its own. One
+			// whose box is further than the nearest surface found cannot be nearer, nor inside what the point is in: so the opaque ones,
+			// which are often much of the model, are asked last.
+			const media = e.plain ? undefined : mediaGroups(e, flat, mat);
+			if (media) {
+				for (const {terms, over} of media) {
+					const group = union(terms), box = boxDistOf(group, p);
+					line(box ? `if (${box} < ${over ? `abs(${v}.x)` : `${v}.x`}) {` : '{');
+					emit(e, out, `${v}_c`, group, p, indent + '\t', mat);
+					line(over === 'all'
+						? `\t${v} = opMedia(${v}_c, ${v});`
+						: over
+						? `\t${v} = opMediaOver(${v}, ${v}_c, matOpacity(${v}.y) < 0.99 && matOpacity(${v}_c.y) >= 0.99);`
+						: `\t${v} = opMedia(${v}, ${v}_c);`);
+					line(`}`);
+				}
+				return;
+			}
+			// Simple shapes in bulk go out as data (see above), with the other terms left to the code paths below.
 			if (flat.length >= 2) {
 				const found: {term: Sdf, leaf: Omit<BatchLeaf, 'box' | 'order'>, box: Box3}[] = [];
 				let segments = 0;
@@ -3910,7 +3746,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			// Enough terms, each costly, and a union asks all of them at every point. But a term can be no closer than
 			// its box, so the ones whose box is further than the best found cannot decide the result and need not be
 			// asked. Which is best is not known until it is found, so the term with the nearest box goes first and the
-			// rest are tested against it. Each term becomes a function so it can be called from either place.
+			// rest are tested against it. Each term becomes a function.
 			if (kids.length >= CULL_MIN) {
 				const fns = kids.map(c => {
 					const name = `sdTerm${e.n++}`;
@@ -3923,25 +3759,21 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 				line(`float ${v}_bm = ${fns.map((_, i) => `${v}_b${i}`).reduce((a, b) => `min(${a}, ${b})`)};`);
 				// the earlier term wins a tie, as opUnion does, so the order the terms are asked in must not change the material
 				line(`float ${v}_w = 1e9;`);
-				const ask = (i: number, name: string) => {
-					line(`\t{`);
-					line(`\t\tvec2 c = ${name}(${p});`);
+				// Two rounds, the nearest and then the rest, in a loop that has each term called from one place: a compiler pastes a
+				// whole copy of a function wherever it is called. A box that holds the point is always asked: inside a term the field
+				// goes negative, and inside a union it is the deepest that counts.
+				line(`for (int round = 0; round < 2; round++) {`);
+				fns.forEach((k, i) => {
+					const b = `${v}_b${i}`;
+					line(`\tif (round == 0 ? ${b} == ${v}_bm : ${b} != ${v}_bm && (${b} <= 0.0 || ${b} < ${v}.x)) {`);
+					line(`\t\tvec2 c = ${k.name}(${p});`);
 					line(`\t\tif (c.x < ${v}.x || (c.x == ${v}.x && ${i}.0 < ${v}_w)) {`);
 					line(`\t\t\t${v} = c;`);
 					line(`\t\t\t${v}_w = ${i}.0;`);
 					line(`\t\t}`);
 					line(`\t}`);
-				};
-				fns.forEach((k, i) => {
-					line(`if (${v}_b${i} == ${v}_bm)`);
-					ask(i, k.name);
 				});
-				// a box that holds the point is always asked: inside a term the field goes negative, and inside a union
-				// it is the deepest that counts
-				fns.forEach((k, i) => {
-					line(`if (${v}_b${i} != ${v}_bm && (${v}_b${i} <= 0.0 || ${v}_b${i} < ${v}.x))`);
-					ask(i, k.name);
-				});
+				line(`}`);
 				return;
 			}
 			for (const c of kids) {
@@ -3952,17 +3784,27 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			}
 			return;
 		}
-		case 'intersection':
+		case 'intersection': {
+			// Each face is its own operand's material, but where light goes through it the inside is all the first operand's: as the
+			// nearest face's, it would change halfway between two faces, where there is nothing.
+			const mats = e.plain ? [] : [...materialsIn(s, mat, e.ids)];
+			const kids = s.children.filter(c => c.k !== 'empty');
+			const inside = mats.length > 1 && mats.some(m => transmits(e.palette[m]));
 			line(`vec2 ${v} = vec2(-1e20, ${f(mat)});`);
-			for (const c of s.children) {
-				if (c.k === 'empty')
-					continue;
+			if (inside)
+				line(`float ${v}_m = ${f(mat)};`);
+			kids.forEach((c, i) => {
 				line(`{`);
 				emit(e, out, `${v}_c`, c, p, indent + '\t', mat);
+				if (inside && !i)
+					line(`\t${v}_m = ${v}_c.y;`);
 				line(`\t${v} = opIntersect(${v}, ${v}_c);`);
 				line(`}`);
-			}
+			});
+			if (inside)
+				line(`if (${v}.x < 0.0) ${v} = vec2(${v}.x, ${v}_m);`);
 			return;
+		}
 		case 'difference':
 			emit(e, out, v, s.base, p, indent, mat);
 			s.cuts.forEach((c, i) => {
@@ -4000,7 +3842,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 		}
 		case 'warp': {
 			// the body is emitted at the flat point the query point stands over, and its distance scaled by the least
-			// the map stretches there (see warpPoint, warpStretch and warpCut in sdflib.frag, which must agree). The
+			// the map stretches there (see warpPoint, warpStretch and warpCut in sdflib.glsl, which must agree). The
 			// way to the body is its own field's gradient, so the body is asked a step each way in its own space too.
 			// The axis a cylinder's rows are fitted to is passed after r, and is nothing at all when there is none.
 			const args = `${v3(s.box.min)}, ${v3(s.box.max)}, ${f(s.r)}, ${s.kind === 'sphere' ? 1 : 0}`;
@@ -4026,13 +3868,9 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 				? `vec2 ${v} = vec2(sdNgon(${p}.xy, ${f(s.r)}, ${f(s.n)}), ${f(mat)});`
 				: `vec2 ${v} = vec2(length(${p}.xy) - ${f(s.r)}, ${f(mat)});`);
 			return;
-		case 'square2': {
-			const h = s.size.scale(0.5);
-			const c = s.center ? float2(0, 0) : h;
-			line(`vec2 ${v}_q = abs(${p}.xy - ${v2(c)}) - ${v2(h)};`);
-			line(`vec2 ${v} = vec2(length(max(${v}_q, vec2(0.0))) + min(max(${v}_q.x, ${v}_q.y), 0.0), ${f(mat)});`);
+		case 'square2':
+			line(`vec2 ${v} = vec2(sdSquare(${p}.xy, ${v2(s.size)}, ${s.center}), ${f(mat)});`);
 			return;
-		}
 		case 'polygon2': {
 			// The distance to the outline, signed by an odd-even crossing count run across every path's edges with one
 			// shared parity (more than one path is holes/islands), unrolled one block per edge. The crossings are
@@ -4055,7 +3893,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 		}
 		case 'curvepath2': {
 			// The same unrolled-one-block-per-segment shape as polygon2, generalised to a mix of lines and quadratic
-			// Beziers -- a curve calls the shared sdBezier2/bezierCrossing2 in sdflib.frag rather than inlining
+			// Beziers -- a curve calls the shared sdBezier2/bezierCrossing2 in sdflib.glsl rather than inlining
 			// Cardano's method per segment, which is what keeps a glyph's helper function small no matter how many
 			// curves it has.
 			const name = `sdShape${e.n++}`;
@@ -4082,7 +3920,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			// the 2-D distance and the z-clamp undershoots past a corner, which only shows up once something
 			// (minkowski(), offset()) reads the field away from the surface itself
 			emit(e, out, `${v}_b`, s.body, p, indent, mat);
-			line(`float ${v}_z = ${s.center ? `abs(${p}.z) - ${f(s.h / 2)}` : `max(-${p}.z, ${p}.z - ${f(s.h)})`};`);
+			line(`float ${v}_z = sdSlab(${p}.z, ${f(s.h)}, ${s.center});`);
 			line(`vec2 ${v} = vec2(min(max(${v}_b.x, ${v}_z), 0.0) + length(max(vec2(${v}_b.x, ${v}_z), 0.0)), ${v}_b.y);`);
 			return;
 		case 'revolve': {
@@ -4147,7 +3985,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			return;
 		case 'heightmap': {
 			// the heights and the tiles go in the batch texture, four floats to a texel (see sdHeightmap and
-			// sdWrappedHeightmap in sdflib.frag)
+			// sdWrappedHeightmap in sdflib.glsl)
 			const pack = (values: ArrayLike<number>) => {
 				const at = e.data.length / 4;
 				for (let i = 0; i < values.length; i++)
@@ -4202,7 +4040,7 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			return;
 		}
 		case 'trimesh': {
-			// the hierarchy and the triangles go in the batch texture as they are laid out (see sdMesh in sdflib.frag)
+			// the hierarchy and the triangles go in the batch texture as they are laid out (see sdMesh in sdflib.glsl)
 			const append = (values: Float32Array) => {
 				const at = e.data.length / 4;
 				for (const x of values)
@@ -4214,17 +4052,20 @@ function emit(e: Emit, out: string[], v: string, s: Sdf, p: string, indent: stri
 			return;
 		}
 		case 'stadium2':
-			line(`vec2 ${v}_pa = ${p}.xy - ${v2(s.a)}, ${v}_ba = ${v2(s.b.sub(s.a))};`);
-			line(`float ${v}_h = clamp(dot(${v}_pa, ${v}_ba) / dot(${v}_ba, ${v}_ba), 0.0, 1.0);`);
-			line(`vec2 ${v} = vec2(length(${v}_pa - ${v}_ba * ${v}_h) - ${f(s.r)}, ${f(mat)});`);
+			line(`vec2 ${v} = vec2(sdRoundCone(vec3(${p}.xy, 0.0), vec3(${v2(s.a)}, 0.0), vec3(${v2(s.b)}, 0.0), ${f(s.r1)}, ${f(s.r2)}), ${f(mat)});`);
 			return;
 	}
 }
 
 // the generated map() body and the functions it calls, to be spliced into the raymarcher
-export function emitGlsl(root: Sdf): {helpers: string[], body: string[], data: Float32Array} {
+export function emitGlsl(field: Sdf): {helpers: string[], body: string[], data: Float32Array} {
+// The field without its parts, which is the field the shader is generated from (emitGlsl strips them): it has no use for
+// them, and they would only stand between it and the shapes it batches.
+	const strip = (s: Sdf, process: (s: Sdf) => Sdf): Sdf => isPart(s) ? strip(s.body, process) : process(s);
+	const root	= walk(field, strip);
+
 	const {ids, palette} = materialWalk(root);
-	const e: Emit = {helpers: [OP_HELPERS], body: [], n: 0, ids, data: [], textures: new Map()};
+	const e: Emit = {helpers: [], body: [], n: 0, ids, palette, data: [], textures: new Map()};
 	e.helpers.push(materialFunction(palette, texturePlace(e)));
 	emit(e, e.body, 'd', root, 'p', '\t', 0);
 	return {helpers: e.helpers, body: e.body, data: new Float32Array(e.data)};

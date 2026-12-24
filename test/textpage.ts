@@ -52,7 +52,7 @@ const {openPage} = require('./pagehost');
 			fs.writeFileSync(process.env.SHOT.replace(/(\.png)?$/, `-${i}.png`), Buffer.from(png.split(',')[1], 'base64'));
 		}
 		const union = ours + theirs - agree;
-		console.log(layer.name.slice(0, 24).padEnd(25), JSON.stringify(spec.text.slice(0, 20)), `drawn ${ours}, in the file ${theirs}, overlap ${union ? (agree / union * 100).toFixed(1) : 100}%`);
+		console.log((layer.name ?? '').slice(0, 24).padEnd(25), JSON.stringify(spec.text.slice(0, 20)), `drawn ${ours}, in the file ${theirs}, overlap ${union ? (agree / union * 100).toFixed(1) : 100}%`);
 	}
 	await view.close();
 })();

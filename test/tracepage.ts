@@ -87,7 +87,8 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	await trace('shapes');
 	{
 		const seen = await busySeen(), percents = seen.filter(t => t.startsWith('on Tracing ')).map(t => parseInt(t.slice(11)));
-		check(seen.includes('on Tracing') && seen.at(-1)!.startsWith('off') && percents.length >= 4 && percents.at(-1) === 100, `tracing is shown as it goes (${percents.join(' ')}), and taken away`);
+		// (how often it is shown is a slice of work at a time, so a quick trace shows few steps)
+		check(seen.includes('on Tracing') && seen.at(-1)!.startsWith('off') && percents.length >= 1 && percents.every((p, i) => p <= 100 && (!i || p >= percents[i - 1])), `tracing is shown as it goes (${percents.join(' ')}), and taken away`);
 	}
 	check(!!svg, `an SVG is sent (${svg.length} characters)`);
 	check(/<svg [^>]*width="160" height="120"/.test(svg), 'it is the size of the picture');
@@ -167,7 +168,18 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	check(/<g fill="none" stroke="#000"/.test(svg) && !/<linearGradient/.test(svg), 'lines alone are strokes, without shapes');
 	check(strokes.length === 2, `a stroke each for the ring and the bar (${strokes.length})`);
 	const ring = strokes.find(s => s.d.endsWith('Z')), bar = strokes.find(s => !s.d.endsWith('Z'));
-	check(!!ring && Math.abs(ring.w - 3) <= 0.5, `the ring is a closed stroke 3 wide (${ring?.w})`);
+	// (as wide as the ink it is traced from, which the ink filter makes of the 3 drawn: its area round the ring over the ring's length)
+	check(await items.run(view.page, 'trace', {output: 'pixels', contrast: 10}), 'the ink made of the pixels');
+	await pause(500);
+	const filtered = await picture();
+	await send({command: 'undo'});
+	await pause(300);
+	let area = 0;
+	for (let y = 0; y < h; y++)
+		for (let x = 0; x < w; x++)
+			area += +(Math.abs(Math.hypot(x + 0.5 - 50, y + 0.5 - 50) - 30) < 6 && filtered[(y * w + x) * 4] < 128);
+	const inkWide = area / (2 * Math.PI * 30);
+	check(!!ring && Math.abs(ring.w - inkWide) <= 0.5, `the ring is a closed stroke as wide as its ink (${ring?.w}, the ink ${inkWide.toFixed(2)})`);
 	check(!!bar && Math.abs(bar.w - 5) <= 1 && /^M[\d.,]+L[\d.,]+$/.test(bar.d), `the bar is one straight stroke 5 wide (${bar?.w} ${bar?.d})`);
 	const drawn = await draw(svg, w, h);
 	let both = 0, either = 0;

@@ -12,7 +12,8 @@
     "jsx": "react-jsx",
     "jsxImportSource": "@isopodlabs/vscode_utils",
     "types": ["node"],
-    "forceConsistentCasingInFileNames": true
+    "forceConsistentCasingInFileNames": true,
+    "preserveSymlinks": true
   },
   "include": ["src/**/*.ts", "src/**/*.tsx"],
   "exclude": ["node_modules", "hidden"],

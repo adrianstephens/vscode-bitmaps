@@ -1,0 +1,27 @@
+{
+	"version": 4,
+	"configurations": [
+		{
+			"name": "xrviewer (Android arm64)",
+			"compilerPath": "/opt/homebrew/share/android-commandlinetools/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/bin/aarch64-linux-android29-clang++",
+			"intelliSenseMode": "linux-clang-arm64",
+			"cppStandard": "gnu++20",
+			"cStandard": "gnu17",
+			"defines": ["ANDROID"],
+			"includePath": [
+				"/opt/homebrew/share/android-commandlinetools/ndk/27.0.12077973/sources/android/native_app_glue",
+				"/Users/adrianstephens/.gradle/caches/transforms-3/b943873ab7de914d745853336a832537/transformed/openxr_loader_for_android-1.1.53/prefab/modules/headers/include",
+				"/Volumes/DevSSD/dev/github/Meta-OpenXR-SDK/OpenXR",
+				"/Volumes/DevSSD/dev/shared",
+				"/Volumes/DevSSD/dev/shared/common",
+				"/Volumes/DevSSD/dev/shared/filetypes",
+				"/Volumes/DevSSD/dev/shared/systems",
+				"/Volumes/DevSSD/dev/shared/platforms/android",
+				"/Volumes/DevSSD/dev/shared/platforms/opengl",
+				"/Volumes/DevSSD/dev/shared/platforms/clang",
+				"${workspaceFolder}/xrviewer/src/android",
+				"${workspaceFolder}/xrviewer/src"
+			]
+		}
+	]
+}

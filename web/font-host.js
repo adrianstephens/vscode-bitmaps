@@ -7,6 +7,9 @@ import {send, download, installHost, openers, shapePoints, takeHandoff, saveCont
 const {FontModel, fontInfo, clean, glyphMarkup, glyphDetail, children} = await import('../out/web/fontmodel.js');
 const status = document.getElementById('web-status');
 
+// where the networks Fill missing characters runs are (as src/models.ts; DeepVecFont's are not there); fetched once and kept by the browser's cache
+const models = 'https://huggingface.co/isopodlabs/font-models/resolve/main';
+
 // the edits made, and those undone
 const done = [], undone = [];
 
@@ -77,8 +80,19 @@ async function command(message) {
 			return glyphDetail(model.fonts[face], message.id, model.svgEditable && face === 0, false);
 		case 'getTable':
 			return children(model.fonts[face], message.path);
+		case 'model': {
+			const r = await fetch(`${models}/${message.name}.onnx`);
+			if (!r.ok)
+				throw new Error(`${message.name}: ${r.status}`);
+			return r.arrayBuffer();
+		}
+		case 'glyphCurves':
+			return Object.fromEntries(message.ids.map(id => [id, {curve: model.fonts[face].getGlyphCurves(id), composite: !!model.fonts[face].getGlyph(id)?.refs?.length}]));
 		case 'editGlyph':
 			try { model.edit(message.id, message.points, message.label, message.continues, message.stems); } catch (error) { refused(error); }
+			break;
+		case 'addCharacters':
+			try { model.addCharacters(message.added, message.label); } catch (error) { refused(error); }
 			break;
 		case 'editZones':
 			try { model.editZones(message.id, message.zones, message.label, message.continues); } catch (error) { refused(error); }

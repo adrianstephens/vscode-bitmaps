@@ -1,6 +1,6 @@
-// The numbers along the floor's axes, checked in the real raymarcher: the atlas the extension bakes from the font's
-// own curves, the shader that reads it (assets/sdf.frag's axisLabels), and the whole thing drawn in headless Chrome
-// exactly as webview/sdf.ts assembles and draws it. Three things matter about the labels, and each is measured:
+// The numbers along the floor's axes, checked in the mesh viewer's floor pass: the atlas the extension bakes from the font's
+// own curves, the shader that reads it (floor.glsl's axisLabels, in assets/meshfloor.frag), and the whole thing drawn in
+// headless Chrome as webview/meshEditor.ts draws the floor. Three things matter about the labels, and each is measured:
 //   * they exist, and only beside the axes: two renders differing only in the label step must agree everywhere
 //     else on screen, and differ in the band next to each axis;
 //   * they are part of the floor rather than laid over the picture: nothing changes where the model stands in front;
@@ -19,7 +19,7 @@ Module._load = function (request, ...rest) { return request === 'vscode' ? anyth
 const { digitAtlas } = require('../out/src/extension.js');
 
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
-const asset = name => fs.readFileSync(path.join(__dirname, '..', 'assets', name), 'utf8');
+const { asset, cameraUniforms, lightUniforms } = require('./pagehost.js');	// (includes expanded, as the extension's readShader does)
 
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };
@@ -65,6 +65,7 @@ function RENDER(input) {
 			const l = gl.getUniformLocation(program, name), v = u[name];
 			if (!l) continue;
 			if (name === 'u_basis') gl.uniformMatrix3fv(l, false, v);
+			else if (Array.isArray(v) && v.length === 16) gl.uniformMatrix4fv(l, false, v);
 			else if (Array.isArray(v)) (v.length === 3 ? gl.uniform3fv : gl.uniform4fv).call(gl, l, v);
 			else if (name === 'u_glyphs') gl.uniform1i(l, v);
 			else gl.uniform1f(l, v);
@@ -123,7 +124,8 @@ function RENDER(input) {
 	const box = bounds3(sdf);
 	const g = emitGlsl(sdf);
 	const code = [...g.helpers, 'vec2 map(vec3 p) {', ...g.body, '\treturn d;', '}'].join('\n');
-	const frag = asset('sdf.frag').replace('//@floor', asset('floor.frag')).replace('//@lib', asset('sdflib.frag')).replace('//@sdf', code);
+	void code;
+	const frag = asset('meshfloor.frag');
 
 	const width = 800, height = 600, fovy = 1 / Math.tan(Math.PI / 6), tilt = 52 * Math.PI / 180;
 	const s = Math.sin(tilt), c = Math.cos(tilt);
@@ -135,7 +137,9 @@ function RENDER(input) {
 		u_center: center, u_half: half,
 		u_origin: center.map((v, i) => v + back[i] * distance),
 		u_basis: [1, 0, 0,  0, c, s,  ...back],
-		u_fovy: fovy, u_aspect: width / height,
+		...cameraUniforms({origin: center.map((v, i) => v + back[i] * distance), basis: [1, 0, 0,  0, c, s,  ...back], fovy, aspect: width / height}),
+		u_near: 0, u_band: 0.1,
+		...lightUniforms(),
 		u_glyphs: 0,
 		u_glyphCell: [atlas.cellX0, atlas.cellY0, atlas.cellWEm, atlas.cellHEm],
 		u_glyphInfo: [atlas.pitch, atlas.spread, atlas.chars.length, atlas.capHeight],
@@ -188,17 +192,17 @@ function RENDER(input) {
 			}
 		}
 		// While the view moves the page is drawn at half size. The numbers must not grow with the pixels: the same scene
-		// (close in, where a comfortable size on screen is what limits them rather than the grid squares they sit in)
-		// drawn at half the width and height should put about a quarter of the pixels on numbers, not the same number
-		// of them (which is what numbers twice the size on screen come to)
+		// drawn at half the width and height should carry about a quarter of the ink, not the same amount (which is what
+		// numbers twice the size on screen come to). Ink, not pixels touched: the numbers here are a few pixels thick, and
+		// at half size their antialiased edges spread one ink over proportionally more pixels.
 		{
 			const full = await page.evaluate(RENDER, {vert: asset('sdf.vert'), frag, atlas: atlasSent, width, height, uniforms: uniformsAt(15), frames: 1});
 			const halfW = width / 2, halfH = height / 2;
 			const half = await page.evaluate(RENDER, {vert: asset('sdf.vert'), frag, atlas: atlasSent, width: halfW, height: halfH, uniforms: uniformsAt(15, 0.5), frames: 1});
-			const count = (r, n) => { let c = 0; for (let i = 0; i < n; i++) if (Math.abs(r.labelled[i * 4] - r.plain[i * 4]) + Math.abs(r.labelled[i * 4 + 1] - r.plain[i * 4 + 1]) + Math.abs(r.labelled[i * 4 + 2] - r.plain[i * 4 + 2]) > 6) c++; return c; };
-			const fullCount = count(full, width * height), halfCount = count(half, halfW * halfH);
-			const ratio = halfCount * 4 / fullCount;
-			console.log(`half-size drawing: ${halfCount} pixels carry numbers against ${fullCount} at full size (scaled to the same area: x${ratio.toFixed(2)})`);
+			const ink = (r, n) => { let c = 0; for (let i = 0; i < n * 4; i += 4) c += Math.abs(r.labelled[i] - r.plain[i]) + Math.abs(r.labelled[i + 1] - r.plain[i + 1]) + Math.abs(r.labelled[i + 2] - r.plain[i + 2]); return c; };
+			const fullInk = ink(full, width * height), halfInk = ink(half, halfW * halfH);
+			const ratio = halfInk * 4 / fullInk;
+			console.log(`half-size drawing: the numbers' ink is x${ratio.toFixed(2)} that at full size, scaled to the same area`);
 			check(ratio > 0.7 && ratio < 1.5, `the numbers are ${ratio.toFixed(2)}x the area at half size; they should cover the same part of the picture (about 4x would be twice the size)`);
 		}
 		console.log(`pixels carrying numbers: ${Object.entries(counts).map(([d, n]) => `${n} at distance ${d}`).join(', ')}`);

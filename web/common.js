@@ -1,5 +1,6 @@
 // What the web pages of the editors share: the stand-in for the extension's messaging, downloads, opening files and reading shapes.
 import {installSettings, settingsItem} from './settings.js';
+import {progress, isAbort} from '@isopodlabs/utilities/progress';
 
 // a path or basic shape as the points the SVG editor takes, left open where a contour's last point is ON_END (the pages have no SVG parser)
 export async function shapePoints(name, attributes) {
@@ -69,6 +70,17 @@ export function saveControls(save) {
 }
 const saveIcon = '<path d="M2.500 2.500h9l2 2v9h-11zM5 2.500v3.500h5v-3.500M5 13.500v-4h6v4"/>';
 const saveAsIcon = '<path d="M8 2v8M4.500 6.500L8 10l3.500-3.500M2.500 13.500h11"/>';
+
+// (a shader with each #include "file" replaced by the file's, as the extension's readShader does)
+export const shaderText = async name => {
+	const r = await fetch(`../assets/${name}`);
+	if (!r.ok)
+		throw new Error(`${name}: ${r.status}`);
+	const source = (await r.text()).replace(/^[ \t]*#extension\s+GL_GOOGLE_include_directive\b.*$/gm, ''), files = new Map();	// (that line is only for shader-validator)
+	for (const [, file] of source.matchAll(/^[ \t]*#include\s+"([^"]+)"/gm))
+		files.set(file, await shaderText(file));
+	return source.replace(/^[ \t]*#include\s+"([^"]+)"/gm, (_, file) => files.get(file));
+};
 
 export const send = message => window.postMessage(message, '*');
 
@@ -192,11 +204,12 @@ export function openers(prompt, button, accept, open, accepts = () => true) {
 }
 
 // What acquireVsCodeApi gives the page, with `command` for the extension's side of the conversation: it is given each message the
-// page posts, and what it returns (or throws) answers a request. The page's `RPC` expects the answer as {resultId, result}.
+// page posts, and what it returns (or throws) answers a request, as the extension's webview.ts does: {resultId, result} or {resultId,
+// error}, with a Progress for the request that reports {progressId, fraction, stage} and throws once the page sends {cancel}.
 export function installHost(command) {
 	installSettings();
 	settingsMenu();
-	const cancelled = new Set();		// requests the page has given up on
+	const running = new Map();		// the page's requests being worked on, by id, each with its AbortController
 	window.acquireVsCodeApi = () => ({
 		postMessage: async message => {
 			if ('resultId' in message) {				// the page answering a request of ours
@@ -205,18 +218,31 @@ export function installHost(command) {
 				return;
 			}
 			if ('cancel' in message) {
-				cancelled.add(message.cancel);
+				running.get(message.cancel)?.abort();
 				return;
 			}
+			const id = message.requestId;
+			if (id === undefined) {
+				try {
+					await command(message);
+				} catch (error) {
+					console.error(error);
+				}
+				return;
+			}
+			const controller = new AbortController();
+			running.set(id, controller);
 			try {
-				const id = message.requestId;
-				const result = await command(message, () => cancelled.has(id));
-				if (id !== undefined && !cancelled.delete(id))
+				const result = await command(message, progress({signal: controller.signal, report: (fraction, stage) => send({progressId: id, fraction, stage})}));
+				if (!controller.signal.aborted)
 					send({resultId: id, result});
 			} catch (error) {
-				console.error(error);
-				if ('requestId' in message)
-					send({resultId: message.requestId, result: undefined});
+				if (!isAbort(error))
+					console.error(error);
+				if (!controller.signal.aborted)
+					send({resultId: id, error: {name: error?.name ?? 'Error', message: error?.message ?? String(error)}});
+			} finally {
+				running.delete(id);
 			}
 		},
 		getState: () => undefined,

@@ -12,6 +12,19 @@
 			"request": "launch",
 			"url": "http://localhost:8000/",
 			"webRoot": "${workspaceFolder}",
+			// the pages load the linked packages by their node_modules URLs: map those to where the packages are, so breakpoints
+			// and stack frames use the same files the editor opens (not a second copy of each through the symlink)
+			"pathMapping": {
+				"/node_modules/@isopodlabs/binary/": "${workspaceFolder}/../../packages/binary/",
+				"/node_modules/@isopodlabs/binary_bitmaps/": "${workspaceFolder}/../../packages/binary_bitmaps/",
+				"/node_modules/@isopodlabs/binary_fonts/": "${workspaceFolder}/../../packages/binary_fonts/",
+				"/node_modules/@isopodlabs/binary_ml/": "${workspaceFolder}/../../packages/binary_ml/",
+				"/node_modules/@isopodlabs/maths/": "${workspaceFolder}/../../packages/maths/",
+				"/node_modules/@isopodlabs/planar/": "${workspaceFolder}/../../packages/planar/",
+				"/node_modules/@isopodlabs/utilities/": "${workspaceFolder}/../../packages/utilities/",
+				"/node_modules/@isopodlabs/vscode_utils/": "${workspaceFolder}/../../packages/vscode-utils/",
+				"/node_modules/@isopodlabs/xml/": "${workspaceFolder}/../../packages/xml/"
+			},
 			"preLaunchTask": "web: start"
 		},
 		{
@@ -20,6 +33,19 @@
 			"request": "launch",
 			"url": "http://localhost:8000/web/scad.html",
 			"webRoot": "${workspaceFolder}",
+			// the pages load the linked packages by their node_modules URLs: map those to where the packages are, so breakpoints
+			// and stack frames use the same files the editor opens (not a second copy of each through the symlink)
+			"pathMapping": {
+				"/node_modules/@isopodlabs/binary/": "${workspaceFolder}/../../packages/binary/",
+				"/node_modules/@isopodlabs/binary_bitmaps/": "${workspaceFolder}/../../packages/binary_bitmaps/",
+				"/node_modules/@isopodlabs/binary_fonts/": "${workspaceFolder}/../../packages/binary_fonts/",
+				"/node_modules/@isopodlabs/binary_ml/": "${workspaceFolder}/../../packages/binary_ml/",
+				"/node_modules/@isopodlabs/maths/": "${workspaceFolder}/../../packages/maths/",
+				"/node_modules/@isopodlabs/planar/": "${workspaceFolder}/../../packages/planar/",
+				"/node_modules/@isopodlabs/utilities/": "${workspaceFolder}/../../packages/utilities/",
+				"/node_modules/@isopodlabs/vscode_utils/": "${workspaceFolder}/../../packages/vscode-utils/",
+				"/node_modules/@isopodlabs/xml/": "${workspaceFolder}/../../packages/xml/"
+			},
 			"preLaunchTask": "web: start"
 		},
 		{
@@ -28,6 +54,19 @@
 			"request": "launch",
 			"url": "http://localhost:8000/web/svg.html",
 			"webRoot": "${workspaceFolder}",
+			// the pages load the linked packages by their node_modules URLs: map those to where the packages are, so breakpoints
+			// and stack frames use the same files the editor opens (not a second copy of each through the symlink)
+			"pathMapping": {
+				"/node_modules/@isopodlabs/binary/": "${workspaceFolder}/../../packages/binary/",
+				"/node_modules/@isopodlabs/binary_bitmaps/": "${workspaceFolder}/../../packages/binary_bitmaps/",
+				"/node_modules/@isopodlabs/binary_fonts/": "${workspaceFolder}/../../packages/binary_fonts/",
+				"/node_modules/@isopodlabs/binary_ml/": "${workspaceFolder}/../../packages/binary_ml/",
+				"/node_modules/@isopodlabs/maths/": "${workspaceFolder}/../../packages/maths/",
+				"/node_modules/@isopodlabs/planar/": "${workspaceFolder}/../../packages/planar/",
+				"/node_modules/@isopodlabs/utilities/": "${workspaceFolder}/../../packages/utilities/",
+				"/node_modules/@isopodlabs/vscode_utils/": "${workspaceFolder}/../../packages/vscode-utils/",
+				"/node_modules/@isopodlabs/xml/": "${workspaceFolder}/../../packages/xml/"
+			},
 			"preLaunchTask": "web: start"
 		},
 		{
@@ -35,9 +74,30 @@
 			"type": "extensionHost",
 			"request": "launch",
 			"runtimeExecutable": "${execPath}",
+			// the linked packages load from where they are (../../packages), so that each is loaded once, not once for every link to it;
+			// the same packages again through their node_modules links, one by one (js-debug's search does not go into a symlinked
+			// folder, so a * in place of the name finds nothing): a breakpoint set in a package file opened from the Explorer binds
 			"outFiles": [
 				"${workspaceFolder}/out/src/**/*.js",
-				"${workspaceFolder}/node_modules/@isopodlabs/*/dist/**/*.js"
+				"${workspaceFolder}/../../packages/*/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_archives/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_bitmaps/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_fonts/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_meshes/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_ml/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/dwg/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/maths/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/planar/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/tison/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/utilities/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/vscode_utils/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/xml/dist/**/*.js"
+			],
+			"resolveSourceMapLocations": [
+				"${workspaceFolder}/**",
+				"${workspaceFolder}/../../packages/**",
+				"!**/node_modules/!(@isopodlabs)/**"
 			],
 			"trace": true,
 			"sourceMaps": true,
@@ -58,7 +118,7 @@
 					//"--remote=ssh-remote+ubuntu-adrian",
 					//"/mnt/e/Github/xdg-desktop-portal/xdg-desktop-portal-gnome"
 					//"/Volumes/DevSSD/dev/SkyNetLights/firmware"
-					//"/Volumes/DevSSD/dev/shared"
+					"/Volumes/DevSSD/dev/shared"
 				],
 			},
 			"linux": {
@@ -68,9 +128,6 @@
 					"/mnt/e/Github/xdg-desktop-portal/xdg-desktop-portal-gnome"
 					//"/mnt/d/dev/shared"
 				],
-			},
-			"env": {
-				"NODE_PRESERVE_SYMLINKS": "1"
 			},
 			//"resolveSourceMapLocations": [],
 			//	"${workspaceFolder}/**",
@@ -123,14 +180,29 @@
 				"<node_internals>/**",
 				"**/bootstrap-fork.js"
 			],
+			// the same packages again through their node_modules links, one by one (js-debug's search does not go into a symlinked
+			// folder, so a * in place of the name finds nothing): a breakpoint set in a package file opened from the Explorer binds
 			"outFiles": [
 				"${workspaceFolder}/out/src/**/*.js",
-				"${workspaceFolder}/node_modules/@isopodlabs/*/dist/**/*.js"
+				"${workspaceFolder}/../../packages/*/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_archives/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_bitmaps/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_fonts/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_meshes/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_ml/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/dwg/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/maths/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/planar/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/tison/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/utilities/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/vscode_utils/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/xml/dist/**/*.js"
 			],
 			"resolveSourceMapLocations": [
 				"${workspaceFolder}/**",
-				"${workspaceFolder}/node_modules/@isopodlabs/**",
-				"/Volumes/DevSSD/dev/packages/**"
+				"${workspaceFolder}/../../packages/**",
+				"!**/node_modules/!(@isopodlabs)/**"
 			],
 		},
 		{
@@ -145,13 +217,39 @@
 			],
 			"outFiles": [
 				"${workspaceFolder}/out/**/*.js",
-				"${workspaceFolder}/node_modules/@isopodlabs/*/dist/**/*.js"
+				"${workspaceFolder}/node_modules/@isopodlabs/binary/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_archives/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_bitmaps/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_fonts/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_meshes/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/binary_ml/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/dwg/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/maths/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/planar/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/tison/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/utilities/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/vscode_utils/dist/**/*.js",
+				"${workspaceFolder}/node_modules/@isopodlabs/xml/dist/**/*.js"
 			],
 			"resolveSourceMapLocations": [
 				"${workspaceFolder}/**",
 				"${workspaceFolder}/node_modules/@isopodlabs/**",
 				"/Volumes/DevSSD/dev/packages/**"
 			],
+		},
+		{
+			"name": "Quest XrViewer",
+			"type": "android-debug",
+			"request": "launch",
+			"target": "select",
+			"mode": "native",
+			"packageName": "com.isopodlabs.xrviewer",
+			"launchActivity": "android.app.NativeActivity",
+			"native": {
+				"symbolSearchPaths": ["${workspaceFolder}/xrviewer/build"],
+				"sourceMap": {".": "${workspaceFolder}"}
+			},
+			"preLaunchTask": "xrviewer deploy"
 		}
 	]
 }

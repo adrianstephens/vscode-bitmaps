@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as bitmap from '@isopodlabs/binary_bitmaps';
 const {openPage, pause} = require('./pagehost');
 const {menu, strips} = require('./cascadehost');
+import { runs, drawn, RULER } from './guideink';
 
 // Shape layers edited in place (shapeedit.ts over LayeredMode), in headless Chrome (npx tsc -b first, then
 // TS_NODE_TRANSPILE_ONLY=1 node -r <ts-node>/register test/shapepage.ts [file.psd], default ~/gradshape.psd): with a shape
@@ -135,7 +136,7 @@ const W = 700, H = 500;
 
 	// the grid can be shown over the picture
 	// (which is the grid and guides' overlay's, under the shape editor, as it is for any layer)
-	const gridPath = () => page.$eval('#guides', (svg: Element) => svg.querySelectorAll('.insp-minor, .insp-major').length);
+	const gridPath = () => drawn(page, '#guides');
 	const gridBefore = await gridPath();
 	await menu(page, at.x, at.y, ['view', 'grid']);
 	await pause(300);
@@ -144,10 +145,7 @@ const W = 700, H = 500;
 	await page.keyboard.press('Escape');
 	await pause(200);
 	// a right click on the grid's top strip (the overlay's first strip) is the guides' menu, over the shape editor
-	const stripY = await page.$eval('#guides', (svg: Element) => {
-		const r = svg.querySelector('.insp-ruler')?.getBoundingClientRect();
-		return r ? r.top + 4 : -1;
-	});
+	const stripY = ((await runs(page, '#guides', {x: W / 2}, RULER))[0]?.[0] ?? -5) + 4;
 	const stripIds = (await strips(page, W / 2, stripY, []))[0] ?? [];
 	await page.keyboard.press('Escape');
 	await pause(200);
@@ -214,12 +212,12 @@ const W = 700, H = 500;
 		await page.keyboard.press('Escape');
 		check(tools.includes('paint') && tools.includes('select'), `and the menu is the paint tools' (${tools.join(' ')})`);
 		// the grid turned on in the shape editor is on over the picture here too, and goes with this menu's toggle
-		const inked = () => page.$eval('#guides', (svg: Element) => svg.childElementCount);
+		const inked = () => drawn(page, '#guides');
 		await pause(300);
 		const views = (await strips(page, W / 2, H / 2, ['view'])).at(-1) ?? [];
 		await page.keyboard.press('Escape');
 		await pause(200);
-		check(views.includes('grid') && await inked() > 0, `the grid is shown with the paint tools, its toggle in View (${await inked()} elements; ${views.join(' ')})`);
+		check(views.includes('grid') && await inked() > 0, `the grid is shown with the paint tools, its toggle in View (${await inked()} pixels; ${views.join(' ')})`);
 		await menu(page, W / 2, H / 2, ['view', 'grid']);
 		await page.keyboard.press('Escape');		// (a toggle leaves the menu open)
 		await pause(300);

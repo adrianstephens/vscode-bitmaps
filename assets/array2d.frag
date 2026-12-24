@@ -1,7 +1,12 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
 precision highp sampler2DArray;
+
+#include "colour.glsl"
+
 uniform sampler2DArray	u_texture;
+
 uniform vec3			u_size;		// x=width, y=height, z=layers
 uniform int				u_columns;	// the layers are laid out this many across
 uniform float			u_gap;		// with this much space between them (in texels)
@@ -9,36 +14,11 @@ uniform vec2			u_viewport;
 uniform float			u_scale;
 uniform vec2			u_offset;
 uniform int				u_layer;	// the one drawn on, which is outlined
+
 out vec4				fragColor;
 
-vec4 background(vec2 frag) {
-	ivec2 grid	= ivec2(floor(frag / 64.0));
-	int checker = (grid.x + grid.y) & 1;
-	return checker == 0
-		? vec4(0.24, 0.24, 0.24, 1.0)
-		: vec4(0.12, 0.12, 0.12, 1.0);
-}
-
-// behind a slice: tinted, so its extent shows where it is transparent
-vec4 tint(vec4 back) {
-	return vec4(mix(back.rgb, vec3(0.32, 0.42, 0.58), 0.35), 1.0);
-}
-
-vec4 blend(vec4 a, vec4 b) {
-	return a * (1.0 - b.a) + b;
-}
-
-float oblate(vec2 uv, float p) {
-	vec2 dist = pow(fract(uv) - 0.5, vec2(p));
-	return pow(dist.x + dist.y, 1.0 / p);
-}
-
-float disc(float dist, float radius, float edge) {
-	return smoothstep(radius + edge, radius - edge, dist);
-}
-
 vec4 sampleTex(vec2 uv, int layer) {
-	return texture(u_texture, vec3((floor(uv) + 0.5) / u_size.xy, float(layer)));
+	return picture(texture(u_texture, vec3((floor(uv) + 0.5) / u_size.xy, float(layer))));
 }
 
 void main() {

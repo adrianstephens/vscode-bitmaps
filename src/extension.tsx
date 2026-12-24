@@ -6,15 +6,35 @@ import * as os from 'os';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import { JSX, CSP, CSPdefault, ImportMap, Nonce } from '@isopodlabs/vscode_utils/jsx-runtime';
 import { SCHEME, embedded } from './embedded';
-import type { GlyphAtlas } from '../webview/sdfViewer';
-import { findFont, addFontSource, makeFileFonts, fontFilesIn, fontsChanged, setFontStore } from './fonts';
+import type { GlyphAtlas } from '../webview/meshEditor';
+import { findFont, addFontSource, allFonts, makeFileFonts, fontFilesIn, fontsChanged, setFontStore } from './fonts';
 import { bakeCharacters, DIGITS } from './glyphatlas';
-import { FileReader } from './filereader';
+import { FileReader, type UnsavedEdit } from './filereader';
 import { setModelStorage } from './models';
 import { load, Font } from '@isopodlabs/binary_fonts';
 
-// What `use`/`include`/surface()/import() read through, without blocking the extension host (see FileReader)
-export const files = new FileReader(() => vscode.workspace.getConfiguration('scad').get<string[]>('libraryPath') ?? []);
+// Files being edited in this extension's own editors (an image in the bitmap editor), unsaved: each editor adds a source giving a file's
+// unsaved edit, if it has one, and says when one changes (an edit, undo or redo, or the edit saved, reverted or closed), by its path
+export const editedFiles = {
+	sources:	new Set<(full: string) => UnsavedEdit | undefined>(),
+	changed:	new vscode.EventEmitter<string>(),
+};
+
+// What `use`/`include`/surface()/import()/texture() read through, without blocking the extension host (see FileReader); a file open in
+// an editor with unsaved changes (a text editor, or one of editedFiles) is read as the editor has it
+export const files = new FileReader(
+	() => vscode.workspace.getConfiguration('scad').get<string[]>('libraryPath') ?? [],
+	full => {
+		const doc = vscode.workspace.textDocuments.find(d => d.isDirty && d.uri.scheme === 'file' && d.uri.fsPath === full);
+		if (doc)
+			return {version: doc.version, bytes: () => new TextEncoder().encode(doc.getText())};
+		for (const source of editedFiles.sources) {
+			const edit = source(full);
+			if (edit)
+				return edit;
+		}
+	},
+);
 
 const cascadeUsers = new Set<vscode.WebviewPanel>();
 export function cascadeOptions(webviewPanel: vscode.WebviewPanel) {
@@ -58,18 +78,21 @@ function commonFont(): Font | undefined {
 	}
 }
 
-let atlas: GlyphAtlas | null | undefined;
-export function digitAtlas(): GlyphAtlas | undefined {
+const atlases = new Map<string, GlyphAtlas | null>();
+function characterAtlas(chars: string): GlyphAtlas | undefined {
+	let atlas = atlases.get(chars);
 	if (atlas === undefined) {
 		try {
 			const font		= commonFont() ?? findFont('Arial', undefined, files, () => {});
-			atlas = (font ? bakeCharacters(font, DIGITS) : undefined) ?? null;
+			atlas = (font ? bakeCharacters(font, chars) : undefined) ?? null;
 		} catch {
 			atlas = null;
 		}
+		atlases.set(chars, atlas);
 	}
 	return atlas ?? undefined;
 }
+export const digitAtlas = () => characterAtlas(DIGITS);
 
 
 // what the fit command needs of the viewer it applies to: every viewer has it
@@ -112,6 +135,24 @@ export function openWith(uri: vscode.Uri, viewType: string, options?: vscode.Tex
 
 // The shared styles, an import map for the utilities, the body and the script which runs it. (packaging/package.js reads the import
 // map from here, to follow the pages' imports.)
+/** The pages' import map: where each package module they import is, by `assets.uri` (the extension's own, or the headset page's,
+ *  see headset.ts). packaging/package.js reads the packages the pages reach from these lines. */
+export const pageImports = <T,>(assets: {uri(rel: string): T}) => ({
+	"@isopodlabs/vscode_utils/webview/": assets.uri('node_modules/@isopodlabs/vscode_utils/dist/webview/'),
+	"@isopodlabs/maths/vector": assets.uri('node_modules/@isopodlabs/maths/esm/vector.js'),
+	"@isopodlabs/maths/quaternion": assets.uri('node_modules/@isopodlabs/maths/esm/quaternion.js'),
+	"@isopodlabs/maths/geometry": assets.uri('node_modules/@isopodlabs/maths/esm/geometry.js'),
+	"@isopodlabs/maths/linear": assets.uri('node_modules/@isopodlabs/maths/esm/linear.js'),
+	"@isopodlabs/maths/polynomial": assets.uri('node_modules/@isopodlabs/maths/esm/polynomial.js'),
+	"@isopodlabs/maths/real": assets.uri('node_modules/@isopodlabs/maths/esm/real.js'),
+	"@isopodlabs/planar": assets.uri('node_modules/@isopodlabs/planar/esm/index.js'),
+	"@isopodlabs/binary": assets.uri('node_modules/@isopodlabs/binary/esm/index.js'),
+	"@isopodlabs/utilities/progress": assets.uri('node_modules/@isopodlabs/utilities/esm/progress.js'),
+	"@isopodlabs/binary_ml/browser": assets.uri('node_modules/@isopodlabs/binary_ml/esm/browser.js'),
+	"@isopodlabs/xml": assets.uri('node_modules/@isopodlabs/xml/esm/xml.js'),
+	"@isopodlabs/binary_fonts": assets.uri('node_modules/@isopodlabs/binary_fonts/esm/browser.js'),
+});
+
 export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, uri: (name: string) => vscode.Uri, script: string, title: string, body: JSX.Element[], bodyClass?: string, stylesheets: string[] = []) {
 	const nonce = Nonce();
 	const opts	= cascadeOptions(webviewPanel);
@@ -127,19 +168,7 @@ export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.A
 					script={nonce}
 					img={[CSPdefault(assets.root), CSP.self, vscode.Uri.parse('data:')]}
 				/>
-				<ImportMap nonce={nonce} webview={webviewPanel.webview} map={{
-					"@isopodlabs/vscode_utils/webview/": assets.uri('node_modules/@isopodlabs/vscode_utils/dist/webview/'),
-					"@isopodlabs/maths/vector": assets.uri('node_modules/@isopodlabs/maths/esm/vector.js'),
-					"@isopodlabs/maths/quaternion": assets.uri('node_modules/@isopodlabs/maths/esm/quaternion.js'),
-					"@isopodlabs/maths/geometry": assets.uri('node_modules/@isopodlabs/maths/esm/geometry.js'),
-					"@isopodlabs/maths/linear": assets.uri('node_modules/@isopodlabs/maths/esm/linear.js'),
-					"@isopodlabs/planar": assets.uri('node_modules/@isopodlabs/planar/esm/index.js'),
-					"@isopodlabs/binary": assets.uri('node_modules/@isopodlabs/binary/esm/index.js'),
-					"@isopodlabs/utilities/progress": assets.uri('node_modules/@isopodlabs/utilities/esm/progress.js'),
-					"@isopodlabs/binary_ml/browser": assets.uri('node_modules/@isopodlabs/binary_ml/esm/browser.js'),
-					"@isopodlabs/xml": assets.uri('node_modules/@isopodlabs/xml/esm/xml.js'),
-					"@isopodlabs/binary_fonts": assets.uri('node_modules/@isopodlabs/binary_fonts/esm/browser.js'),
-				}} />
+				<ImportMap nonce={nonce} webview={webviewPanel.webview} map={pageImports(assets)} />
 				<link rel="stylesheet" type="text/css" href={uri('node_modules/@isopodlabs/vscode_utils/assets/shared.css')}/>
 				{stylesheets.map(name => <link rel="stylesheet" type="text/css" href={uri(name)}/>)}
 				<link rel="stylesheet" type="text/css" href={uri('assets/bitmap.css')}/>
@@ -220,7 +249,8 @@ const editors: Record<string, (context: vscode.ExtensionContext) => unknown> = {
 	'bitmap.viewer':	context => new (require('./BitmapViewer') as typeof import('./BitmapViewer')).BitmapViewerProvider(context),
 	'dicomdir.viewer':	context => new (require('./DicomDirViewer') as typeof import('./DicomDirViewer')).DirectoryViewerProvider(context),
 	'gguf.viewer':		context => new (require('./GgufViewer') as typeof import('./GgufViewer')).GgufViewerProvider(context),
-	'scad.viewer':		context => new (require('./ScadViewer') as typeof import('./ScadViewer')).ScadViewerProvider(context),
+	// (a .scad file is drawn by the mesh viewer, which registers this view of it too)
+	'scad.viewer':		context => (require('./ScadViewer') as typeof import('./ScadViewer')).scadCommands(context),
 	'mesh.viewer':		context => new (require('./MeshViewer') as typeof import('./MeshViewer')).MeshViewerProvider(context),
 	'font.viewer':		context => new (require('./FontViewer') as typeof import('./FontViewer')).FontViewerProvider(context),
 	'svg.viewer':		context => new (require('./SvgViewer') as typeof import('./SvgViewer')).SvgViewerProvider(context),
@@ -240,6 +270,10 @@ export function activate(context: vscode.ExtensionContext) {
 
 	for (const viewType of viewTypes)
 		editors[viewType]?.(context);
+
+	// the fonts are listed now, to be there when a text layer first wants them
+	if (viewTypes.has('bitmap.viewer'))
+		allFonts();
 
 	// the images inside SVGs and fonts, which the bitmap editor (perhaps another extension's) opens
 	if (viewTypes.has('svg.viewer') || viewTypes.has('font.viewer'))

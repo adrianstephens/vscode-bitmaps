@@ -3,14 +3,14 @@
 import { vscode, createElement, createSVGElement, RPC, handleResult, Splitter } from '@isopodlabs/vscode_utils/webview/shared.js';
 import { Tree } from '@isopodlabs/vscode_utils/webview/tree.js';
 import { PathEditor, type DragHandler, ViewOptions, svgPath, simplifyPoints, fitStroke, View, DEFAULT_OPTIONS } from './common/pathedit.js';
+import { slicePixels } from './common/pixels.js';
 import { Guides, type Guide } from './common/guides.js';
 import { svgFace, toggleItem, type CascadeItem } from './common/cascade.js';
 import { createSession } from './common/svgsession.js';
 import { Steps } from './common/history.js';
-import type { curveVertex } from '@isopodlabs/binary_fonts/curves';
-import { LETTERS, reference, draw, pictures, outline, type Reference } from './common/fontsynth.js';
+import { curveVertex } from '@isopodlabs/planar';
+import { readFont, writeChars, reference, draw, pictures, outline, LETTERS, type FontNetwork, readGlyph, BUDGET, CHARS, type Read } from './common/fontsynth.js';
 import { float2 } from '@isopodlabs/maths/vector';
-import { Input } from './common/navigate.js';
 
 export interface FontInfo {
 	file:		string;
@@ -24,6 +24,7 @@ export interface FontInfo {
 	descent:	number;							// negative, below the baseline
 	lineGap:	number;
 	advances:	number[];						// per glyph
+	mapping?:	number[];						// unicode -> glyph
 	unicodes:	Record<number, number[]>;		// glyph -> the codepoints that map to it
 	names:		[string, string][];
 	convertible?: boolean;			// whether it can be converted to TrueType outlines
@@ -70,7 +71,9 @@ export type MessageOut =
 	| {command: 'editSpacing', id: number, advance?: number, bearing?: number, label: string, continues?: boolean}	// id -1: every glyph's advance changed by `advance`
 	| {command: 'editGlyphBitmap', id: number}
 	| {command: 'shapePoints', name: string, attributes: Record<string, string>}
-	| {command: 'fontModel', name: 'encoder' | 'decoder'};
+	| {command: 'addCharacters', added: {code: number, points: curveVertex[], advance: number}[], label: string}
+	| {command: 'glyphCurves', ids: number[]}			// each glyph's outline as the font has it (y up), composites made of their parts (and which are)
+	| {command: 'model', name: FontNetwork};			// result: ArrayBuffer (the network's ONNX file, which the extension fetches the first time)
 
 export type MessageIn =
 	| {command: 'font', info: FontInfo}
@@ -98,6 +101,7 @@ let info:		FontInfo | undefined;
 let shown:		number[] = [];						// the glyph ids in the grid
 let selected	= -1;
 const markup	= new Map<number, string>();		// outlines already fetched
+const waiting	= new Map<number, Set<SVGElement>>();
 const pending	= new Set<number>();
 
 const hex = (cp: number) => 'U+' + cp.toString(16).toUpperCase().padStart(4, '0');
@@ -121,7 +125,6 @@ function scopeIds(markup: string, id: number) {
 }
 
 // draws the glyph's outlines into an <svg> if they are here, and asks for them if not
-const waiting = new Map<number, Set<SVGElement>>();
 function fill(svg: SVGElement, id: number) {
 	const m = markup.get(id);
 	if (m !== undefined) {
@@ -182,16 +185,23 @@ function buildGrid() {
 	observer.disconnect();
 	grid.textContent = '';
 	shown = [];
-	for (let id = 0; id < f.numGlyphs; id++)
-		if (!mappedIn.checked || f.unicodes[id])
-			shown.push(id);
+
 	const frag = document.createDocumentFragment();
-	for (const id of shown) {
+	const put = (cp: number | undefined, id: number) => {
+		shown.push(id);
 		const cell = createElement('div', {className: 'glyph-cell', dataset: {id: String(id)}});
-		const cp = f.unicodes[id]?.[0];
 		cell.appendChild(createElement('span', {textContent: cp !== undefined ? hex(cp) : `#${id}`}));
 		frag.appendChild(cell);
 	}
+
+	if (mappedIn.checked && f.mapping) {
+		for (const cp in f.mapping)
+			put(+cp, f.mapping[cp]);
+	} else {
+		for (let id = 0; id < f.numGlyphs; id++)
+			put(f.unicodes[id]?.[0], id);
+	}
+
 	grid.appendChild(frag);
 	grid.querySelectorAll('.glyph-cell').forEach(c => observer.observe(c));
 	if (selected >= 0)
@@ -316,27 +326,30 @@ class GlyphEditor extends PathEditor {
 	protected rulerItems(horizontal: boolean, at: number): CascadeItem[] {
 		if (!this.hinting())
 			return [];
-		const view = this.guideView(), v = Math.round(at), shown = horizontal ? -v : v, axis = horizontal ? 'y' : 'x';
+		const v = Math.round(at), shown = horizontal ? -v : v, axis = horizontal ? 'y' : 'x';
+		const redraw = () => this.draw();
 		const width = (horizontal ? glyph!.std?.h : glyph!.std?.v) ?? Math.round(info!.unitsPerEm * 0.08), deep = Math.round(info!.unitsPerEm * 0.015);
 		return [
 			op(`stem-${axis}`, horizontal ? hintIcons.hstem : hintIcons.vstem, `${horizontal ? 'Horizontal' : 'Vertical'} stem from ${axis} = ${shown}, ${width} wide`,
-				() => stems.add(view, [{at: horizontal ? v - width : v, horizontal, width}])),
+				() => stems.add(redraw, [{at: horizontal ? v - width : v, horizontal, width}])),
 			...horizontal ? [op('zone-here', hintIcons.zone, `Alignment zone from y = ${shown}`, () => {
-				zones.add(view, [{at: shown > 0 ? v - deep : v, horizontal, width: deep}]);
+				zones.add(redraw, [{at: shown > 0 ? v - deep : v, horizontal, width: deep}]);
 			})] : [],
 		];
 	}
 
 	// the stems across the on-curve points selected, each way that they span
 	private selectionStems(): CascadeItem[] {
-		const p = glyph?.points, view = this.guideView();
+		const p = glyph?.points;
+		const redraw = () => this.draw();
+
 		const ons = p && this.hinting() ? [...this.selection].filter(i => p[i] && p[i].flags !== 2 && p[i].flags !== 3).map(i => float2(p[i].x, p[i].y)) : [];
 		if (ons.length < 2)
 			return [];
 		const box = float2.extent.from(ons), size = box.size();
 		return [
-			...size.y > 0 ? [op('stem-across-y', hintIcons.hstem, `Horizontal stem across the selected points, ${size.y} wide`, () => stems.add(view, [{at: box.min.y, horizontal: true, width: size.y}]))] : [],
-			...size.x > 0 ? [op('stem-across-x', hintIcons.vstem, `Vertical stem across the selected points, ${size.x} wide`, () => stems.add(view, [{at: box.min.x, horizontal: false, width: size.x}]))] : [],
+			...size.y > 0 ? [op('stem-across-y', hintIcons.hstem, `Horizontal stem across the selected points, ${size.y} wide`, () => stems.add(redraw, [{at: box.min.y, horizontal: true, width: size.y}]))] : [],
+			...size.x > 0 ? [op('stem-across-x', hintIcons.vstem, `Vertical stem across the selected points, ${size.x} wide`, () => stems.add(redraw, [{at: box.min.x, horizontal: false, width: size.x}]))] : [],
 		];
 	}
 
@@ -403,9 +416,6 @@ class GlyphEditor extends PathEditor {
 	protected paper(view: View, w: number, h: number) {
 		let back = '';
 
-		if (this.option('grid'))
-			back += this.gridMarkup(view, w, h);
-
 		if (this.option('metrics'))
 			back += this.metricGuides(view, w, h);
 			
@@ -443,7 +453,7 @@ class GlyphEditor extends PathEditor {
 
 	protected updateContent(g: SVGGElement) {
 		const painted = !!glyph && (glyph.colored || !this.canEdit());
-		const markup = !glyph ? '' : painted ? glyph.markup : `<path fill="currentColor" fill-rule="evenodd" d="${this.canEdit() ? svgPath(glyph.points) : glyph.path}"/>`;
+		const markup = !glyph ? '' : painted ? glyph.markup : `<path fill="currentColor" fill-rule="nonzero" d="${this.canEdit() ? svgPath(glyph.points) : glyph.path}"/>`;
 		g.innerHTML = this.option('fill') && markup ? `<g class="insp-fill${glyph?.colored ? ' colored' : ''}">${markup}</g>` : '';
 	}
 
@@ -915,9 +925,9 @@ function showError(message: string) {
 	errorBox.classList.remove('hidden');
 }
 
-// ------- filling in the letters a font has no outlines for (fontsynth.ts)
+// ------- filling in the characters a font lacks (fontsynth.ts, strokemodel.ts)
 
-const fillButton = createElement('button', {textContent: 'Fill missing letters…', className: 'hidden', title: 'Draw the letters whose glyphs have no outline, in the style of four that have'});
+const fillButton = createElement('button', {textContent: 'Fill missing characters…', className: 'hidden', title: 'Draw the characters this font lacks, in the style of those it has'});
 $('font-toolbar').appendChild(fillButton);
 
 // (a note beside the button, not the overlay of showError, which has no way to be dismissed)
@@ -925,80 +935,155 @@ const fillNote = createElement('span', {className: 'fill-note'});
 $('font-toolbar').appendChild(fillNote);
 const note = (message: string) => { fillNote.textContent = message; };
 
-// the letters of the font that have no outline are drawn by DeepVecFont-v2 from four that have, shown as they would be, and those chosen are set
+const FILL_MODELS = {
+	strokes:		'Stroke model: every character it knows, from the strokes of those the font has',
+	deepvecfont:	'DeepVecFont-v2: the letters A–Z a–z without an outline, from four the font has',
+};
+let fillModel: keyof typeof FILL_MODELS = 'strokes';
+
+// The characters the font has no outline for are drawn by the model chosen, shown as they would be, and those chosen are set: an empty glyph
+// given the outline drawn for it (and the advance, where the model gives one), a character with no glyph a new one.
 async function fillMissing() {
 	const f = info!, upm = f.unitsPerEm;
-	const glyphOf = new Map<string, number>();
+	const glyphOf = new Map<number, number>();
 	for (const [g, codes] of Object.entries(f.unicodes))
 		for (const cp of codes)
-			if (cp < 128 && LETTERS.includes(String.fromCharCode(cp)))
-				glyphOf.set(String.fromCharCode(cp), +g);
-	const detail = new Map<string, GlyphDetail>(await Promise.all([...glyphOf].map(async ([c, id]) => [c, await RPC<GlyphDetail>({command: 'getGlyphDetail', id})] as [string, GlyphDetail])));
-	const targets = [...glyphOf.keys()].filter(c => { const g = detail.get(c)!; return !g.points.length && !g.components.length && !g.markup && !g.error; });
-	if (!targets.length)
-		return note('Every letter of this font already has an outline.');
-
-	// four letters it has (A B a b where they are, for it is what the network was shown most of)
-	const refs: Reference[] = [];
-	for (const c of new Set([...'ABab', ...LETTERS])) {
-		const g = detail.get(c), r = g?.points.length && !g.components.length ? reference(g.points, f.advances[glyphOf.get(c)!], upm, draw) : undefined;
-		if (r && refs.push(r) === 4)
-			break;
-	}
-	if (refs.length < 4)
-		return note('This needs four letters with outlines to go by, and this font has fewer.');
+			glyphOf.set(cp, +g);
+	const ids		= [...new Set([...CHARS, ...LETTERS].map(c => glyphOf.get(c.codePointAt(0)!)).filter(id => id !== undefined))];
+	const glyphs	= await RPC<Record<number, {curve: curveVertex[], composite: boolean}>>({command: 'glyphCurves', ids});
+	// each of `chars` with its glyph, if it has one; those with an outline, and those to draw: with no glyph (if `adding`), or an empty one (an
+	// empty glyph several characters map to drawn for the first of them; and a composite with nothing drawn, as Greek Ε of an empty E, not at
+	// all: it is drawn when its parts are)
+	const sorted = (chars: string[], adding: boolean) => {
+		const all = chars.map((c, i) => ({c, i, code: c.codePointAt(0)!, id: glyphOf.get(c.codePointAt(0)!)}));
+		return {
+			has:		all.filter(x => x.id !== undefined && glyphs[x.id].curve.length),
+			targets:	all.filter((x, k) => x.id === undefined ? adding : !glyphs[x.id].curve.length && !glyphs[x.id].composite && all.findIndex(y => y.id === x.id) === k),
+		};
+	};
 
 	const panel = createElement('div', {id: 'font-fill-panel'}), cells = createElement('div', {className: 'fill-cells'}), status = createElement('div', {className: 'fill-status'});
+	const choice = createElement('select', {className: 'fill-model'});
+	for (const [value, textContent] of Object.entries(FILL_MODELS))
+		choice.appendChild(createElement('option', {value, textContent}));
+	choice.value = fillModel;
 	const accept = createElement('button', {textContent: 'Set'}), again = createElement('button', {textContent: 'Draw again'}), cancel = createElement('button', {textContent: 'Cancel'});
 	const buttons = createElement('div', {className: 'fill-buttons'});
 	buttons.append(accept, again, cancel);
-	panel.append(createElement('div', {className: 'fill-title', textContent: `Missing letters, drawn in the style of ${[...new Set([...'ABab', ...LETTERS])].filter(c => detail.get(c)?.points.length).slice(0, 4).join(' ')}`}), status, cells, buttons);
+	panel.append(createElement('div', {className: 'fill-title', textContent: 'Missing characters'}), choice, status, cells, buttons);
 	$('font-body').appendChild(panel);
 
-	type Drawn = {c: string, id: number, points: curveVertex[], box: HTMLInputElement};
-	let drawn: Drawn[] = [], seed = 1, closed = false;
-	const close = () => { closed = true; panel.remove(); document.removeEventListener('keydown', onKey, true); };
+	// (advance: what the model made the glyph's, which is set too)
+	type Drawn = {c: string, code: number, id?: number, points: curveVertex[], advance?: number, box: HTMLInputElement};
+	const drawn: Drawn[] = [];
+	let running: AbortController | undefined, seed = 1;		// running: the latest fill's, aborted when another starts or the panel closes
+	const close = () => { running?.abort(); panel.remove(); document.removeEventListener('keydown', onKey, true); };
 	const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); close(); } };
-	const count = () => { const n = drawn.filter(d => d.box.checked).length; accept.textContent = `Set ${n} letter${n === 1 ? '' : 's'}`; accept.toggleAttribute('disabled', !n); };
-	const make = async () => {
+	const count = () => { const n = drawn.filter(d => d.box.checked).length; accept.textContent = `Set ${n} character${n === 1 ? '' : 's'}`; accept.toggleAttribute('disabled', !n); };
+	// a character drawn (y down), in its advance, offered to be set
+	const show = (d: Omit<Drawn, 'box'>, width: number, checked: boolean, title = '') => {
+		const box = createElement('input', {type: 'checkbox', checked: checked && d.points.length > 0, disabled: !d.points.length, title});
+		box.addEventListener('change', count);
+		const svg = createSVGElement('svg', {viewBox: `0 ${-f.ascent} ${Math.max(width, 1)} ${f.ascent - f.descent}`});
+		svg.innerHTML = `<path fill="currentColor" d="${svgPath(d.points)}"/><line class="insp-base" x1="0" x2="${width}" y1="0" y2="0"/>`;
+		const cell = createElement('label', {className: 'fill-cell', title: `U+${d.code.toString(16).toUpperCase().padStart(4, '0')}${d.id === undefined ? ', a new glyph' : ''}`});
+		cell.append(svg, createElement('span', {textContent: d.c}), box);
+		cells.appendChild(cell);
+		drawn.push({...d, box});
+		count();
+	};
+
+	// the stroke model: what it reads is the characters the font has, in order, as many as the budget of points holds
+	const strokes = async (signal: AbortSignal) => {
+		const {has, targets} = sorted(CHARS, true);
+		if (!targets.length)
+			return void (status.textContent = 'This font has every character the stroke model knows.');
+		if (has.length < 4)
+			return void (status.textContent = 'This needs characters with outlines to go by, and this font has fewer than four.');
+		const read: Read[] = [];
+		let used = 0;
+		for (const [k, x] of has.entries()) {
+			signal.throwIfAborted();
+			if (k % 8 === 0) {
+				status.textContent = `Reading the font: ${k} of ${has.length} characters`;
+				await new Promise(requestAnimationFrame);
+			}
+			const g = readGlyph(glyphs[x.id!].curve, upm, f.advances[x.id!], x.i);
+			if (g && used + g.points.length <= BUDGET) {
+				read.push(g);
+				used += g.points.length;
+			}
+			if (used > BUDGET * 0.995)
+				break;
+		}
+		status.textContent = `Writing ${targets.length} characters from ${read.length} it has`;
+		const memory = await readFont(read, upm);
+		await writeChars(memory, targets.map(t => t.i), upm, (k, outline, advance) => {
+			const t = targets[k];
+			show({c: t.c, code: t.code, id: t.id, points: outline.map(v => curveVertex(v.x, -v.y, v.flags)), advance}, advance, true);
+			status.textContent = `Writing: ${drawn.length} of ${targets.length} characters`;
+		}, signal);
+		if (!signal.aborted)
+			status.textContent = `${targets.length} character${targets.length === 1 ? '' : 's'} written from ${read.length} the font has${f.cff && targets.some(t => t.id === undefined) ? ' (a CFF font is given new glyphs only once converted to TrueType)' : ''}`;
+	};
+
+	// DeepVecFont: the letters with empty glyphs, from four letters it has (A B a b where they are, for it is what the network was shown most of),
+	// drawn in the glyph's own advance
+	const deepVecFont = async (signal: AbortSignal) => {
+		const {has, targets} = sorted([...LETTERS], false);
+		if (!targets.length)
+			return void (status.textContent = 'Every letter of this font already has an outline.');
+		const by = new Map(has.filter(x => !glyphs[x.id!].composite).map(x => [x.c, x.id!]));
+		const from = [...new Set([...'ABab', ...LETTERS])].filter(c => by.has(c)).slice(0, 4);
+		if (from.length < 4)
+			return void (status.textContent = 'This needs four letters with outlines to go by, and this font has fewer.');
+		const refs = from.map(c => reference(glyphs[by.get(c)!].curve.map(v => curveVertex(v.x, -v.y, v.flags)), f.advances[by.get(c)!], upm, draw)!);
 		status.textContent = 'Drawing…';
-		accept.toggleAttribute('disabled', true);
+		const images = await pictures(refs, seed);
+		signal.throwIfAborted();
+		for (const t of targets) {
+			const i = LETTERS.indexOf(t.c), advance = f.advances[t.id!] || upm;
+			// (the picture the network draws only reaches a little below the baseline, which cuts off a descender)
+			show({c: t.c, code: t.code, id: t.id, points: outline(slicePixels(images, i * 64, 64), 64, upm, advance)}, advance, !'gjpqy'.includes(t.c),
+				'gjpqy: the network draws no further down than the baseline, so these come out with their descenders cut off');
+		}
+		status.textContent = `${targets.length} letter${targets.length === 1 ? '' : 's'} without an outline, drawn in the style of ${from.join(' ')}`;
+	};
+
+	const start = async () => {
+		running?.abort();
+		const {signal} = running = new AbortController();
+		cells.textContent = '';
+		drawn.length = 0;
+		count();
+		again.classList.toggle('hidden', fillModel !== 'deepvecfont');
 		again.toggleAttribute('disabled', true);
 		try {
-			const images = await pictures(refs, seed);
-			if (closed)
-				return;
-			cells.textContent = '';
-			drawn = targets.map(c => {
-				const id = glyphOf.get(c)!, i = LETTERS.indexOf(c), advance = f.advances[id] || upm;
-				const points = outline(images.subarray(i * 4096, (i + 1) * 4096), upm, advance);
-				// (the picture the network draws only reaches a little below the baseline, which cuts off a descender)
-				const box = createElement('input', {type: 'checkbox', checked: points.length > 0 && !'gjpqy'.includes(c), disabled: !points.length, title: 'gjpqy: the network draws no further down than the baseline, so these come out with their descenders cut off'});
-				box.addEventListener('change', count);
-				const svg = createSVGElement('svg', {viewBox: `0 ${-f.ascent} ${advance} ${f.ascent - f.descent}`});
-				svg.innerHTML = `<path fill="currentColor" fill-rule="evenodd" d="${svgPath(points)}"/><line class="insp-base" x1="0" x2="${advance}" y1="0" y2="0"/>`;
-				const cell = createElement('label', {className: 'fill-cell'});
-				cell.append(svg, createElement('span', {textContent: c}), box);
-				cells.appendChild(cell);
-				return {c, id, points, box};
-			});
-			status.textContent = `${targets.length} letter${targets.length === 1 ? '' : 's'} without an outline`;
-			count();
+			await (fillModel === 'strokes' ? strokes : deepVecFont)(signal);
 		} catch (error: any) {
-			status.textContent = String(error?.message ?? error);
+			if (!signal.aborted)
+				status.textContent = String(error?.message ?? error);
 		}
-		again.toggleAttribute('disabled', false);
+		if (!signal.aborted)
+			again.toggleAttribute('disabled', false);
 	};
+
 	accept.addEventListener('click', () => {
-		for (const d of drawn)
-			if (d.box.checked)
-				post({command: 'editGlyph', id: d.id, points: d.points, label: `Draw ${d.c}`});
+		const chosen = drawn.filter(d => d.box.checked), added = chosen.filter(d => d.id === undefined);
+		for (const d of chosen.filter(d => d.id !== undefined)) {
+			post({command: 'editGlyph', id: d.id!, points: d.points, label: `Draw ${d.c}`});
+			if (d.advance !== undefined)
+				post({command: 'editSpacing', id: d.id!, advance: d.advance, label: `Draw ${d.c}`});
+		}
+		if (added.length)
+			post({command: 'addCharacters', added: added.map(d => ({code: d.code, points: d.points, advance: d.advance!})), label: `Add ${added.length} character${added.length === 1 ? '' : 's'}`});
 		close();
 	});
-	again.addEventListener('click', () => { seed++; make(); });
+	choice.addEventListener('change', () => { fillModel = choice.value as keyof typeof FILL_MODELS; start(); });
+	again.addEventListener('click', () => { seed++; start(); });
 	cancel.addEventListener('click', close);
 	document.addEventListener('keydown', onKey, true);
-	await make();
+	await start();
 }
 
 fillButton.addEventListener('click', () => { note(''); fillMissing().catch(error => note(String(error?.message ?? error))); });

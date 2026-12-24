@@ -1,13 +1,14 @@
 #version 300 es
 precision highp float;
 precision highp int;
-layout(location = 0) in vec3 a_position;
+layout(location = 0) in vec2 a_position;
 uniform mat4 u_mvp;
 uniform vec3 u_size;		// voxels across, down and deep
 uniform vec3 u_half;		// the volume is the box from -u_half to u_half
 uniform float u_flatten;
 out vec3 v_world;
-flat out mat3 v_hullInverse;
+//flat out mat3 v_hullInverse;
+flat out vec3 v_hullInverse;
 
 // Unfolding moves each slice (a one voxel thick slab of spheres, scaled to the voxels' shape) rigidly:
 //	slice k (centre z_k) is translated by (flatten * dx_k, flatten * dy_k, -flatten * z_k)
@@ -19,15 +20,14 @@ uniform float	u_gap;
 
 void main() {
 	vec3 voxel		= 2.0 * u_half / u_size;
-	vec2 pitch		= (u_size.xy + u_gap) * voxel.xy;			// between the centres of neighbouring cells
+	vec3 pitch		= vec3(u_size.xy + u_gap, 0.5) * voxel;			// between the centres of neighbouring cells
 	float rows		= ceil(u_size.z / float(u_columns));
-	vec2 reach		= u_flatten * pitch * 0.5 * vec2(float(u_columns) - 1.0, rows - 1.0);
-	float r			= 0.5 * voxel.z;
-	float thick		= (1.0 - u_flatten) * (u_half.z - r) + r;	// the slabs' z extent
+	vec3 reach		= u_flatten * vec3(pitch.xy * 0.5 * (vec2(float(u_columns), rows) - 1.0), pitch.z - u_half.z) - vec3(0, 0, pitch.z);
 
-	mat3 hull		= mat3(vec3(u_half.x + reach.x, 0, 0), vec3(0, u_half.y + reach.y, 0), vec3(0, 0, thick));
-	vec3 world		= hull * a_position;
-	v_world			= world;
-	v_hullInverse	= inverse(hull);
-	gl_Position		= u_mvp * vec4(world, 1.0);
+	vec4 pos		= vec4(a_position, -1.0, 1.0);
+	vec4 worldw		= inverse(u_mvp) * pos;
+
+	v_world			= worldw.xyz / worldw.w;
+	v_hullInverse	= 1.0 / (u_half + reach);
+	gl_Position		= pos;
 }

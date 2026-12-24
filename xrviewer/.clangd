@@ -1,0 +1,10 @@
+# clangd for the Android build: the flags come from compile_commands.json (make compdb), the system headers from the NDK's clang
+# (see clangd.arguments in the workspace's settings: --query-driver)
+CompileFlags:
+  CompilationDatabase: .
+  Remove: [-MMD, -MP, -fPIC]
+Diagnostics:
+  UnusedIncludes: None
+  MissingIncludes: None
+Index:
+  Background: Build

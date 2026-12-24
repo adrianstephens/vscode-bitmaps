@@ -24,7 +24,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			asked.push(m.type ?? 'viewer');
 			return reply(m.type === 'glass'
 				? {vert: asset('glass.vert'), frag: asset('glass.frag')}
-				: {vert: asset('mesh.vert'), frag: asset('mesh.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag').replace('//@floor', asset('floor.frag'))});
+				: {vert: asset('mesh.vert'), frag: asset('mesh.frag'), beadVert: asset('bead.vert'), beadFrag: asset('bead.frag'), solidVert: asset('solid.vert'), solidFrag: asset('solid.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag')});
 		}
 		if (m.command === 'getGlyphs')
 			return reply(undefined);

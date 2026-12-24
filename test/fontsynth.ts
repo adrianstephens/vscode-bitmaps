@@ -2,7 +2,7 @@ const {openPage, serveFile} = require('./pagehost');
 import * as fs from 'fs';
 import * as path from 'path';
 
-// The conversions behind filling in a font's glyphs (webview/fontsynth.ts), in headless Chrome (npx tsc -b first, then npx ts-node test/fontsynth.ts):
+// The conversions behind filling in a font's glyphs (webview/common/fontsynth.ts), in headless Chrome (npx tsc -b first, then npx ts-node test/fontsynth.ts):
 // outlines of glyphs of a TrueType font from DeepVecFont-v2's dataset (test/fontsynth.json, made by make_fontsynth_fixture.py) become the sequences its
 // own tools made of the same glyphs, to within a step; a picture of a glyph made into an outline puts the ink where it was, in the glyph's advance,
 // as quadratic curves. Then, if the cut-down networks are there (assistant/dvf/onnx_out, made by assistant/dvf/export_onnx.py), on the GPU: from four
@@ -16,12 +16,12 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	const models = path.join(__dirname, '../assistant/dvf/onnx_out'), haveModels = fs.existsSync(path.join(models, 'encoder.onnx'));
 	if (haveModels)
 		for (const name of ['encoder', 'decoder'])
-			serveFile(`/${name}.onnx`, path.join(models, `${name}.onnx`));
+			serveFile(`/deepvecfont-${name}.onnx`, path.join(models, `${name}.onnx`));
 	let view: any;
 	view = await openPage({
-		modules: {F: 'fontsynth.js'}, problems: (m: string) => m.includes('willReadFrequently') || problems.push(m),
+		modules: {F: 'common/fontsynth.js'}, problems: (m: string) => m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any) => {
-			if (m.command === 'fontModel')
+			if (m.command === 'model')
 				view.page.evaluate(`fetch('/${m.name}.onnx').then(r => r.arrayBuffer()).then(result => window.postMessage({resultId: ${m.requestId}, result}, '*'))`);
 		},
 	});
@@ -44,7 +44,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 		const ink = (x0: number, y0: number, x1: number, y1: number, v: number) => { for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) image[y * 64 + x] = v; };
 		ink(20, 14, 40, 60, 1);
 		ink(26, 24, 34, 40, 0);
-		const o = (window as any).F.outline(image, upm, 1200);
+		const o = (window as any).F.outline({data: image, width: 64, height: 64, channels: 1}, 64, upm, 1200);
 		const contours = o.filter((v: any) => v.flags === 0).length;
 		const xs = o.map((v: any) => v.x), ys = o.map((v: any) => v.y);
 		return {contours, quadratic: o.every((v: any) => v.flags <= 2), x: [Math.min(...xs), Math.max(...xs)], y: [Math.min(...ys), Math.max(...ys)], n: o.length};
@@ -53,7 +53,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	const edge = await view.evaluate((upm: number) => {
 		const image = new Float32Array(64 * 64);
 		for (let y = 20; y < 64; y++) for (let x = 0; x < 64; x++) image[y * 64 + x] = 1;
-		const o = (window as any).F.outline(image, upm, 1200);
+		const o = (window as any).F.outline({data: image, width: 64, height: 64, channels: 1}, 64, upm, 1200);
 		const xs = o.map((v: any) => v.x);
 		return {n: o.length, width: Math.max(...xs) - Math.min(...xs)};
 	}, 1000) as any;
@@ -72,10 +72,10 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			const refs = ['A', 'H', 'a', 'R'].map(c => F.reference(box(glyphs[c].points), glyphs[c].advance, upm, F.draw));
 			const images = await F.pictures(refs, 1), out: Record<string, any> = {};
 			for (const c of ['E', 'T', 'Z', 'F', 'L', 'B', 'e', 'o']) {
-				const i = F.LETTERS.indexOf(c), made = images.subarray(i * 4096, (i + 1) * 4096), truth = F.draw(F.framed(box(glyphs[c].points), glyphs[c].advance, upm));
+				const i = F.LETTERS.indexOf(c), made = images.data.subarray(i * 4096, (i + 1) * 4096), truth = F.draw(F.framed(box(glyphs[c].points), glyphs[c].advance, upm));
 				let both = 0, either = 0;
 				for (let k = 0; k < 4096; k++) { const a = made[k] >= 0.5, b = truth[k] >= 0.5; both += +(a && b); either += +(a || b); }
-				const o = F.outline(made, upm, glyphs[c].advance);
+				const o = F.outline({data: made, width: 64, height: 64, channels: 1}, 64, upm, glyphs[c].advance);
 				out[c] = {iou: both / either, points: o.length, quadratic: o.every((v: any) => v.flags <= 2)};
 			}
 			return out;

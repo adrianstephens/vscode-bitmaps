@@ -13,16 +13,18 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 
 (async () => {
 	const problems: string[] = [], edits: string[] = [], waiting = new Map<number, (r: any) => void>();
-	let ready!: () => void;
+	let ready!: () => void, listHere!: (r: unknown) => void, listAll!: (r: unknown) => void;
 	const readyP = new Promise<void>(r => ready = r);
 	const view = await openPage({
 		script: 'bitmap/bitmap.js', width: W, height: H, bitmap: true,
 		problems: (m: string) => m.includes('HALF_FLOAT') || m.includes('willReadFrequently') || problems.push(m),
-		host: (m: any) => {
+		host: (m: any, reply: (r: unknown) => void) => {
 			if ('resultId' in m)
 				waiting.get(m.resultId)?.(m.result);
 			else if (m.command === 'ready')
 				ready();
+			else if (m.command === 'installedFonts')
+				m.local ? listHere = reply : listAll = reply;
 			else if (m.command === 'edited')
 				edits.push(m.label);
 		},
@@ -94,9 +96,54 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 	await page.keyboard.press('Escape');
 	check(top.includes('text-colour') && !top.includes('paint'), `the menu has the text's settings, not the tools (${top})`);
 
+	// bold, italic, underline and strikethrough together, in one strip whose item says which the text is; one of them is an edit, which undoes
+	const styles = await items.captions(page, ['Style']);
+	check(styles.join() === 'Bold: off,Italic: off,Underline: off,Strikethrough: off' && (await items.captions(page, [])).includes('Style: plain'), `the text's style is one item, with its strip (${styles})`);
+	await items.choose(page, ['Style', 'Underline']);
+	await pause(300);
+	r = await raw();
+	check(ink(r.layers[1]).n > first.n * 1.1 && (await items.captions(page, [])).includes('Style: underline') && edits.at(-1) === 'Text Underline', `underlined, it says so and the line is drawn (${first.n} -> ${ink(r.layers[1]).n} pixels, ${edits.at(-1)})`);
+	await send({command: 'undo'});
+	await pause(300);
+	r = await raw();
+	check(ink(r.layers[1]).n === first.n && (await items.captions(page, [])).includes('Style: plain'), 'which undoes');
+
+	// the font chosen from a list, which can look for the font most like the text's pixels in place of a button of its own
+	check(!(await items.captions(page, [])).some(c => /matching font/i.test(c)), 'there is no menu item to find a matching font');
+	await items.choose(page, ['Font']);
+	await pause(200);
+	const picker = await page.evaluate(`({open: !!document.querySelector('.textedit-picker'), match: document.querySelector('.textedit-match')?.textContent})`);
+	check(picker.open && picker.match === 'Find a matching font', `the font list has it (${JSON.stringify(picker)})`);
+
+	// the fonts come after the list is out: it fills with those that are here, not waiting for the network's, then all, at the text's own
+	const listed = () => page.evaluate(`(() => { const list = document.querySelector('.textedit-picker').lastElementChild, box = list.getBoundingClientRect(); return {
+		rows: list.children.length,
+		note: document.querySelector('.textedit-picker input').placeholder,
+		seen: [...list.children].filter(r => { const b = r.getBoundingClientRect(); return b.top >= box.top - 1 && b.bottom <= box.bottom + 1; }).map(r => r.firstElementChild.textContent),
+	}; })()`);
+	const before = await listed();
+	check(before.rows === 1 && /listing/i.test(before.note), `before the fonts are known it says so (${JSON.stringify(before)})`);
+	const fonts = (families: string[]) => families.map(family => ({family, style: 'Regular', postscript: family === 'Arial' ? 'ArialMT' : family.replace(/ /g, '')}));
+	await listHere(fonts(['Arial', 'Verdana']));
+	await pause(200);
+	const here = await listed();
+	check(here.rows === 2 && /listing more/i.test(here.note), `those that are here are listed without the network's (${JSON.stringify(here)})`);
+	await listAll(fonts([...Array.from({length: 200}, (_, i) => `AAA ${i}`), 'Arial', 'Verdana']));
+	await pause(300);
+	const after = await listed();
+	check(after.rows === 202 && after.seen.includes('Arial') && !/listing/i.test(after.note), `and all of them when they are known, at the text's own (${after.rows} rows, ${after.note}, ${after.seen.slice(-2)})`);
+
+	await page.evaluate(`document.querySelector('.textedit-match').dispatchEvent(new PointerEvent('pointerdown', {bubbles: true}))`);
+	await pause(300);
+	const looking = await page.evaluate(`({lists: document.querySelectorAll('.textedit-picker').length, match: !!document.querySelector('.textedit-match'), note: document.querySelector('.textedit-picker input')?.placeholder})`);
+	check(looking.lists === 1 && !looking.match && /match|look/i.test(looking.note ?? ''), `which looks for the match in the same place (${JSON.stringify(looking)})`);
+	await page.keyboard.press('Escape');
+	await pause(200);
+	check(!await page.evaluate(`!!document.querySelector('.textedit-picker')`), 'and Escape puts it away');
+
 	// carried by the transform tool, it is still text, set again where it was carried
 	const box = await page.$eval('.textedit-frame', (f: Element) => { const b = f.getBoundingClientRect(); return {x: b.x + b.width / 2, y: b.y + b.height / 2}; });
-	await menu(page, at, bt, ['transform', 'transform-layer']);
+	await menu(page, at, bt, ['transform', 'transform-image']);
 	await page.mouse.move(box.x, box.y);
 	await page.mouse.down();
 	for (let i = 1; i <= 5; i++) {
@@ -111,6 +158,11 @@ const W = 700, H = 500, at = 350, bt = 400;		// (the menu is brought up below th
 	check(!!r.layers[1].blocks?.TySh, 'carried, it is still text');
 	check(moved.x - first.x > 5 && Math.abs(moved.n - first.n) < first.n * 0.1, `drawn again where it was carried (${first.x.toFixed(1)} -> ${moved.x.toFixed(1)}, ${first.n} -> ${moved.n} pixels)`);
 	check(box2 - box.x > 40, `and its text box went with it (${box.x.toFixed(0)} -> ${box2.toFixed(0)})`);
+
+	// its own transform offers a distort and a perspective (which it can carry), not a warp (which needs pixels)
+	const modes = await strips(page, 100, 450, ['transform', 'transform-image']);
+	await page.keyboard.press('Escape');
+	check(modes[2].join() === 'free,skew,distort,perspective', `its own transform offers distort and perspective, not warp (${modes[2]})`);
 
 	// rasterized from the layer's menu: no text, and no text box
 	await items.choose(page, ['Layer', 'Text 1', 'Rasterize text']);

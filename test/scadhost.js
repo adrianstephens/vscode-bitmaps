@@ -1,7 +1,8 @@
 // The scad modules as the scad tests use them: evaluate(source, name, files?, values?) taking the source as text (parsed here) and
-// giving the shape as its tree (which the tests make an SDF of themselves), as it once did; the rest of evaluate.js as it is; and the
+// giving the field as its tree (which the tests make an SDF of themselves), as it once did; the rest of evaluate.js as it is; and the
 // mesher, which is binary_meshes' now and takes an SDF, here given the tree as well.
 const ev = require('../out/src/scad/evaluate.js');
+const { evaluate: fieldOf } = require('../out/src/scad/field.js');
 const { parse } = require('../out/src/scad/parser.js');
 const { SDF } = require('../out/src/scad/sdf.js');
 const { mesher, checkMesh } = require('@isopodlabs/binary_meshes');
@@ -13,7 +14,7 @@ function evaluate(source, name = 'test.scad', files, values) {
 		files = undefined;
 	}
 	const file = typeof source === 'string' ? parse(source, name, files) : source;
-	const result = ev.evaluate(file, name, files, values ?? {});
+	const result = fieldOf(file, name, files, values ?? {});
 	return {...result, sdf: result.sdf.root};
 }
 

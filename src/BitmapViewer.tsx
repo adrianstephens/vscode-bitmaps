@@ -2,17 +2,17 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import * as bitmap from '@isopodlabs/binary_bitmaps';
 import * as webview from "@isopodlabs/vscode_utils/webview";
-import { JSX, CSP, CSPdefault, ImportMap, Nonce } from '@isopodlabs/vscode_utils/jsx-runtime';
-import type { MessageIn, MessageOut, MessageRpc, RawImage, LayerData, SentPixels, ValuesInfo, shaderType } from "../webview/bitmap/bitmap"
-import { setActiveViewer, readShader, cascadeOptions } from './extension';
+import { type Progress, progressOf } from '@isopodlabs/vscode_utils/progress';
+import { isAbort } from '@isopodlabs/utilities/progress';
+import type { MessageIn, MessageOut, MessageInRpc, RawImage, LayerData, SentPixels, ValuesInfo, PlanesImage, ChannelData } from "../webview/bitmap/bitmap"
+import { setActiveViewer, activeEditor, readShader, webviewPage, parseSize, hasEditor, editedFiles } from './extension';
 import { SCHEME, embedded } from './embedded';
-import { installedFonts, glyphOutlines, fontStylesheets, fontData } from './fonts';
-import { openSvg } from './SvgViewer';
-// The neural network weights the editor's AI tools run, which are too large to ship in the extension: fetched the first
-// time one is needed (after asking), checked against a hash, and kept in the extension's global storage.
-import * as crypto from 'crypto';
+import { installedFonts, glyphOutlines, fontStylesheets, fontData, makeFont } from './fonts';
+import { modelBytes } from './models';
 import * as v8 from 'v8';
 import * as zlib from 'zlib';
+import * as os from 'os';
+import * as fs from 'fs';
 import { promisify } from 'util';
 
 
@@ -60,6 +60,10 @@ class RawImage2 extends bitmap.LayerImage {
 			layer.blocks	= l.blocks;
 			layer.vectorMaskDensity = l.vectorMaskDensity;
 			layer.vectorMaskFeather = l.vectorMaskFeather;
+			if (l.nearness) {
+				const near = l.nearness;
+				layer.nearness = {getPixels: async () => near};
+			}
 			if (l.mask) {
 				const {data, ...mask} = l.mask;
 				layer.mask = {...mask, getPixels: async () => new Uint8Array(data)};
@@ -68,6 +72,10 @@ class RawImage2 extends bitmap.LayerImage {
 		}) : undefined;
 		this.depth	= count ?? ('layers' in raw ? raw.layers?.length : undefined);
 		this.guides	= 'guides' in raw ? raw.guides : undefined;
+		// (the channels the picture keeps, as amounts 0..1, given as a writer asks)
+		this.channels = 'keptChannels' in raw ? raw.keptChannels?.map(({data, ...c}) => ({...c, getPixels: async (array = Uint8Array) =>
+			bitmap.toArray({plane: 'A', width: raw.width, height: raw.height, pixels: data}, array).pixels
+		})) : undefined;
 	}
 
 	getLayer(layer: string | number): bitmap.LayerImage | undefined {
@@ -78,11 +86,11 @@ class RawImage2 extends bitmap.LayerImage {
 // How an edited image is written, by file extension: a type the webview's canvas can encode, or its raw pixels for us to encode here
 interface SaveFormat {
 	type:		string;
-	encode?:	(image: RawImage, yielder: bitmap.Yielder, document: BitmapDocument) => Promise<Uint8Array>;
+	encode?:	(image: RawImage, progress: Progress, document: BitmapDocument) => Promise<Uint8Array>;
 }
 const extension = (uri: {path: string}) => path.posix.extname(uri.path).toLowerCase();
-function fromRaw(type: {save: (image: bitmap.Image, yielder: bitmap.Yielder) => Promise<Uint8Array>}, sliced = false) {
-	return (image: RawImage, yielder: bitmap.Yielder) => type.save(new RawImage2(image, sliced), yielder);
+function fromRaw(type: {save: (image: bitmap.Image, progress?: Progress) => Promise<Uint8Array>}, sliced = false) {
+	return (image: RawImage, progress: Progress) => type.save(new RawImage2(image, sliced), progress);
 }
 function savefromRaw(type: Parameters<typeof fromRaw>[0]): SaveFormat {
 	return {type: 'image/x-rgba', encode: fromRaw(type)};
@@ -101,7 +109,7 @@ const saveFormats: Record<string, SaveFormat> = {
 	'.tif':		savefromRaw(bitmap.TIFF),
 	'.tiff':	savefromRaw(bitmap.TIFF),
 	'.webp':	savefromRaw(bitmap.WebP),
-	'.exr':		{type: 'image/x-rgba', encode: (image, _yielder, doc) => bitmap.EXR.save(new RawImage2(image), {float: doc.image instanceof bitmap.EXR && doc.image.float})},
+	'.exr':		{type: 'image/x-rgba', encode: (image, _progress, doc) => bitmap.EXR.save(new RawImage2(image), {float: doc.image instanceof bitmap.EXR && doc.image.float})},
 	'.hdr':		savefromRaw(bitmap.HDR),
 	'.pfm':		savefromRaw(bitmap.PFM),
 };
@@ -116,31 +124,8 @@ export async function newBitmap() {
 		await BitmapViewerProvider.open(`Untitled-${++untitledCount}.png`, new RawImage2({width, height, data: new Uint8ClampedArray(width * height * 4).fill(255)}));
 	}
 }
-export function parseSize(text: string): [number, number] | undefined {
-	const m = /^\s*(\d+)\s*[x×,]\s*(\d+)\s*$/.exec(text);
-	if (m && +m[1] > 0 && +m[2] > 0 && +m[1] <= 16384 && +m[2] <= 16384)
-		return [+m[1], +m[2]];
-}
 
 const toBuffer = (data: bitmap.Result['pixels']) => new Uint8Array(data).buffer;
-
-// The series of a DICOMDIR (as a disc of scans has) the user chooses, as a volume of its slices (or its one image)
-async function dicomSeries(uri: vscode.Uri, data: Uint8Array) {
-	const series: bitmap.dicom.DirectoryRecord[] = [];
-	const find = (records: bitmap.dicom.DirectoryRecord[]) => records.forEach(r => r.type === 'SERIES' ? series.push(r) : find(r.children));
-	find(bitmap.DICOM.directory(data));
-	const items = series.map(r => ({
-		label:			[r.data.string('SeriesNumber'), r.data.string('SeriesDescription')].filter(s => s).join(' ') || 'Series',
-		description:	`${r.data.string('Modality') ?? ''} ${r.children.length} image${r.children.length === 1 ? '' : 's'}`,
-		files:			r.children.flatMap(c => c.file ? [c.file] : []),
-	})).filter(i => i.files.length);
-	const chosen = items.length === 1 ? items[0] : await vscode.window.showQuickPick(items, {title: `Series of ${path.basename(path.dirname(uri.fsPath))} to open`});
-	if (!chosen)
-		throw new Error('No series was chosen.');
-	const folder = vscode.Uri.joinPath(uri, '..');
-	const files = await Promise.all(chosen.files.map(f => vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder, ...f))));
-	return files.length === 1 ? bitmap.DICOM.load(files[0]) : bitmap.DICOM.volume(files);
-}
 
 // What the page is sent of an image (or of a layer): a scan's measured values (V) as they are, at their own depth, with what they are;
 // a grey one's (one whose planes are all Y) one channel; any other's colour as rgba. Grey and colour go as bytes, or as floats (1
@@ -162,35 +147,105 @@ async function pixelsOf(image: bitmap.Image): Promise<SentPixels & {values?: Val
 	return {data: pixels as Uint8Array<ArrayBuffer> | Float32Array<ArrayBuffer>, width, height, ...grey ? {channels: 1} as const : {}, ...linear ? {values: {linear}} : {}};
 }
 
+// A picture of Y, Cb and Cr planes (and A), of bytes or 16 bits, as them and how they are made RGB (JPEG's way, unless its colour says)
+async function planesOf(image: bitmap.Image): Promise<PlanesImage | undefined> {
+	const {Y, Cb, Cr, A} = image.planes;
+	if (!Y || !Cb || !Cr)
+		return undefined;
+	const planes = await Promise.all(([['Y', Y], ['Cb', Cb], ['Cr', Cr], ...A ? [['A', A]] as const : []] as const).map(async ([plane, p]) =>
+		({width: p.width, height: p.height, samples: await p.getPixels!({plane, array: p.array})})));
+	const ints = (p: typeof planes[number]): p is PlanesImage['planes'][number] => p.samples instanceof Uint8Array || p.samples instanceof Uint16Array;
+	return planes.every(ints) ? {width: image.width, height: image.height, colour: image.colour ?? {kind: 'jpeg'}, planes} : undefined;
+}
+
 interface Backup {
 	raw:				RawImage;
 	layersNotEditable:	boolean;
+	blocks?:			Blocks;
+}
+
+// How a .dds of the document is written as blocks (see the page's blocks.ts): their format, and how many levels of mipmaps (0: all)
+interface Blocks {
+	format:	bitmap.dds.BlockFormat;
+	levels:	number;
+}
+// The ways Save As can write a .dds: uncompressed, or (made on the GPU) as blocks with all their levels; the document's own way first
+const ddsChoices: {label: string, description: string, format?: bitmap.dds.BlockFormat}[] = [
+	{label: 'Uncompressed',	description: 'RGBA: bytes, 16 bits or floats a channel'},
+	{label: 'BC1 (DXT1)',	description: 'colour, its alpha on or off: 4 bits a pixel',			format: 'BC1_UNORM'},
+	{label: 'BC2 (DXT3)',	description: 'colour, and alpha of 16 levels: 8 bits a pixel',		format: 'BC2_UNORM'},
+	{label: 'BC3 (DXT5)',	description: 'colour and smooth alpha: 8 bits a pixel',				format: 'BC3_UNORM'},
+	{label: 'BC4',			description: 'grey (the red): 4 bits a pixel',						format: 'BC4_UNORM'},
+	{label: 'BC5',			description: 'red and green, as of a normal map: 8 bits a pixel',	format: 'BC5_UNORM'},
+	{label: 'BC6H',			description: 'HDR colour, no alpha: 8 bits a pixel',				format: 'BC6H_UF16'},
+	{label: 'BC7',			description: 'colour and alpha at the best quality: 8 bits a pixel',	format: 'BC7_UNORM'},
+	{label: 'BC7 sRGB',		description: 'BC7, marked as sRGB colour',							format: 'BC7_UNORM_SRGB'},
+];
+async function chooseBlocks(current: Blocks | undefined): Promise<Blocks | undefined> {
+	const own		= ddsChoices.find(c => c.format === current?.format) ?? (current ? {label: current.format, description: '', format: current.format} : ddsChoices[0]);
+	const chosen	= await vscode.window.showQuickPick([{...own, description: `${own.description} (as it is now)`}, ...ddsChoices.filter(c => c !== own)], {title: 'Save the DDS as'});
+	if (!chosen)
+		throw new vscode.CancellationError();
+	return chosen.format && {format: chosen.format, levels: chosen.format === current?.format ? current.levels : 0};
 }
 const deflate = promisify(zlib.deflate), inflate = promisify(zlib.inflate);
 
-class BitmapDocument implements vscode.CustomDocument {
-	public fileWatcher: vscode.Disposable | undefined;
-	public image?: bitmap.Image;
+// The series of a DICOMDIR (as a disc of scans has) which have images, in the order of the directory, each with the id the DICOMDIR editor
+// opens it by: its instance UID, or where it is in the list if it has none
+export function dicomSeries(records: bitmap.dicom.DirectoryRecord[]) {
+	const series: {id: string, record: bitmap.dicom.DirectoryRecord}[] = [];
+	const find = (records: bitmap.dicom.DirectoryRecord[]) => records.forEach(record => {
+		if (record.type !== 'SERIES')
+			find(record.children);
+		else if (record.children.some(c => c.file))
+			series.push({id: record.data.string('SeriesInstanceUID') ?? `n${series.length}`, record});
+	});
+	find(records);
+	return series;
+}
+export const seriesLabel = (r: bitmap.dicom.DirectoryRecord) => [r.data.string('SeriesNumber'), r.data.string('SeriesDescription')].filter(s => s).join(' ') || 'Series';
 
-	// not read from a file: there is no file until it is saved
-	public announced = false;
+class BitmapDocument implements vscode.CustomDocument {
+	fileWatcher: vscode.Disposable | undefined;
+	image?: bitmap.Image;
+	announced = false;	// not read from a file: there is no file until it is saved
+	
 	get untitled() { return this.uri.scheme === 'untitled'; }
 	get ext() 		{ return path.basename(this.uri.fsPath).toUpperCase() === 'DICOMDIR' ? 'DICOMDIR' : path.extname(this.uri.fsPath).toLowerCase(); }
 
 	// a PSD whose layers can't be edited (they are not 8-bit RGB) is shown flat, and must not be saved over as if it were
-	public layersNotEditable = false;
-	public spacing?: [number, number, number];		// a scan's, between its voxels (which only its DICOM files and a backup keep)
-	public layers: LayerData[] | undefined;
-	public guides: bitmap.psd.Guide[] | undefined;		// lines across the picture, which a PSD keeps
+	layersNotEditable = false;
+	spacing?:	[number, number, number];		// a scan's, between its voxels (which only its DICOM files and a backup keep)
+	layers:		LayerData[] | undefined;
+	guides:		bitmap.psd.Guide[] | undefined;		// lines across the picture, which a PSD keeps
+	channels:	ChannelData[] | undefined;			// those it keeps beside its colour, which a PSD has (alpha and spot channels)
+	blocks?:	Blocks;		// a DDS's, of a block-compressed format, which saving keeps
+
+	// what a series of a DICOMDIR is called (the tab's title)
+	title?:		string;
 
 	// set while this writes the file, so that the watcher does not read back what was just written (which would lose the undo history)
 	private writing = false;
+	// counts its edits since it was last saved, reverted or read (undefined: none), so that what reads the file (a .scad's texture(),
+	// say) can read it as edited, unsaved (see editedFiles)
+	edit?:	number;
+	private edits = 0;
+	edited(saved = false) {
+		this.edit = saved ? undefined : ++this.edits;
+		if (this.uri.scheme === 'file')
+			editedFiles.changed.fire(this.uri.fsPath);
+	}
 
 	// onChange is called when the file is changed by something else
 	constructor(public readonly uri: vscode.Uri, onChange: () => void) {
 		const changed = () => !this.writing && onChange();
-		if (uri.scheme === SCHEME) {
+		if (uri.scheme === SCHEME && embedded.has(uri)) {
 			this.fileWatcher = embedded.onChange(uri, changed);
+		} else if (uri.scheme === SCHEME) {
+			// an image of another extension's (the SVG and font editors may be one), told of through VS Code
+			const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.joinPath(uri, '..'), path.posix.basename(uri.path)));
+			watcher.onDidChange(changed);
+			this.fileWatcher = watcher;
 		} else if (!this.untitled) {
 			const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(path.dirname(uri.fsPath), path.basename(uri.fsPath)));
 			watcher.onDidChange(changed);
@@ -223,13 +278,17 @@ class BitmapDocument implements vscode.CustomDocument {
 				this.image = bitmap.GIF.load(data);
 				break;
 
-			case '.dds':
-				this.image = bitmap.DDS.load(data);
+			case '.dds': {
+				const dds = bitmap.DDS.load(data), blocks = dds.blocks;
+				this.image	= dds;
+				this.blocks	= blocks && {format: blocks.format, levels: blocks.mips.length};
 				break;
+			}
 
 			case '.psd': {
 				const psd = await bitmap.PSD.load(data);
 				this.guides = psd.guides();
+				this.channels = psd.channels && await Promise.all(psd.channels.map(async ({getPixels, ...c}) => ({...c, data: new Float32Array(await getPixels(Float32Array))})));
 				// layers can be edited and put back if they are plain RGB (of bytes, 16 bits or floats)
 				const count = psd.psd.layerAndMaskInfo?.layerInfo?.layers.length ?? 0;
 				const editable = [8, 16, 32].includes(psd.psd.depth) && psd.psd.colorMode === 'RGB';
@@ -242,6 +301,7 @@ class BitmapDocument implements vscode.CustomDocument {
 							...await pixelsOf(layer),
 							name: name!, left: left!, top: top!, opacity: opacity!, visible: visible!, blend: blendMode!, clipped, blocks,
 							mask: layer.mask && {...layer.mask, data: toBuffer(await layer.mask.getPixels())},
+							nearness: layer.nearness && new Float32Array(await layer.nearness.getPixels()),
 							vectorMaskDensity: layer.vectorMaskDensity, vectorMaskFeather: layer.vectorMaskFeather,
 						});
 					}
@@ -283,9 +343,21 @@ class BitmapDocument implements vscode.CustomDocument {
 				this.image = bitmap.DICOM.load(data);
 				break;
 
-			case 'DICOMDIR':
-				this.image = await dicomSeries(uri, data);
+			case 'DICOMDIR': {
+				// One series of the DICOMDIR (as a disc of scans has), which the DICOMDIR editor chose (the uri's query), as a volume of its
+				// slices (or its one image); with none chosen, the first
+				const series = dicomSeries(bitmap.DICOM.directory(data));
+				const id = /(?:^|&)series=([^&]*)/.exec(uri.query)?.[1];
+				const chosen = id === undefined ? series[0] : series.find(s => s.id === id);
+				if (!chosen)
+					throw new Error(id === undefined ? 'The DICOMDIR has no images.' : 'This series is no longer in the DICOMDIR.');
+
+				this.title = `${seriesLabel(chosen.record)} \u00b7 ${path.basename(path.dirname(uri.fsPath))}`;
+				const folder = vscode.Uri.joinPath(uri.with({query: ''}), '..');
+				const files = await Promise.all(chosen.record.children.flatMap(c => c.file ? [c.file] : []).map(f => vscode.workspace.fs.readFile(vscode.Uri.joinPath(folder, ...f))));
+				this.image = files.length === 1 ? bitmap.DICOM.load(files[0]) : bitmap.DICOM.volume(files);
 				break;
+			}
 
 			default:
 				throw new Error(`Unsupported file type: ${ext}`);
@@ -300,20 +372,35 @@ class BitmapDocument implements vscode.CustomDocument {
 		if (!result)
 			throw new Error('The image could not be read back from the editor.');
 		if ('data' in result)
-			return format.encode!(result, bitmap.Yielder(15, ()=>cancellation.isCancellationRequested), this);
+			return format.encode!(result, progressOf(cancellation), this).catch(e => { throw isAbort(e) ? new vscode.CancellationError() : e; });
 		return new Uint8Array(result);
 	}
 
-	async write(destination: vscode.Uri, cancellation: vscode.CancellationToken) {
+	// the image as the webview has it, as a DDS of blocks
+	async encodeBlocks(blocks: Blocks) {
+		const ed = BitmapViewerProvider.provider.getEditor(this);
+		const texture = ed && await ed.RPC({command: 'getBlocks', ...blocks});
+		if (!texture)
+			throw new Error('The image could not be read back from the editor.');
+		return bitmap.DDS.saveBlocks(texture);
+	}
+
+	// (`choose`: a .dds is written as the user chooses, which it is written as from then on)
+	async write(destination: vscode.Uri, cancellation: vscode.CancellationToken, choose = false) {
 		const format = saveFormats[extension(destination)];
 		if (!format)
 			throw new Error(`Bitmap Explorer can't save ${extension(destination) || 'this'} files; use Save As to choose another type.`);
 		if (extension(destination) === '.psd' && this.layersNotEditable)
 			throw new Error('The layers of this PSD cannot be edited (only RGB layers can), so saving would flatten it; use Save As to write it under another name.');
-		const bytes = await this.encode(format, cancellation);
+		const dds = extension(destination) === '.dds';
+		if (dds && choose)
+			this.blocks = await chooseBlocks(this.blocks);
+		const bytes = dds && this.blocks ? await this.encodeBlocks(this.blocks) : await this.encode(format, cancellation);
 		this.writing = true;
 		try {
 			await vscode.workspace.fs.writeFile(destination, bytes);
+			if (destination.toString() === this.uri.toString())
+				this.edited(true);
 		} finally {
 			// the watcher's event can come after the write returns
 			setTimeout(() => this.writing = false, 500);
@@ -324,165 +411,38 @@ class BitmapDocument implements vscode.CustomDocument {
 	// A backup of unsaved edits is the image as the page gave it (which is everything it has: layers, masks, blocks, guides), with what
 	// the document knows besides, serialized as it is rather than written as a file
 	static async backup(raw: RawImage, document: BitmapDocument) {
-		const backup: Backup = {raw, layersNotEditable: document.layersNotEditable};
+		const backup: Backup = {raw, layersNotEditable: document.layersNotEditable, blocks: document.blocks};
 		return new Uint8Array(await deflate(v8.serialize(backup), {level: 1}));
 	}
 	async restore(uri: vscode.Uri) {
-		const {raw, layersNotEditable}: Backup = v8.deserialize(await inflate(await vscode.workspace.fs.readFile(uri)));
+		const {raw, layersNotEditable, blocks}: Backup = v8.deserialize(await inflate(await vscode.workspace.fs.readFile(uri)));
 		// the picture the layers make (or a texture's faces or slices) is the image; the layers go to the page as a file's do
 		this.image				= new RawImage2({...raw, layers: undefined}, true);
 		this.layers				= raw.layers?.length ? raw.layers : undefined;
 		this.guides				= raw.guides;
+		this.channels			= raw.keptChannels;
 		this.spacing			= raw.spacing;
 		this.layersNotEditable	= layersNotEditable;
+		this.blocks				= blocks;
+	}
+
+	// the file as it would be saved now (see editedFiles)
+	async unsaved() {
+		const format = saveFormats[extension(this.uri)];
+		if (!format)
+			throw new Error(`${extension(this.uri)} is not written`);
+		return extension(this.uri) === '.dds' && this.blocks ? this.encodeBlocks(this.blocks) : this.encode(format, new vscode.CancellationTokenSource().token);
 	}
 
 	dispose(): void {
 		this.fileWatcher?.dispose();
+		if (this.edit !== undefined)
+			this.edited(true);
 	}
 }
 
-interface ShaderSource {
-	vert: string;
-	frag: string;
-}
-const shaders: Record<shaderType, ShaderSource> = {
-	'bg':		{ vert: 'bitmap.vert',	frag: 'background.frag'	},
-	'2d':		{ vert: 'bitmap.vert',	frag: 'bitmap.frag'		},
-	'array2d':	{ vert: 'bitmap.vert',	frag: 'array2d.frag'	},
-	'cube':		{ vert: 'cube.vert',	frag: 'cube.frag'		},
-	'cube2d':	{ vert: 'bitmap.vert',	frag: 'cube2d.frag'		},
-	'3d':		{ vert: 'volume.vert',	frag: 'volume.frag'		},
-	'3d2d':		{ vert: 'bitmap.vert',	frag: 'volume2d.frag'	},
-	'layer':	{ vert: 'layer.vert',	frag: 'layer.frag'		},
-	'composite':{ vert: 'bitmap.vert',	frag: 'composite.frag'	},
-	'planes':	{ vert: 'planes.vert',	frag: 'planes.frag'		},
-	'warp':		{ vert: 'bitmap.vert',	frag: 'warp.frag'		},
-	'blur':		{ vert: 'bitmap.vert',	frag: 'blur.frag'		},
-	'levels':	{ vert: 'bitmap.vert',	frag: 'levels.frag'		},
-	'gradient':	{ vert: 'bitmap.vert',	frag: 'gradient.frag'	},
-	'mix':		{ vert: 'bitmap.vert',	frag: 'mix.frag'		},
-	'glass':	{ vert: 'glass.vert',	frag: 'glass.frag'		},
-	'convolve':	{ vert: 'bitmap.vert',	frag: 'convolve.frag'	},
-	'flatten':	{ vert: 'bitmap.vert',	frag: 'flatten.frag'	},
-	'ink':		{ vert: 'bitmap.vert',	frag: 'ink.frag'		},
-	'effect':	{ vert: 'bitmap.vert',	frag: 'effect.frag'		},
-	'textwarp':	{ vert: 'layer.vert',	frag: 'textwarp.frag'	},
-};
 
-// the page of a webview: the shared styles, an import map for the utilities, the body and the script which runs it
-export function webviewPage(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, uri: (name: string) => vscode.Uri, script: string, title: string, body: JSX.Element[], bodyClass?: string, stylesheets: string[] = []) {
-	const nonce = Nonce();
-	const opts	= cascadeOptions(webviewPanel);
-	return '<!DOCTYPE html>' + JSX.render(
-		<html lang="en">
-			<head>
-				<meta charset="UTF-8" />
-				<meta name="viewport" content="width=device-width, initial-scale=1.0" />
-				<CSP
-					csp={[CSPdefault(assets.root), CSP.self, CSP.unsafe_inline]}
-					style={[CSPdefault(assets.root), CSP.self, CSP.unsafe_inline, vscode.Uri.parse('https://fonts.googleapis.com'), vscode.Uri.parse('https://cdn.jsdelivr.net'), vscode.Uri.parse('https://api.fontshare.com')]}
-					font={[CSPdefault(assets.root), CSP.self, vscode.Uri.parse('https://fonts.gstatic.com'), vscode.Uri.parse('https://cdn.jsdelivr.net'), vscode.Uri.parse('https://cdn.fontshare.com')]}
-					script={nonce}
-					img={[CSPdefault(assets.root), CSP.self, vscode.Uri.parse('data:')]}
-				/>
-				<ImportMap nonce={nonce} webview={webviewPanel.webview} map={{
-					"@isopodlabs/vscode_utils/webview/": assets.uri('node_modules/@isopodlabs/vscode_utils/dist/webview/'),
-					"@isopodlabs/maths/vector": assets.uri('node_modules/@isopodlabs/maths/esm/vector.js'),
-					"@isopodlabs/maths/quaternion": assets.uri('node_modules/@isopodlabs/maths/esm/quaternion.js'),
-					"@isopodlabs/maths/geometry": assets.uri('node_modules/@isopodlabs/maths/esm/geometry.js'),
-					"@isopodlabs/maths/linear": assets.uri('node_modules/@isopodlabs/maths/esm/linear.js'),
-					"@isopodlabs/binary": assets.uri('node_modules/@isopodlabs/binary/esm/index.js'),
-					"@isopodlabs/binary_ml/browser": assets.uri('node_modules/@isopodlabs/binary_ml/esm/browser.js'),
-					"@isopodlabs/xml": assets.uri('node_modules/@isopodlabs/xml/esm/xml.js'),
-					"@isopodlabs/binary_fonts": assets.uri('node_modules/@isopodlabs/binary_fonts/esm/browser.js'),
-					"@isopodlabs/binary_fonts/curves": assets.uri('node_modules/@isopodlabs/binary_fonts/esm/curves.js'),
-				}} />
-				<link rel="stylesheet" type="text/css" href={uri('node_modules/@isopodlabs/vscode_utils/assets/shared.css')}/>
-				{stylesheets.map(name => <link rel="stylesheet" type="text/css" href={uri(name)}/>)}
-				<link rel="stylesheet" type="text/css" href={uri('assets/bitmap.css')}/>
-				<link rel="stylesheet" type="text/css" href={uri('assets/cascade.css')}/>
-
-				<title>{title}</title>
-			</head>
-			<body class={bodyClass} style={`--cascade-size:${opts.size}px;--cascade-scale:${opts.size / 32};--cascade-magnify:${opts.magnify};--cascade-glass:${opts.glass ? 1 : 0}`}>
-				{body}
-				<script type="module" nonce={nonce} src={uri(script)} />
-			</body>
-		</html>
-	);
-}
-
-
-const models: Record<string, {url: string, sha256: string}> = {
-	'sam-encoder':			{url: 'https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx',										sha256: '580f5fb648ea1062c0aabc26217aed56921985f03f0cbbd852bba81d760cc749'},
-	'lama':					{url: 'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx',														sha256: '1faef5301d78db7dda502fe59966957ec4b79dd64e16f03ed96913c7a4eb68d6'},
-	'esrgan':				{url: 'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx',					sha256: '1940a93ee08283a0a7286183186357b1688fe9fa8ede74604b424586aaddf112'},
-	'sam-decoder':			{url: 'https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx',										sha256: '93915fc7c993ab9d59ab8c9ccd3bce37f7509c81ab4150a74abd4d2abbd8570d'},
-	'style-mosaic':			{url: 'https://github.com/onnx/models/raw/main/validated/vision/style_transfer/fast_neural_style/model/mosaic-9.onnx',			sha256: 'fa646dedade881243f8d5a2ceb7de2b93675b21fc24f7482894ac4851a9a0a47'},
-	'style-candy':			{url: 'https://github.com/onnx/models/raw/main/validated/vision/style_transfer/fast_neural_style/model/candy-9.onnx',			sha256: '9d11a3529d1e547da6ae07201d93484dbab2ec0a3614535752c8f40f0fe2968a'},
-	'style-rain-princess':	{url: 'https://github.com/onnx/models/raw/main/validated/vision/style_transfer/fast_neural_style/model/rain-princess-9.onnx',	sha256: '4162912e6f75fedef6f810ae989b9e10d3d5d43308dab34b027c850cf255e152'},
-	'style-udnie':			{url: 'https://github.com/onnx/models/raw/main/validated/vision/style_transfer/fast_neural_style/model/udnie-9.onnx',			sha256: '8656b6ce7dec8f22ee13c2d557d6b67bd6f550dde88d0f2e7c9972aeb765cc0d'},
-	'style-pointilism':		{url: 'https://github.com/onnx/models/raw/main/validated/vision/style_transfer/fast_neural_style/model/pointilism-9.onnx',		sha256: '5ee2b8d4d6bc60a777f54e0fe96a1b717360a004b79d56c67390d4a975b14d98'},
-	// AdaIN, a style from any picture (github.com/naoto0804/pytorch-AdaIN, MIT): VGG-19 as its encoder, and its decoder, as PyTorch checkpoints
-	'adain-vgg':			{url: 'https://github.com/naoto0804/pytorch-AdaIN/releases/download/v0.0.0/vgg_normalised.pth',									sha256: '804ca2835ecf7539f0cd2a7ac3c18ce81e6f8468969ae7117ac0c148d286bb4a'},
-	'adain-decoder':		{url: 'https://github.com/naoto0804/pytorch-AdaIN/releases/download/v0.0.0/decoder.pth',										sha256: '379ca41d59f3a37eed3599bbbc2560c19da5c458870a5ffd3a9dd41aa88f9472'},
-};
-
-type ModelName = keyof typeof models;
-
-let storage: vscode.Uri;
-function setModelStorage(uri: vscode.Uri) {
-	storage = uri;
-}
-
-const sha256 = (data: Uint8Array) => crypto.createHash('sha256').update(data).digest('hex');
-
-export async function modelBytes(name: ModelName) {
-	const {url, sha256: hash} = models[name];
-	const file = vscode.Uri.joinPath(storage, 'models', url.slice(url.lastIndexOf('/') + 1));
-
-	try {
-		const data = await vscode.workspace.fs.readFile(file);
-		if (sha256(data) === hash)
-			return data;
-	} catch {
-		// not fetched yet
-	}
-
-	const host = new URL(url).host;
-	if (await vscode.window.showInformationMessage(`This tool runs a neural network that is downloaded once from ${host} and kept on this machine.`, {modal: true}, 'Download') !== 'Download')
-		throw new Error('The model was not downloaded.');
-
-	return vscode.window.withProgress({location: vscode.ProgressLocation.Notification, title: `Downloading ${name}`}, async progress => {
-		const response = await fetch(url);
-		if (!response.ok || !response.body)
-			throw new Error(`Downloading ${url} failed: ${response.status} ${response.statusText}`);
-
-		// read as it comes, so that how much has come can be shown (as a share of all of it, where the server says how much that is)
-		const total = Number(response.headers.get('content-length')) || 0, parts: Uint8Array[] = [], reader = response.body.getReader();
-		const mb = (n: number) => (n / 2 ** 20).toFixed(1);
-		let got = 0;
-		for (;;) {
-			const {done, value} = await reader.read();
-			if (done)
-				break;
-			parts.push(value);
-			got += value.length;
-			progress.report(total ? {increment: value.length / total * 100, message: `${mb(got)} of ${mb(total)} MB`} : {message: `${mb(got)} MB`});
-		}
-		const data = new Uint8Array(got);
-		parts.reduce((at, p) => (data.set(p, at), at + p.length), 0);
-		if (sha256(data) !== hash)
-			throw new Error(`${url} is not the file this extension expects.`);
-		await vscode.workspace.fs.createDirectory(vscode.Uri.joinPath(storage, 'models'));
-		await vscode.workspace.fs.writeFile(file, data);
-		return data;
-	});
-}
-
-
-class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
+class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageInRpc> {
 	constructor(
 		webviewPanel: vscode.WebviewPanel,
 		assets: webview.Assets,
@@ -514,15 +474,16 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 	// markup the page has made of the picture: written to a file of the user's choosing, and opened in the SVG editor
 	async command(message: MessageOut) {
 		switch (message.command) {
-			case 'getShaders': {
+			case 'getShader': {
 				return {
-					vert: await readShader(this.localUri('assets/' + shaders[message.type].vert)),
-					frag: await readShader(this.localUri('assets/' + shaders[message.type].frag)),
+					asset: await readShader(this.localUri('assets/' + message.name)),
 				};
 			}
-
 			case 'installedFonts':
-				return installedFonts();
+				return installedFonts(message.local);
+
+			case 'askText':
+				return vscode.window.showInputBox({prompt: message.prompt, value: message.value});
 
 			case 'model': {
 				const data = await modelBytes(message.name);
@@ -534,6 +495,9 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 
 			case 'fontData':
 				return fontData(message.family, message.bold, message.italic, message.text);
+
+			case 'makeFont':
+				return makeFont(message.font);
 
 			case 'loadFonts':
 				return fontStylesheets(message.families);
@@ -549,21 +513,65 @@ class BitmapViewer extends webview.Panel<MessageOut, MessageIn, MessageRpc> {
 			case 'error':
 				vscode.window.showErrorMessage(message.message);
 				break;
+			case 'openImage': {
+				// opened unsaved, so that Save As is what chooses the file
+				const base = path.posix.basename(this.document.uri.path, path.posix.extname(this.document.uri.path));
+				await BitmapViewerProvider.open(`${base}${message.suffix}.png`, new RawImage2({width: message.width, height: message.height, data: new Uint8ClampedArray(message.data)}));
+				break;
+			}
 			case 'saveSvg': {
 				// opened unsaved, so that Save As is what chooses the file
 				const base = this.document.uri;
-				await openSvg(path.posix.basename(base.path, path.posix.extname(base.path)) + '.svg', message.text);
+				const name = path.posix.basename(base.path, path.posix.extname(base.path)) + '.svg';
+				// the SVG editor may be another extension's; without it, the SVG is text
+				if (hasEditor('svg.viewer'))
+					await vscode.commands.executeCommand('svg.openText', name, message.text);
+				else
+					await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({language: 'xml', content: message.text}));
 				break;
 			}
 		}
 	}
 
+	// (a DDS of blocks goes as its first level's blocks, a picture of Y, Cb and Cr as its planes: the page makes them pixels)
 	async upload() {
-		const image = this.document.image, {layers, guides, spacing} = this.document;
-		if (image)
-			this.postMessage({command: 'load', image: {...await pixelsOf(image), type: image.type, depth: image.depth, layers, guides, spacing}});
+		const image = this.document.image, {layers, guides, channels: keptChannels, spacing} = this.document, blocks = image instanceof bitmap.DDS && image.blocks;
+		const planes = !blocks && image && await planesOf(image);
+		if (blocks)
+			this.postMessage({command: 'load', image: {...blocks, mips: [blocks.mips[0].slice()]}});
+		else if (planes)
+			this.postMessage({command: 'load', image: {...planes, orientation: image.orientation}});
+		else if (image)
+			this.postMessage({command: 'load', image: {...await pixelsOf(image), type: image.type, depth: image.depth, layers, guides, keptChannels, spacing, orientation: image.orientation}});
 	}
 }
+
+const escapeHtml = (s: string) => s.replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+
+// The picture as a page of its own in the browser, which asks to print it as it opens (the browser's dialog is where the printer is
+// chosen: VS Code has no print API, and a webview cannot print).
+async function printBitmap() {
+	const editor = activeEditor<BitmapViewer>();
+	const png = editor && await editor.RPC({command: 'getTexture', type: 'image/png'});
+	if (!png || 'data' in png)
+		return void vscode.window.showErrorMessage('There is no picture to print.');
+	const name = path.posix.basename(editor.document.uri.path);
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'bitmap-print-'));
+	const file = path.join(dir, 'print.html');
+	await fs.promises.writeFile(file, `<!doctype html>
+<html><head><meta charset="utf-8"><title>${escapeHtml(name)}</title>
+<style>
+@page { margin: 10mm; }
+html, body { margin: 0; height: 100%; }
+body { display: flex; align-items: center; justify-content: center; }
+img { max-width: 100%; max-height: 100vh; object-fit: contain; image-rendering: auto; }
+@media print { img { max-height: 100vh; } }
+</style></head>
+<body><img src="data:image/png;base64,${Buffer.from(png).toString('base64')}" onload="setTimeout(() => print(), 100)"></body></html>`);
+	await vscode.env.openExternal(vscode.Uri.file(file));
+}
+
+const IMAGE_OPS = ['fill', 'clear', 'invert', 'flipHorizontal', 'flipVertical', 'rotateClockwise', 'rotateAnticlockwise', 'crop', 'selectAll', 'deselect', 'newLayer', 'deleteLayer', 'raiseLayer', 'lowerLayer', 'mergeDown', 'mergeVisible', 'flattenImage', 'toCubemap'];
 
 export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 	static provider: BitmapViewerProvider;
@@ -579,10 +587,20 @@ export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 	constructor(private readonly context: vscode.ExtensionContext) {
 		BitmapViewerProvider.provider = this;
 		this.assets = new webview.Assets(context.extensionUri);
-		setModelStorage(context.globalStorageUri);
+		// the whole-image operations (from the title menu), done by the viewer; only its menu offers them, so the active viewer is one
+		// that takes them
+		const imageOp = (op: string) => () => activeEditor<{postMessage(message: MessageIn): unknown}>()?.postMessage({command: 'imageOp', op});
 		context.subscriptions.push(
 			vscode.window.registerCustomEditorProvider('bitmap.viewer', this, { webviewOptions: { retainContextWhenHidden: true } }),
+			...IMAGE_OPS.map(op => vscode.commands.registerCommand(`bitmap.${op}`, imageOp(op))),
+			vscode.commands.registerCommand('bitmap.new', newBitmap),
+			vscode.commands.registerCommand('bitmap.print', printBitmap),
 		);
+		// an image being edited, unsaved, read as it would be saved (a .scad's texture(), say)
+		editedFiles.sources.add(full => {
+			const doc = [...this.editors].map(e => e.document).find(d => d.edit !== undefined && d.uri.scheme === 'file' && d.uri.fsPath === full);
+			return doc && {version: doc.edit!, bytes: () => doc.unsaved()};
+		});
 	}
 
 	private async reloadDocument(document: BitmapDocument) {
@@ -602,11 +620,12 @@ export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 	}
 
 	async saveCustomDocumentAs(document: BitmapDocument, destination: vscode.Uri, cancellation: vscode.CancellationToken) {
-		await document.write(destination, cancellation);
+		await document.write(destination, cancellation, true);
 	}
 
 	async revertCustomDocument(document: BitmapDocument, cancellation: vscode.CancellationToken) {
 		await this.reloadDocument(document);
+		document.edited(true);
 	}
 
 	async backupCustomDocument(document: BitmapDocument, context: vscode.CustomDocumentBackupContext, cancellation: vscode.CancellationToken) {
@@ -639,14 +658,19 @@ export class BitmapViewerProvider implements vscode.CustomEditorProvider {
 	}
 
 	async resolveCustomEditor(document: BitmapDocument, webviewPanel: vscode.WebviewPanel): Promise<void> {
-		const editor: BitmapViewer = new BitmapViewer(webviewPanel, this.assets, document, label => this._onDidChangeCustomDocument.fire({
-			document,
-			label,
-			undo: () => { editor.postMessage({ command: 'undo' }); },
-			redo: () => { editor.postMessage({ command: 'redo' }); },
-		}));
+		const editor: BitmapViewer = new BitmapViewer(webviewPanel, this.assets, document, label => {
+			this._onDidChangeCustomDocument.fire({
+				document,
+				label,
+				undo: () => { editor.postMessage({ command: 'undo' }); document.edited(); },
+				redo: () => { editor.postMessage({ command: 'redo' }); document.edited(); },
+			});
+			document.edited();
+		});
 		this.editors.add(editor);
 		setActiveViewer(editor);
+		if (document.title)
+			webviewPanel.title = document.title;
 
 		webviewPanel.onDidDispose(() => {
 			this.editors.delete(editor);

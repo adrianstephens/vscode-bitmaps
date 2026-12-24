@@ -89,6 +89,8 @@ const model = path.join(__dirname, '../../../packages/binary_ml/assistant/models
 	const load = async () => {
 		await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [lay('back', 0, 0, 100, 80, [255, 255, 255, 255]), marked]}});
 		await pause(500);
+		await items.choose(page, ['Layer', 'Document']);		// (what is flipped or turned is all of it)
+		await pause(200);
 		r = await raw();
 	};
 	const colours = () => {

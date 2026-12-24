@@ -1,24 +1,39 @@
 import { handleResult, sendResult, RpcMessage, createElement, $ } from '@isopodlabs/vscode_utils/webview/shared.js';
 import { float2, float3, float3x3, float4, float4x4, normalise, lerp, orthonormalise, matmulExt } from '@isopodlabs/maths/vector';
 import { unitQuaternion } from '@isopodlabs/maths/quaternion';
-import type { psd } from '@isopodlabs/binary_bitmaps';
+import type { psd, dds, YCbCrColour } from '@isopodlabs/binary_bitmaps';
+import type { curveVertex } from '@isopodlabs/planar';
 
-import { ShaderProgram, cubeGeometry, bitmapToImage, getImageData, getPixel, Pixels, createPixels, imageRect, imageSize, resizePixels, dupPixels, sampleMax, imageType, PixelStorage } from '../common/opengl.js';
+import { ShaderProgram, cubeGeometry } from '../common/opengl.js';
+import { getPixel, Pixels, createPixels, imageRect, imageSize, resizePixels, dupPixels, sampleMax, imageType, PixelStorage, slicePixels, imageChannels } from '../common/pixels.js';
+import type { DepthPixels } from './view3d.js';
 import { RGBA, asRGBA, greyRGBA, clamp, luma, loadRGBA, linearise, srgbEncode } from '../common/colour.js';
 import { Selection } from './bitmapSelection.js';
-import { type TransformSession } from './transform.js';
-import { SheetFan, SheetFanHost, Placement } from './sheetfan.js';
-import { type CascadeOptions, CascadeItem, CascadeDrag, toggleItem, sliderItem, choiceItem, svgFace, valueFace, swatchFace, reversedDrag, icons as cascadeIcons } from '../common/cascade.js';
-import { canvas3d, shader, warpPixels, warpSelected, liftSelection, drawQuad, thumbnail, bytePixels, greyToColour } from './raster.js';
+import { type TransformSession, Transformer } from './transform.js';
+import { View3D, type View3DHost, type Placement } from './view3d.js';
+import { type CascadeOptions, CascadeItem, CascadeDrag, toggleItem, sliderItem, choiceItem, opItem, svgFace, valueFace, swatchFace, reversedDrag, icons as cascadeIcons } from '../common/cascade.js';
+import { canvas3d, shader, warpPixels, warpSelected, liftSelection, drawQuad, thumbnail, bytePixels, colourPixels, greyToColour, alphaExtent, bitmapToImage, getImageData, createTextureFromImage, simpleTransform } from './raster.js';
 import { carriedBounds, shiftCarry, planar, transformIcons } from '../common/transformbox.js';
 import { Orbit, OrbitHooks, DEFAULT_FOVY } from '../common/orbit.js';
 import { Gizmo } from '../common/gizmo.js';
-import { Input, Place, InputLayer } from '../common/navigate.js';
-import { type Put, isImage, AtlasMode, sliceAtlas, programBG, programLayer, loadPrograms, postMessage, planeMvp, flatView, menuIcon, Mode, View, PictureMode, layerChooser, mode, viewItem, receivedPixels, type SentPixels, type ValuesInfo, BYTES } from './modes.js';
-import { LayeredMode, viewToggle, stackIcon } from './layers/layers.js';
+import { Input, Place, InputLayer, type At, type Press } from '../common/navigate.js';
+import { type Put, type Dropped, type CloneSource, PanMode, PictureMode, isImage, programBG, programLayer, loadPrograms, postMessage, planeMvp, flatView, menuIcon, Mode, Values, mode, viewItem, receivedPixels, ByteValues, type KeptChannel, keptChannel } from './modes.js';
+import { LayeredMode, viewToggle, stackIcon, depthIcon } from './layers/layers.js';
+import { depthMap } from './neural.js';
+import { fromBlocks, fromPlanar, toBlocks } from './blocks.js';
 
-export {type SentPixels, type ValuesInfo}
-//import { upscale, upscaleItem } from '../neural.js';
+export type SentPixels = Pixels<1 | 4, Uint8ClampedArray<ArrayBuffer> | Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> | Uint16Array<ArrayBuffer> | Float32Array<ArrayBuffer>>
+
+
+// What a picture's values are, if it says: those shown black and white (the lowest white when min > max: MONOCHROME1), their units,
+// and whether they are measured (a scan's) and not a picture's grey (0 black, 1 or 255 white); or, for colour, whether it is linear
+// light (HDR, which may go beyond 1)
+export interface ValuesInfo {
+	window?:	{min: number, max: number};
+	units?:		string;
+	linear?:	boolean;
+	measured?:	boolean;
+}
 
 //-----------------------------------------------------------------------------
 // what crosses between the extension and the page
@@ -36,9 +51,22 @@ export type LayerData = SentPixels & {
 	clipped?:	boolean;
 	blocks?:	psd.LayerBlocks;	// the file's further information about the layer (a PSD's tagged blocks), kept for writing back
 	mask?:		{left: number, top: number, width: number, height: number, default: number, disabled: boolean, inverted: boolean, unlinked?: boolean, density?: number, feather?: number, data: ArrayBuffer};
+	nearness?:	Float32Array<ArrayBuffer>;	// how near each pixel looks (0..1, the nearest 1), as many as the layer has pixels
 	vectorMaskDensity?:	number;		// the vector mask's (which is in the blocks): 0..255
 	vectorMaskFeather?:	number;		// in pixels
 };
+
+// A channel a picture keeps beside its colour (an alpha channel: a selection saved, a depth map; or a spot colour's ink), as it crosses between
+// the extension and the page: how selected each pixel is (0..1, as many as the picture has pixels), and how its file shows it (see Channel in
+// binary_bitmaps)
+export interface ChannelData {
+	name:		string;
+	data:		Float32Array<ArrayBuffer>;
+	spot?:		boolean;
+	colour?:	[number, number, number];
+	opacity?:	number;
+	inverted?:	boolean;
+}
 
 // A picture as it crosses between the extension and the page, both ways (to load it, and what getTexture gives back): its pixels as they
 // are sent (colour, not premultiplied; or one channel of grey, with what the values are and the window they are seen through), a
@@ -51,14 +79,27 @@ export type RawImage = SentPixels & {
 	// a picture of layers has them too, bottom first, each cut down to what is not transparent; `data` is then what they make
 	layers?:	LayerData[];
 	guides?:	psd.Guide[];	// lines across the picture, for a file that keeps them (a PSD)
+	keptChannels?:	ChannelData[];	// the channels it keeps beside its colour, for a file that keeps them (a PSD)
+	orientation?: number;	// 1 to 8, as EXIF's Orientation has it, if the file says: the page shows the picture turned or flipped by it (it is not in what is saved)
 };
+
+// A picture as its planes of Y, Cb and Cr (and A), each its own size, as an Image of binary_bitmaps has them (bytes, or more than 8 bits
+// scaled to 16), with how they are made RGB (its `colour`): for the page to make that (see blocks.ts)
+export interface PlanesImage {
+	width:	number;
+	height:	number;
+	colour:	YCbCrColour;
+	orientation?: number;	// (as a RawImage's)
+	planes:	{width: number, height: number, samples: Uint8Array<ArrayBuffer> | Uint16Array<ArrayBuffer>}[];
+}
 
 function makeRawImage(image: Pixels, about: Pick<RawImage, 'type' | 'depth' | 'values' | 'spacing'>): RawImage {
 	const {width, height} = image, data = image.data.slice();
 	return {
 		...image.channels === 1 ? {data, width, height, channels: 1} as const : {data, width, height},
 		...about,
-		guides: Mode.guides.list.map(g => ({...g}))
+		guides:		Mode.guides.list.map(g => ({...g})),
+		keptChannels:	Mode.channelsData(),
 	};
 }
 
@@ -77,21 +118,33 @@ export interface GlyphRun {
 	chars:		{ch: string, x: number}[];	// each from the run's start, with the kerning and tracking the text was set with
 }
 
-export type shaderType = 'bg'|'2d'|'array2d'|'3d'|'3d2d'|'cube'|'cube2d'|'layer'|'composite'|'planes'|'warp'|'blur'|'levels'|'convolve'|'flatten'|'ink'|'effect'|'textwarp'|'gradient'|'mix'|'glass';
+/** A font to be made: named after a family, of characters' outlines (y up, quadratic) and advances, in units of an em of `upm` */
+export interface NewFont {
+	family:		string;
+	bold:		boolean;
+	italic:		boolean;
+	upm:		number;
+	glyphs:		{code: number, curve: curveVertex[], advance: number}[];
+}
+
+//export type shaderType = 'bg'|'2d'|'array2d'|'3d'|'3d2d'|'cube'|'cube2d'|'layer'|'composite'|'planes'|'warp'|'blur'|'levels'|'convolve'|'flatten'|'ink'|'effect'|'textwarp'|'gradient'|'mix'|'glass';
 export type MessageOut =
 	| {command: 'ready'}
 	| {command: 'error', message: string}
-	| {command: 'getShaders', type: shaderType, requestId: number}//result: {vert: string, frag: string}};
+	| {command: 'getShader', name: string, requestId: number}//result: {asset: string}};
 	| {command: 'saveSvg', text: string}	// markup to be saved as a file and opened in the SVG editor
-	| {command: 'installedFonts', requestId: number}	//result: InstalledFont[] (family, style and PostScript name of each font the machine has)
-	| {command: 'model', name: 'sam-encoder' | 'sam-decoder' | 'lama' | 'esrgan' | `style-${'mosaic' | 'candy' | 'rain-princess' | 'udnie' | 'pointilism'}` | 'adain-vgg' | 'adain-decoder', requestId: number}	//result: ArrayBuffer (the network's ONNX file, which the extension fetches the first time)
+	| {command: 'openImage', suffix: string, width: number, height: number, data: Uint8ClampedArray<ArrayBuffer>}	// a picture made from this one (a stereo pair, rgba bytes) opened as a new one, unsaved: named as this one, with the suffix
+	| {command: 'installedFonts', local: boolean, requestId: number}	//result: InstalledFont[] (just those with files here if `local`: family, style and PostScript name of each font the machine has)
+	| {command: 'model', name: 'sam-encoder' | 'sam-decoder' | 'lama' | 'esrgan' | `style-${'mosaic' | 'candy' | 'rain-princess' | 'udnie' | 'pointilism'}` | 'adain-vgg' | 'adain-decoder' | 'glyph-reader' | 'glyph-writer', requestId: number}	//result: ArrayBuffer (the network's ONNX file, which the extension fetches the first time)
 	| {command: 'loadFonts', families: string[], requestId: number}	//result: ({hrefs: string[], faces: {weight: number, italic: boolean}[]} | undefined)[] (for each family, the stylesheets that make it usable by the page and its faces, which with no stylesheets it asks for as data (fontData); none for one it draws by name)
 	| {command: 'fontData', family: string, bold: boolean, italic: boolean, text: string, requestId: number}	//result: ArrayBuffer | undefined (the font file of a family the page does not draw by name, in a face, with at least the characters of `text`)
+	| {command: 'makeFont', font: NewFont, requestId: number}	//result: InstalledFont (the font made, which is kept, in a family of its own)
 	| {command: 'glyphOutlines', runs: GlyphRun[], requestId: number}	//result: {curve: curveVertex[], missing: number} (the text as contours of cubics, in the runs' units)
+	| {command: 'askText', prompt: string, value: string, requestId: number}	//result: string | undefined (what the user typed, asked with `prompt` and given `value` to begin with; undefined if they gave up)
 	| {command: 'edited', label: string};	// the image has been changed, undoably
 
 export type MessageIn =
-	| {command: 'load', image: RawImage}
+	| {command: 'load', image: RawImage | dds.BlockTexture | PlanesImage}	// (a DDS of blocks as its blocks, a picture of Y, Cb and Cr as its planes: see blocks.ts)
 	| {command: 'loadTexture', data: ArrayBuffer, mimeType: string}
 	| {command: 'imageOp', op: string, params?: Record<string, any>}	// do a whole-image editing operation, or one to the layers
 	| {command: 'undo'}
@@ -99,10 +152,12 @@ export type MessageIn =
 	| {command: 'fitToWindow'}
 	| {command: 'cascadeOptions'} & CascadeOptions;
 
-export type MessageRpc =
+export type MessageInRpc =
 	// The image as a file of the given type, which a canvas can write (PNG, JPEG); or, for RAW_IMAGE, its raw pixels,
 	// for the extension to write as whatever else it likes
 	| {command: 'getTexture', type: string, result: ArrayBuffer | RawImage}
+	// the picture as a DDS's blocks of `format`, made on the GPU, with that many levels of mipmaps (0: all)
+	| {command: 'getBlocks', format: dds.BlockFormat, levels: number, result: dds.BlockTexture}
 
 
 //-----------------------------------------------------------------------------
@@ -110,7 +165,7 @@ export type MessageRpc =
 //-----------------------------------------------------------------------------
 
 // colour in floats, 0..1 (16 bits)
-class FloatView extends View {
+class FloatValues extends Values {
 	readonly min = 0;
 	readonly max = 1;
 	protected decode(c: number) { return c; }
@@ -142,7 +197,7 @@ const TONES = [
 	['reinhard', 'Rein', 'Reinhard (by luminance)'],
 	['aces', 'ACES', 'Filmic (ACES)'],
 ] as const;
-class HdrView extends FloatView {
+class HdrValues extends FloatValues {
 	override linear = true;
 	exposure = 0;
 	tone: typeof TONES[number][0] = 'aces';
@@ -158,6 +213,7 @@ class HdrView extends FloatView {
 	}
 	override items(changed: () => void): CascadeItem[] {
 		return [
+			...super.items(changed),
 			sliderItem({caption: 'Exposure', label: 'EV', min: -10, max: 10, resolution: 0, markers: 11, format: v => `${v > 0 ? '+' : ''}${+v.toFixed(2)}`,
 				get: () => this.exposure, set: v => { this.exposure = v; changed(); }}),
 			choiceItem({caption: 'Tone', get: () => this.tone, set: v => { this.tone = v; changed(); }},
@@ -169,21 +225,35 @@ class HdrView extends FloatView {
 	}
 }
 
-// the windows radiologists look at a CT scan through: [level, width] in Hounsfield units
-const HU_WINDOWS: Record<string, [number, number]> = {
-	'Soft tissue': [40, 400],
-	Lung:	[-600, 1500],
-	Bone:	[400, 1800],
-	Brain:	[40, 80],
-};
-
 // A picture of one channel of values: seen through a window (its min black and its max white, so the other way about when min > max),
 // in the values' own units; with the least and most of them (`range`), which the menu's sliders span. A colour is put in as the value
 // its grey is seen as, unless a value was taken (by the eyedropper) or set
-export class GreyView extends View implements ValuesInfo {
+
+function falseColourMap(points: number[][] | undefined): ColourMap | undefined {
+	return points && {data: colourMapData(points), window: {min: HU_MIN - 0.5, max: HU_MIN - 0.5 + HU_RANGE}, clear: points[points.findIndex(p => p[4] > 0) - 1]?.[0] ?? HU_MIN};
+}
+// a colour map as HU_RANGE colours, for its texture; and as a face (its colours, where it is not clear)
+function colourMapData(points: number[][]) {
+	const data = new Float32Array(HU_RANGE * 4);
+	for (let i = 0, j = 0; i < HU_RANGE; i++) {
+		const hu = HU_MIN + i;
+		while (j < points.length - 2 && points[j + 1][0] <= hu)
+			j++;
+		const [a, b] = [points[j], points[j + 1]];
+		const t = clamp((hu - a[0]) / (b[0] - a[0]), 0, 1);
+		for (let c = 0; c < 4; c++)
+			data[i * 4 + c] = a[c + 1] + (b[c + 1] - a[c + 1]) * t;
+	}
+	return data;
+}
+const colourMapFace = (points: number[][]) => swatchFace(`linear-gradient(90deg, ${points.filter(p => p[4] > 0).map(p => `rgb(${p.slice(1, 4).map(c => Math.round(c * 255))})`)})`);
+
+export class GreyValues extends Values implements ValuesInfo {
 	measured?:		boolean;
 	window:			{min: number, max: number};
 	range:			{min: number, max: number};
+	protected map?:	ColourMap;
+	private colours?:	WebGLTexture;	// (the map's, made when the shaders are first told of it, on unit 2; again if given back, as a view may outlast a mode)
 	private full:	number;		// (white in its array: 255 in bytes, 1 in floats)
 	private array:	new (n: number) => PixelStorage;
 
@@ -215,9 +285,12 @@ export class GreyView extends View implements ValuesInfo {
 	private valueOf(grey: number) {
 		return this.window.min + grey * (this.window.max - this.window.min);
 	}
-	// value i, as the grey (0..1) it is seen as
+	// value i, as the grey (0..1) it is seen as; or, mapped, as opaque as its colour
 	at(image: Pixels, i: number) {
-		return clamp((image.data[i] - this.window.min) / (this.window.max - this.window.min), 0, 1);
+		if (!this.map)
+			return clamp((image.data[i] - this.window.min) / (this.window.max - this.window.min), 0, 1);
+		const {data, window} = this.map, n = data.length / 4;
+		return data[clamp(Math.floor((image.data[i] - window.min) / (window.max - window.min) * n), 0, n - 1) * 4 + 3];
 	}
 	ink(colour: RGBA, stops: number, value: number | undefined) {
 		return greyRGBA(value ?? this.valueOf(luma(colour) / 255), this.full);
@@ -236,8 +309,20 @@ export class GreyView extends View implements ValuesInfo {
 	}
 	// (the ends, as the texture has the values: bytes are 0..1 in it)
 	override uniforms(image: Pixels) {
-		const scale = 1 / sampleMax(image);
-		return {...super.uniforms(image), u_grey: true, u_window: [this.window.min * scale, this.window.max * scale]};
+		const scale = 1 / sampleMax(image), map = this.map;
+		if (map)
+			canvas3d.bindTexture2D(this.colours ??= canvas3d.createTexture(map.data.length / 4, 1, map.data, {format: 'rgba16f', min: 'linear', mag: 'linear'}), 2);
+		return {...super.uniforms(image), u_grey: true, u_window: [this.window.min * scale, this.window.max * scale],
+			...map && {u_mapped: true, u_map: [map.window.min * scale, map.window.max * scale], u_clear: map.clear * scale}};
+	}
+	protected setMap(map: ColourMap | undefined) {
+		this.dispose();
+		this.map = map;
+	}
+	override dispose() {
+		if (this.colours)
+			canvas3d.deleteTexture(this.colours);
+		this.colours = undefined;
 	}
 	override text(pixel: RGBA) {
 		return `${+pixel.r.toPrecision(6)}${this.units ? ' ' + this.units : ''}`;
@@ -265,77 +350,417 @@ export class GreyView extends View implements ValuesInfo {
 	}
 }
 
-// Hounsfield units (a CT scan's), which a colour map colours (in 3D by it, flat as a tint of the grey): its texture is made when the
-// shaders are first told of it, on unit 2 (and made again if it was given back, as a view may outlast a mode)
-export class HUGreyView extends GreyView {
-	colourMap				= 'none';		// one of COLOUR_MAPS, or none
-	private clear			= HU_MIN;		// the colour map is clear up to this value (3D skips those voxels)
-	private colourData?:	Float32Array<ArrayBuffer>;		// (whose opacities say which voxel the pointer is on)
-	private colours?:		WebGLTexture;
+// Hounsfield units (a CT scan's): a radiologist's windows, and colour maps of what the voxels are of (made for 3D; flat they tint the grey)
+
+// Colour maps for a CT scan, Points of [HU, red, green, blue, opacity (of a voxel's depth)], straight between.
+// Hounsfield units:
+// air: 	-1000
+// fat: 	~-100
+// water:	0,
+// soft tissue (organs, muscle, blood): 20 - 80
+// bone:	300+
+
+// the windows radiologists look at a CT scan through: [level, width] in Hounsfield units
+const HU_WINDOWS: Record<string, [number, number]> = {
+	'Soft tissue': [40, 400],
+	Lung:	[-600, 1500],
+	Bone:	[400, 1800],
+	Brain:	[40, 80],
+};
+
+const COLOUR_MAPS: Record<string, {caption: string, points: number[][]}> = {
+	tissue: { caption: 'Fat, soft tissue and bone', points: [
+		[-1024, 0, 0, 0, 0],			//OFF
+		[-400, 0.95, 0.8, 0.45, 0],		[-150, 0.95, 0.8, 0.45, 0.002], [-50, 0.95, 0.8, 0.45, 0.002],	//FAT
+		[-15, 0.5, 0.6, 0.9, 0],		[20, 0.75, 0.22, 0.18, 0.006],
+		[90, 0.85, 0.35, 0.3, 0.012],	[180, 0.95, 0.88, 0.75, 0.15],
+		[400, 1, 0.97, 0.9, 0.9],		[3071, 1, 1, 1, 1]	// BONE
+	]},
+	organs: { caption: 'Soft tissue and bone', points: [
+		[-1024, 0, 0, 0, 0],			//OFF
+		[-10, 0.75, 0.22, 0.18, 0],		[20, 0.75, 0.22, 0.18, 0.008],	[90, 0.9, 0.4, 0.3, 0.016], [180, 0.95, 0.88, 0.75, 0.2],
+		[400, 1, 0.97, 0.9, 1],			[3071, 1, 1, 1, 1]	//BONE
+	]},
+	bone: { caption: 'Bone', points: [
+		[-1024, 0, 0, 0, 0],			//OFF
+		[150, 0.9, 0.8, 0.65, 0],		[250, 0.95, 0.88, 0.75, 0.4],	[500, 1, 0.97, 0.9, 1],			[3071, 1, 1, 1, 1]	//BONE
+	]},
+	skin: { caption: 'Skin', points: [
+		[-1024, 0, 0, 0, 0],			//OFF
+		[-500, 0.95, 0.75, 0.62, 0],	[-250, 0.95, 0.75, 0.62, 1],	[3071, 0.95, 0.75, 0.62, 1]	//SKIN
+	]},
+};
+
+const HU_MIN = -1024, HU_RANGE = 4096;		// (the colour maps' range, one texel a unit)
+
+// Colours (red, green, blue, opacity) of values: n of them spanning a window, its min at the first's edge and max at the last's (so value
+// min + (i + 0.5) / n of the way is colour i); clear up to `clear`, which 3D skips
+export interface ColourMap {
+	data:	Float32Array<ArrayBuffer>;
+	window:	{min: number, max: number};
+	clear:	number;
+}
+
+export class HUGreyValues extends GreyValues {
+	colourMap = 'tissue';		// one of COLOUR_MAPS, or none
 
 	constructor(image: Pixels, values?: ValuesInfo) {
 		super(image, values);
-		this.setColourMap('tissue');
+		this.setMap(falseColourMap(COLOUR_MAPS.tissue.points));
 	}
-	private setColourMap(map: string) {
-		this.colourMap = map;
-		this.dispose();
-		const points	= COLOUR_MAPS[map]?.points;
-		this.colourData = points && colourMapData(points);
-		this.clear		= points?.[points.findIndex(p => p[4] > 0) - 1]?.[0] ?? HU_MIN;
+	// any window set (a fixed one, or by the sliders) is seen as grey: it means nothing to the false colours
+	protected override setWindow(level: number, width: number) {
+		super.setWindow(level, width);
+		if (this.colourMap !== 'none') {
+			this.colourMap = 'none';
+			this.setMap(undefined);
+		}
 	}
-	override uniforms(image: Pixels) {
-		if (this.colourData)
-			canvas3d.bindTexture2D(this.colours ??= canvas3d.createTexture(HU_RANGE, 1, this.colourData, {format: 'rgba16f', min: 'linear', mag: 'linear'}), 2);
-		return {...super.uniforms(image), u_mapped: !!this.colourData, u_colours: 2, u_hu: [HU_MIN, HU_RANGE], u_clear: this.clear};
+	override items(changed: () => void): CascadeItem[] {
+		const named = () => Object.entries(HU_WINDOWS).find(([, [level, width]]) => level === this.level && width === this.width)?.[0];
+		const grey = () => this.colourMap === 'none';
+		const setColours = (map: string) => {
+			this.colourMap = map;
+			this.setMap(falseColourMap(COLOUR_MAPS[map]?.points));
+			changed();
+		};
+		const setNamed = (name: string) => {
+			this.setWindow(...HU_WINDOWS[name]);
+			changed();
+		};
+		// what the wheel steps through, and where it is in them (before the first if it is on a custom window)
+		const steps = [...Object.keys(HU_WINDOWS).map(name => () => setNamed(name)), ...Object.keys(COLOUR_MAPS).map(map => () => setColours(map))];
+		const where = () => grey() ? Object.keys(HU_WINDOWS).indexOf(named() ?? '') : Object.keys(HU_WINDOWS).length + Object.keys(COLOUR_MAPS).indexOf(this.colourMap);
+		return [{
+			// what was picked: the colour map, or else the window
+			face:		() => grey() ? valueFace(named()?.slice(0, 4) ?? 'Cust', '') : colourMapFace(COLOUR_MAPS[this.colourMap].points),
+			caption:	() => grey() ? (named() ? `Window: ${named()}` : 'Window: custom level and width') : `Window: ${COLOUR_MAPS[this.colourMap].caption} in colour`,
+			wheel:		delta => {
+				const n = Math.round(delta);
+				if (n) {
+					const i = where();
+					steps[((i < 0 ? (n > 0 ? -1 : 0) : i) + n + steps.length) % steps.length]();
+				}
+				return n;
+			},
+			// the fixed windows, then the false colours, then a custom level and width
+			children: () => [
+				...Object.entries(HU_WINDOWS).map(([name, [level, width]]): CascadeItem => ({
+					id:			name,
+					face:		() => valueFace(name.slice(0, 4), ''),
+					caption:	() => `${name} (level ${level}, width ${width})`,
+					active:		() => grey() && named() === name,
+					select:		() => { setNamed(name); return true; },
+				})),
+				...Object.entries(COLOUR_MAPS).map(([map, m]): CascadeItem => ({
+					id:			map,
+					face:		() => colourMapFace(m.points),
+					caption:	() => `Colours: ${m.caption}`,
+					active:		() => this.colourMap === map,
+					select:		() => { setColours(map); return true; },
+				})),
+				{
+					face:		() => valueFace('Cust', ''),
+					caption:	() => 'Custom level and width',
+					active:		() => grey() && !named(),
+					select:		() => {
+						this.setWindow(this.level, this.width);		// (as it is, but seen as grey)
+						changed();
+						return true;
+					},
+					children:	() => super.items(changed),
+				},
+			],
+		}];
+	}
+}
+
+export function valuesOf(image: Pixels, values?: ValuesInfo): Values {
+	return image.channels === 1 ? (values?.units === 'HU' ? new HUGreyValues(image, values) : new GreyValues(image, values))
+		: values?.linear ? new HdrValues
+		: image.data instanceof Float32Array ? new FloatValues
+		: new ByteValues;
+}
+
+//-----------------------------------------------------------------------------
+// AtlasMode
+//-----------------------------------------------------------------------------
+
+interface Layout { columns: number, gap: number };
+
+// the slices of an atlas, one above another, as images of its pixels (drawn on, they are drawn on it)
+function sliceAtlas<C extends 1 | 4>(image: Pixels<C>, count: number) {
+	const height = image.height / count, size = image.width * height * (image.channels ?? 4);
+	return Array.from({length: count}, (_, i) => slicePixels(image, i * height, height));
+}
+
+// an image of slices, one above another: the faces of a cube, the slices of an array or a volume; the slices the tools draw on, if
+// it has them (of values, a volume's are only looked at)
+abstract class AtlasMode extends PanMode {
+	readonly transformer = new Transformer(Mode.canvas, this, Mode.history);
+	private chosen:	Pixels | undefined;
+	count:			number;
+	sliceHeight:	number;
+	layers:	Pixels[] = [];
+	columns			= 1;		// slices across in the 2D view, which lays them out in a grid (one column: one above another, as the atlas has them)
+	gap				= 0;		// the space between neighbouring slices in the 2D view (in pixels of the picture)
+
+	// the number of the current slice, or -1 if none is
+	get index()	{ return this.layer ? this.layers.indexOf(this.layer) : -1; }
+
+	// the current slice (or face): the one the tools draw on
+	get layer()	{ return this.chosen; }
+	set layer(layer: Pixels | undefined) {
+		if (layer !== this.chosen)
+			this.targetChanged();
+		this.chosen = layer;
 	}
 
-	// the window's items: a radiologist's (for Hounsfield units), and its level and width
-	override items(changed: () => void): CascadeItem[] {
-		const named = () => Object.entries(HU_WINDOWS).find(([, [level, width]]) => level === this.level && width === this.width)?.[0] ?? 'other';
-		return [
-			choiceItem({caption: 'Window', get: named, set: name => {
-				const window = HU_WINDOWS[name];
-				if (window) {
-					this.setWindow(...window);
-					changed();
-				}
-			}}, [
-				...Object.entries(HU_WINDOWS).map(([name, [level, width]]) => ({value: name, face: valueFace(name.slice(0, 4), ''), caption: `${name} (level ${level}, width ${width})`})),
-				{value: 'other', face: valueFace('Win', ''), caption: 'Its own level and width'},
-			]),
-			choiceItem({caption: 'Colours', get: () => this.colourMap, set: map => {
-				this.setColourMap(map);
-				changed();
-			}}, [
-				{value: 'none', face: valueFace('Grey', ''), caption: 'Grey, as the slices are'},
-				...Object.entries(COLOUR_MAPS).map(([value, m]) => ({value, face: colourMapFace(m.points), caption: m.caption})),
-			]),
-			...super.items(changed)
-		];
+	override resized(size: float2) {
+		this.transformer.resize(size);
+		super.resized(size);
 	}
-	// (as opaque as its colour, through the map)
-	override at(image: Pixels, i: number) {
-		return this.colourData ? this.colourData[clamp(Math.round(image.data[i]) - HU_MIN, 0, HU_RANGE - 1) * 4 + 3] : super.at(image, i);
+	override toolsChanged(on: boolean) {
+		this.transformer.enabled(on);
+		if (on)
+			this.transformer.resize(imageSize(Mode.canvas));
 	}
 	override dispose() {
-		if (this.colours)
-			canvas3d.deleteTexture(this.colours);
-		this.colours = undefined;
+		this.transformer.enabled(false);	// (a transform under way is dropped)
+		super.dispose();
+	}
+	override menu() {
+		return [...super.menu(), ...this.transformer.menu(
+			[this.transformer.item('transform-layer', cascadeIcons.transform, 'Free Transform (Enter applies, Esc cancels)', () => this.beginTransform())]
+		)];
+	}
+
+	// the rectangle of one slice
+	get sliceRect() {
+		return float2.extent.fromSize(float2(0, 0), float2(this.image.width, this.sliceHeight));
+	}
+	constructor(public image: Pixels, count: number, values: ValuesInfo|undefined, layout: Layout, slices?: Pixels[]) {
+		super();
+		this.count		= count;
+		this.sliceHeight = image.height / count;
+		if (slices) {
+			this.layers = slices;
+			this.layer = this.layers[0];
+		}
+		this.layout(layout);
+		this.values = valuesOf(image, values);
+	}
+
+	// the slices laid out in this many columns in the 2D view, this far apart
+	protected layout({columns, gap} : Layout) {
+		this.columns	= columns;
+		this.gap		= gap;
+		this.pan.width	= columns * (this.image.width + gap) - gap;
+		this.pan.height	= Math.ceil(this.count / columns) * (this.sliceHeight + gap) - gap;
+	}
+	sliceAt(p: float2) {
+		const w = this.image.width + this.gap, h = this.sliceHeight + this.gap;
+		const x = Math.floor(p.x / w), y = Math.floor(p.y / h), i = y * this.columns + x;
+		return x >= 0 && x < this.columns && y >= 0 && i < this.count && p.x - x * w < this.image.width && p.y - y * h < this.sliceHeight ? i : undefined;
+	}
+	cell(i: number) {
+		return float2((i % this.columns) * (this.image.width + this.gap), Math.floor(i / this.columns) * (this.sliceHeight + this.gap));
+	}
+
+	// the slice pressed on, when they are laid out, is the one chosen and drawn on
+	click(clientX: number, clientY: number) {
+		const face = this.sliceAt(this.pan.toImage(clientX, clientY));
+		if (face !== undefined && this.layers[face] !== this.layer)
+			this.setSlice(this.layers[face]);
+	}
+
+	// how the tools see the slices: the chosen one, where it is in the layout
+	override toImage(clientX: number, clientY: number) {
+		const i = this.index;
+		return i >= 0 ? this.pan.toImage(clientX, clientY).sub(this.cell(i)) : super.toImage(clientX, clientY);
+	}
+	override toScreen(p: float2) {
+		const i = this.index;
+		return i >= 0 ? this.pan.toScreen(p.add(this.cell(i))) : super.toScreen(p);
+	}
+
+	// a slice's pixels, which are part of the atlas as well as of the texture
+	override changed(changed: Pixels, rect?: float2.extent) {
+		const i = this.layers.indexOf(changed);
+		if (this.texture && i >= 0)
+			this.uploadSlice(i, changed, rect);
+		this.redraw();
+	}
+	override shownBy(image: Pixels) {
+		const i = this.layers.indexOf(image as Pixels);
+		if (this.texture && i >= 0) {
+			const base = canvas3d.offscreenOn(this.texture, image.width, image.height, i);
+			return base && {...base,
+				end: () => { base.end(); this.redraw(); }
+			};
+		}
+	}
+
+	setSlice(slice: Pixels) {
+		this.layer = slice;
+		this.redraw();
+	}
+
+	override pictureSize() {
+		return this.layer ? imageSize(this.layer) : this.image ? float2(this.image.width, this.sliceHeight) : undefined;
+	}
+	// (a slice of values is looked at, not drawn on)
+	override target() {
+		return this.layer?.channels === 1 ? undefined : this.layer as Pixels<4> | undefined;
+	}
+	override pick(x: number, y: number) {
+		const layer = this.target();
+		return layer && asRGBA(getPixel(layer, x, y));
+	}
+	// the slice it was pointed at on, whichever is drawn on
+	override cloneSource(at: float2, all: boolean): CloneSource | undefined {
+		const from = this.target();
+		return from && {at, from};
+	}
+
+	// the slice (or face) `i` has these pixels on the GPU
+	protected uploadSlice(i: number, image: Pixels, rect?: float2.extent): void {
+		throw new Error('there are no slices to put pixels in');
+	}
+	// where the pixels of slice `i`, carried by this matrix (from its own coordinates), land in clip space (for a warp, the matrix is
+	// the identity: the shader bends the slice first): in its place in the layout
+	protected carriedMvp(i: number, matrix: float3x3): float4x4 {
+		return planeMvp(this.pictureMatrix(), float3x3.translate(this.cell(i)).matmul(matrix));
+	}
+	// what is drawn over the picture while a slice is transformed: the slice, carried
+	protected carried: (() => void) | undefined;
+
+	override redraw() {
+		this.carried?.();
+		super.redraw();
+		//painter.draw();
+		//this.transformer.draw();
+	}
+	// A slice is carried by drawing it over the picture, which has its place left empty while it is
+	beginTransform(): TransformSession | undefined {
+		const selection = this.selection();
+		const layer	= this.target();
+		const box	= layer && (selection ? selection.bounds() : alphaExtent(layer));
+		if (!layer || !box)
+			return undefined;
+		const i		= this.layers.indexOf(layer as Pixels);
+		// (what is carried is all of the slice, or what is selected of it, and its place is left with the rest)
+		const lifted = selection && liftSelection(layer, selection);
+		const own	= createTextureFromImage(lifted ? lifted.floating : layer);
+		this.uploadSlice(i, lifted ? lifted.rest : createPixels(Uint8ClampedArray, layer.width, layer.height));
+		return {
+			box, label: 'Free Transform', selection,
+			update: carry => {
+				const [matrix, warp] = planar(carry);
+				this.carried = () => {
+					const gl = canvas3d.gl, depth = gl.isEnabled(gl.DEPTH_TEST);
+					gl.disable(gl.DEPTH_TEST);
+					drawQuad(canvas3d, programLayer, own, imageRect(layer), {}, 1, this.carriedMvp(i, matrix), {matrix, size: imageSize(layer)}, warp);
+					if (depth)
+						gl.enable(gl.DEPTH_TEST);
+				};
+				this.redraw();
+			},
+			end: async carry => {
+				this.carried = undefined;
+				canvas3d.deleteTexture(own);
+				this.uploadSlice(i, layer);
+				this.redraw();
+				if (carry) {
+					const layer = this.target();
+					const slice = layer ? this.layers.indexOf(layer as Pixels) : -1;
+					if (!layer || slice < 0 || !this.texture)
+						return undefined;
+
+					const	whole	= imageRect(layer);
+					const	before	= layer.data.slice();
+					let		after;
+
+					if (selection) {
+						// (the rest of the slice is as it was)
+						after = await warpSelected(layer, selection, carry);
+					} else {
+						const area = carriedBounds(carry, whole)?.intersect(whole);
+						if (!area || area.empty())
+							return undefined;
+						const warped = await warpPixels(layer, carry, area);
+						after = resizePixels(warped, area.min.x, area.min.y, layer.width, layer.height);
+					}
+
+					// the selection goes with what it selected, if it was that which was transformed: else it does not survive the change
+					const selafter	= selection && await selection.warp(carry, whole);
+
+					const set = (data: PixelStorage, selection?: Selection) => () => {
+						this.setSelection(selection);
+						layer.data.set(data);
+						this.uploadSlice(slice, layer);
+						this.redraw();
+					};
+					set(after.data, selafter)();
+					return {undo: set(before, selection), redo: set(after.data, selafter)};
+				}
+			},
+		};
 	}
 }
 
-export function viewOf(image: Pixels, values?: ValuesInfo): View {
-	return image.channels === 1 ? (values?.units === 'HU' ? new HUGreyView(image, values) : new GreyView(image, values))
-		: values?.linear ? new HdrView
-		: image.data instanceof Float32Array ? new FloatView
-		: BYTES;
-}
+//-----------------------------------------------------------------------------
+// the layer strip
+//-----------------------------------------------------------------------------
 
-// a picture as bytes of colour, for a mode that has only those (grey through the window its file gives, else all its values; deeper
-// colour made bytes, and sRGB if it is linear)
-function colourOf(image: Pixels, values?: ValuesInfo) {
-	return viewOf(image, values).toRGBA(image);
+const THUMB_SIZE = 64;		// (shown at 26 css pixels times the icon scale, so this is a little more than it needs at the usual sizes and smooths down)
+
+// A layer or slice is chosen from a strip of them all as thumbnails (the top first), each coming out with more to be done
+// to it, and a layer dragged to another place in the strip is moved there; or by the wheel on the icon, which shows the
+// one chosen. A key with others `inside` it (a group of layers) has their strip come out of it, before what is done to it; the
+// wheel goes through them all, each group after what is in it.
+export function layerChooser<K>(caption: string,
+	keys:		()					=> K[],
+	current:	()					=> K,
+	set:		(k: K)				=> void,
+	name:		(k: K)				=> string,
+	face:		(k: K)				=> string,
+	more:		(k: K)				=> CascadeItem[] | undefined,
+	highlight:	(k: K | undefined)	=> void,
+	drag?:		(k: K)				=> CascadeDrag | undefined,
+	extra:		CascadeItem[] = [],
+	topFirst = true,
+	inside?:	(k: K)				=> K[] | undefined,
+): CascadeItem {
+	const id = caption.toLowerCase();
+	const all = (ks: K[]): K[] => ks.flatMap(k => [...all(inside?.(k) ?? []), k]);
+	const strip = (ks: K[]): CascadeItem[] => (topFirst ? ks.slice().reverse() : ks).map(k => {
+		const children = more(k), within = inside?.(k);
+		return {
+			// (by its place in its strip, the bottom one 0; or one that stands for something else, as the document does, by its name)
+			id:			typeof k === 'symbol' ? `${id}-${k.description}` : `${id}-${ks.filter(k => typeof k !== 'symbol').indexOf(k)}`,
+			face:		() => face(k),
+			caption:	() => name(k),
+			active:		() => all([k]).includes(current()),
+			select:		() => { set(k); },
+			children:	(children || within) && (() => [...within ? strip(within) : [], ...children ?? []]),
+			drag:		drag?.(k),
+			hover:		(on: boolean) => highlight(on ? k : undefined),
+		};
+	});
+	return {
+		id,
+		face:		() => face(current()),
+		caption:	() => `${caption}: ${name(current())} (scroll)`,
+		wheel:		steps => {
+			const ks = all(keys()), was = ks.indexOf(current()), delta = Math.round(steps);
+			const now = clamp(was + delta, 0, ks.length - 1);
+			if (now !== was)
+				set(ks[now]);
+			return now === was + delta ? delta : steps;
+		},
+		children:	() => [...strip(keys()), ...extra],
+	};
 }
 
 //-----------------------------------------------------------------------------
@@ -345,9 +770,9 @@ function colourOf(image: Pixels, values?: ValuesInfo) {
 // a plain image: of colour (bytes, or floats: 16 bits, or linear light seen through View's exposure), or of one channel of values (seen
 // through a window, which the menu moves; the tools draw values on it)
 class ImageMode extends PictureMode<Pixels> {
-	constructor(image: Pixels, program2D: ShaderProgram, override view: View) {
+	constructor(image: Pixels, program2D: ShaderProgram, override values: Values) {
 		super(image, program2D);
-		this.setTexture(canvas3d.createTextureFromImage(image));
+		this.setTexture(createTextureFromImage(image));
 	}
 
 	override menu() {
@@ -358,19 +783,58 @@ class ImageMode extends PictureMode<Pixels> {
 			select:		() => (this.run(id), true)
 		});
 
-		return [...super.menu(), ...this.transformer.menu([
-			this.transformer.item('transform-image', cascadeIcons.transform, 'Free Transform (Enter applies, Esc cancels)', () => this.beginTransform()),
-			runItem('flipHorizontal',		transformIcons.flipH, 'Flip Horizontal'), 				
-			runItem('flipVertical',			transformIcons.flipV, 'Flip Vertical'), 					
-			runItem('rotateClockwise',		transformIcons.rotateCW, 'Rotate 90° Clockwise'), 		
-			runItem('rotateAnticlockwise',	transformIcons.rotateACW, 'Rotate 90° Anticlockwise'), 	
-			runItem('crop',					'<path d="M4.5 1.5v10h10M1.5 4.5h10v10"/>', 'Crop to Selection'),
-			//upscaleItem(op => this.run(op)),
-		])];
+		// (with the document chosen, a transform is of all of it, whatever is selected; with a channel of it, of that)
+		const chan = this.document && this.paintedChannel();
+		const of = chan ? ' of the channel' : this.document || !this.selection() ? ' of all of the picture' : ' of what is selected';
+		return [
+			...super.menu(),
+			...this.transformer.menu([
+				this.transformer.item('transform-image', cascadeIcons.transform, `Free Transform${chan ? ' of the channel' : this.document ? ' of all of the picture' : ''} (Enter applies, Esc cancels)`,
+					() => this.transformOf()),
+				runItem('flipHorizontal',		transformIcons.flipH, `Flip Horizontal${of}`), 				
+				runItem('flipVertical',			transformIcons.flipV, `Flip Vertical${of}`), 					
+				runItem('rotateClockwise',		transformIcons.rotateCW, `Rotate 90° Clockwise${of}`), 		
+				runItem('rotateAnticlockwise',	transformIcons.rotateACW, `Rotate 90° Anticlockwise${of}`), 	
+				runItem('crop',					'<path d="M4.5 1.5v10h10M1.5 4.5h10v10"/>', 'Crop to Selection'),
+				{
+					id:			'upscale',
+					face:		() => svgFace('<path d="M2.5 13.5v-4h4v4z M2.5 13.5l9-9M7.5 2.5h6v6"/>'),
+					caption:	() => 'Upscale with a neural network: sharper than resampling, but it makes up detail',
+					children:	() => [2, 4, 8].map(factor => runItem(`upscale${factor}`, valueFace('upscale', factor.toString()), `Upscale ${factor}x (the first use fetches a neural network, and takes a moment)`))
+				}
+			]),
+			// (the document, for its channels, while the tools are on: a flat picture has no layers to choose from, so it is at the root; a channel of
+			// it chosen is painted, and a click on it paints the picture again)
+			...!this.transformer.isEnabled ? [] : [{
+				id:			'document',
+				face:		() => this.live.documentFace(),
+				caption:	() => { const c = this.live.paintedChannel(); return c ? `Document: ${c.name} (its channel, being painted; click to paint the picture again)` : 'Document (its channels)'; },
+				active:		() => !!this.live.paintedChannel(),
+				select:		() => { if (!this.live.paintedChannel()) return true; this.live.chooseDocument(undefined); },
+				children:	() => [
+					// (a new layer, or a depth, makes it a picture with layers, this its background; the depth the background's, as the layers' own
+					// Depth items have it from then on)
+					...this.takes() ? [opItem(svgFace(menuIcon.plus), 'New layer (it becomes a picture with layers, this its background)', () => { this.run('newLayer'); }, 'new-layer')] : [],
+					...this.image.channels !== 1 ? [opItem(svgFace(depthIcon), 'Add depth from the picture (it becomes a picture with layers, this its background; a neural network, which the first use fetches, and takes a moment)', () => {
+						depthMap(this.values.toRGBA(this.image)).then(near => near && this.depthed(near));
+						return true;
+					}, 'depth-from')] : [],
+					...this.live.documentItems(),
+				],
+			} satisfies CascadeItem],
+		];
+	}
+	protected channelValues(c: KeptChannel) {
+		return valuesOf(c.pixels, {window: {min: 0, max: 1}});
+	}
+	// (the document itself is never what is chosen, only a channel of it: without one, the picture is, as transforms of it are of all of it when
+	// nothing is selected)
+	override chooseDocument(chosen: {channel?: number} | undefined) {
+		super.chooseDocument(chosen?.channel === undefined ? undefined : chosen);
 	}
 
 	static async create(im: Pixels, values?: ValuesInfo) {
-		return new ImageMode(im, await shader('2d'), viewOf(im, values));
+		return new ImageMode(im, await shader('2d'), valuesOf(im, values));
 	}
 
 	// An undo or redo made on an earlier mode for this picture (there is one each time it is switched to) is done on the one there is
@@ -382,22 +846,28 @@ class ImageMode extends PictureMode<Pixels> {
 		return this.image ? float2(this.image.width, this.image.height) : undefined;
 	}
 	override target() {
-		return this.image;
+		return this.document ? this.paintedChannel()?.pixels : this.image;
 	}
 
 	// (in the picture's units: a value's grey, opaque)
 	override pick(x: number, y: number) {
+		if (this.document)
+			return this.pickChannel(x, y);
 		const p = getPixel(this.image, x, y);
 		return p && (this.image.channels === 1 ? RGBA(p[0], p[0], p[0], sampleMax(this.image)) : asRGBA(p));
 	}
 	override changed(changed: Pixels, rect?: float2.extent) {
+		if (this.channelChanged(changed, rect))
+			return;
 		if (this.texture && this.image)
-			canvas3d.updateTexture(this.texture, this.image, rect);
+			canvas3d.updateTexture(this.texture, this.image.data, this.image.width, imageChannels(this.image), rect ?? imageRect(this.image));
 		this.redraw();
 	}
 	override shownBy(image: Pixels) {
+		if (this.document)
+			return this.channelShownBy(image);
 		if (image === this.image && this.texture) {
-			const base = canvas3d.offscreenOn(this.texture, image.width, image.height, undefined, canvas3d.imageFormat(image));
+			const base = canvas3d.offscreenOn(this.texture, image.width, image.height, undefined, canvas3d.formatOf(image.data, image.channels));
 			return base && {
 				...base,
 				end: () => { base.end(); this.redraw(); },
@@ -405,6 +875,12 @@ class ImageMode extends PictureMode<Pixels> {
 		}
 	}
 
+	// what a transform (or a flip or turn) is of: the channel being painted; all of the picture, with the document chosen; else what is
+	// selected, or all of the picture if nothing is
+	private transformOf() {
+		const chan = this.document && this.paintedChannel();
+		return chan ? this.channelTransform(chan) : this.document ? this.wholeTransform() : this.beginTransform();
+	}
 	// a transform of what is selected, or of all the picture if nothing is
 	beginTransform(): TransformSession | undefined {
 		if (!programLayer)
@@ -413,10 +889,10 @@ class ImageMode extends PictureMode<Pixels> {
 		if (!selection)
 			return this.wholeTransform();
 
-		const before = this.image, whole = imageRect(before), background = this.backgroundValue();
+		const before = this.image, channels = imageChannels(before), width = before.width, whole = imageRect(before), background = this.backgroundValue();
 		const {floating, rest} = liftSelection(before, selection, background);
-		const own	= canvas3d.createTextureFromImage(floating);
-		canvas3d.updateTexture(this.texture!, rest);
+		const own	= createTextureFromImage(floating);
+		canvas3d.updateTexture(this.texture!, rest.data, width, channels, whole);
 
 		return {
 			box: selection.bounds(), label: 'Free Transform', selection,
@@ -431,7 +907,7 @@ class ImageMode extends PictureMode<Pixels> {
 			end: async carry => {
 				this.preview = undefined;
 				canvas3d.deleteTexture(own);
-				canvas3d.updateTexture(this.texture!, before);
+				canvas3d.updateTexture(this.texture!, before.data, width, channels, whole);
 				this.redraw();
 				if (!carry)
 					return;
@@ -442,7 +918,7 @@ class ImageMode extends PictureMode<Pixels> {
 					const self = this.live;
 					self.image		= im;
 					self.setSelection(sel);
-					self.setTexture(canvas3d.createTextureFromImage(im));
+					self.setTexture(createTextureFromImage(im));
 					self.redraw();
 				};
 				show(after, s)();
@@ -475,20 +951,23 @@ class ImageMode extends PictureMode<Pixels> {
 				if (!onto || !size!.x || !size!.y)
 					return undefined;
 				// (a picture of one channel has no transparency to grow into: the background is there)
-				const after = await warpPixels(before, shiftCarry(carry, float2(0, 0), onto.min.neg()), float2.extent.fromSize(float2(0, 0), size!), before.channels === 1 ? this.backgroundValue() : 0);
+				const onCanvas = shiftCarry(carry, float2(0, 0), onto.min.neg());
+				const after = await warpPixels(before, onCanvas, float2.extent.fromSize(float2(0, 0), size!), before.channels === 1 ? this.backgroundValue() : 0);
+				const kept = Mode.channels, carried = await Mode.carriedChannels(onCanvas, size!);
 
-				const show = (im: Pixels, sel?: Selection) => () => {
+				const show = (im: Pixels, sel?: Selection, channels: readonly KeptChannel[] = carried) => () => {
 					const self = this.live;
 					self.image		= im;
+					Mode.channels	= channels;
 					self.setSelection(sel);
-					self.setTexture(canvas3d.createTextureFromImage(im));
+					self.setTexture(createTextureFromImage(im));
 					this.pan.width	= im.width;
 					this.pan.height	= im.height;
 					self.fit();
 					self.redraw();
 				};
 				show(after)();
-				return {undo: show(before, selection), redo: show(after)};
+				return {undo: show(before, selection, kept), redo: show(after)};
 			},
 		};
 	}
@@ -500,7 +979,7 @@ class ImageMode extends PictureMode<Pixels> {
 		const show = (im: Pixels) => () => {
 			const self = this.live;
 			self.image		= im;
-			self.setTexture(canvas3d.createTextureFromImage(im));
+			self.setTexture(createTextureFromImage(im));
 			this.pan.width	= im.width;
 			this.pan.height	= im.height;
 			self.fit();
@@ -520,8 +999,11 @@ class ImageMode extends PictureMode<Pixels> {
 			case 'flipVertical':
 			case 'rotateClockwise':
 			case 'rotateAnticlockwise':
+				return this.transformer.atOnce(op, () => this.transformOf());
 			case 'crop':
-				return this.transformer.document(op, () => this.wholeTransform(), imageSize(this.image), sel);
+				return this.transformer.atOnce(op, () => this.wholeTransform(), sel);
+			case 'newLayer':
+				return this.takes() && (this.withLayer(), true);
 			//case 'upscale2':
 			//case 'upscale4':
 			//case 'upscale8': {
@@ -529,7 +1011,7 @@ class ImageMode extends PictureMode<Pixels> {
 			//	return !!result && this.replace('Upscale', result);
 			//}
 			case 'toCubemap': {
-				const faces = this.image.channels === 1 ? undefined : cubeFaces(this.image);
+				const faces = cubeFaces(this.image);
 				if (faces)
 					await load(CubeMode.create(faces));
 				else
@@ -543,9 +1025,22 @@ class ImageMode extends PictureMode<Pixels> {
 
 	// whatever is put on it (dropped, pasted or traced) makes it a picture with layers, with that over it
 	override put(items: Put[], label?: string) {
-		const {image, program2D, view} = this;
+		const {image, program2D, values: view} = this;
 		if (image.channels !== 1)
 			return LayeredMode.over(image, items, label, () => new ImageMode(image, program2D, view), view);
+	}
+	// a depth for a plain picture: it has layers, with its depth the background's
+	private depthed(near: DepthPixels) {
+		const {image, program2D, values: view} = this;
+		if (image.channels !== 1)
+			LayeredMode.over(image, [], 'Depth', () => new ImageMode(image, program2D, view), view, near);
+	}
+	// a new (empty) layer over a plain picture, as a picture with layers would have one
+	private withLayer() {
+		const {image, program2D, values: view} = this, {width, height} = image;
+		const layer: Dropped = {kind: 'image', name: 'Layer 1', pixels: createPixels(imageType(image), width, height)};
+		if (image.channels !== 1)
+			LayeredMode.over(image, [layer], 'New Layer', () => new ImageMode(image, program2D, view), view);
 	}
 	override takes() {
 		return this.image.channels !== 1;		// (what a picture with layers takes)
@@ -553,21 +1048,16 @@ class ImageMode extends PictureMode<Pixels> {
 	// (a picture of values as it is: written as a file the canvas makes, as it is seen)
 	override raw(type: string) {
 		if (!type || type === 'image/x-rgba')
-			return makeRawImage(this.image, {type: '2d', values: this.view.info()});
-		return getImageData(this.view.toRGBA(this.image), type);
+			return makeRawImage(this.image, {type: '2d', values: this.values.info()});
+		return getImageData(this.values.toRGBA(this.image), type);
 	}
 }
-
 
 //-----------------------------------------------------------------------------
 // ArrayMode
 //-----------------------------------------------------------------------------
 
 // an array of slices
-type Slice = Pixels<4>;
-
-
-const THUMB_SIZE = 64;		// (shown at 26 css pixels times the icon scale, so this is a little more than it needs at the usual sizes and smooths down)
 
 function stripFaces<K>(thumb: (k: K) => HTMLCanvasElement) {
 	const urls = new Map<K, string>();	// (the menu is made again each time it comes up, so these are as the pictures are then)
@@ -612,13 +1102,13 @@ function gridLayout(count: number, width: number, height: number) {
 	return {columns: best, gap};
 }
 
-class ArrayMode extends AtlasMode implements SheetFanHost {
-	static async create(atlas: Pixels<4>, count: number) {
-		return new ArrayMode(atlas, count, await shader('array2d'), await shader('planes'));
+class ArrayMode extends AtlasMode implements View3DHost {
+	static async create(atlas: Pixels, count: number, values?: ValuesInfo) {
+		return new ArrayMode(atlas, count, values, await shader('array2d'), await shader('planes'));
 	}
 
-	// the slices as the sheets of the fan
-	readonly fan = new SheetFan(this, canvas3d);
+	// the slices as sheets in 3D
+	readonly view3d = new View3D(this, canvas3d);
 
 	tip(text: string | undefined, x: number, y: number) {
 		text === undefined ? Mode.tooltip.hide() : Mode.tooltip.show(text, x + 12, y + 12);
@@ -665,29 +1155,29 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 	}
 
 	// what can be done to a slice
-	sliceItems(layer: Slice): CascadeItem[] {
+	sliceItems(layer: Pixels): CascadeItem[] {
 		return [
 			{face: () => svgFace(menuIcon.trash), caption: () => 'Delete slice', select: () => { this.deleteSlice(layer); }},
 		];
 	}
 	override dispose() {
-		this.fan.dispose();
+		this.view3d.dispose();
 		super.dispose();
 	}
 	override fit() {
-		if (this.fan?.active)
-			this.fan.navigation.fit();
+		if (this.view3d?.active)
+			this.view3d.navigation.fit();
 		else
 			this.pan.fit();
 	}
 
-	setSlices(order: Slice[]) {
+	setSlices(order: Pixels[]) {
 		const was = this.layers, at = this.layer ? Math.max(0, was.indexOf(this.layer)) : 0;
 		this.layers = order.slice();
 		if (order.length === was.length) {
 			this.layers.forEach((layer, i) => {
 				if (layer !== was[i] && this.texture)
-					canvas3d.updateTextureLayer(this.texture, i, layer);
+					canvas3d.updateTexture(this.texture, layer.data, layer.width, 4, imageRect(layer), i);
 			});
 		} else if (this.image) {
 			this.count = order.length;
@@ -703,17 +1193,16 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 		this.redraw();
 	}
 
-	deleteSlice(layer: Slice) {
+	deleteSlice(layer: Pixels) {
 		if (this.layers.length < 2)
 			return;
 		const before = this.layers.slice(), after = before.filter(l => l !== layer);
-		this.setSlices(after);
-		Mode.history.record('Delete Slice', () => this.setSlices(before), () => this.setSlices(after));
+		Mode.history.change('Delete Slice', x => this.setSlices(x), before, after);
 	}
 
 	// a slice moved to another place in the order, by index: it is one edit when it is dropped
-	dragger(layer: Slice): CascadeDrag {
-		let before: Slice[];
+	dragger(layer: Pixels): CascadeDrag {
+		let before: Pixels[];
 		return {
 			begin:	() => { before = this.layers.slice(); },
 			to:		(i: number) => {
@@ -724,30 +1213,31 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 			drop:	() => {
 				const after = this.layers.slice();
 				if (after.some((l, i) => l !== before[i]))
-					Mode.history.record('Move Slice', () => this.setSlices(before), () => this.setSlices(after));
+					Mode.history.change('Move Slice', x => this.setSlices(x), before, after);
 			},
 		};
 	}
 
-	constructor(atlas: Pixels<4>, count: number, private program2DArray: ShaderProgram, private programPlanes: ShaderProgram) {
-		super(atlas, count, gridLayout(count, atlas.width, atlas.height / count), sliceAtlas(atlas, count).map(p => dupPixels(p)));
+	constructor(atlas: Pixels, count: number, values: ValuesInfo | undefined, private program2DArray: ShaderProgram, private programPlanes: ShaderProgram) {
+		super(atlas, count, values, gridLayout(count, atlas.width, atlas.height / count), sliceAtlas(atlas, count).map(p => dupPixels(p)));
 		this.setTexture(canvas3d.createTexture(atlas.width, this.sliceHeight, atlas.data, {depth: count}));
 		//this.input = Input.on(Mode.canvas).add({press: e => { this.selectAt(e.clientX, e.clientY); return undefined; }}, Place.tools);
 	}
-	protected override uploadSlice(i: number, image: Pixels<4>, rect?: float2.extent) {
-		canvas3d.updateTextureLayer(this.texture!, i, image, rect);
+	protected override uploadSlice(i: number, image: Pixels, rect?: float2.extent) {
+		canvas3d.updateTexture(this.texture!, image.data, image.width, imageChannels(image), rect ?? imageRect(image), i);
 	}
 
 	override redraw() {
 		canvas3d.initViewport();
-		if (this.fan?.active) {
+		if (this.view3d?.active) {
 			programBG.draw({u_viewport: [Mode.canvas.width, Mode.canvas.height]});
-			this.fan.draw();
+			this.view3d.draw();
 			return;
 		}
 
 		canvas3d.bindTexture2DArray(this.texture ?? null);
 		this.program2DArray.draw({
+			...this.values.uniforms(this.image!),
 			u_texture:	0,
 			u_size:		[this.image!.width, this.sliceHeight, this.count],
 			u_columns:	this.columns,
@@ -761,7 +1251,7 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 	}
 
 	override tooltip(clientX: number, clientY: number) {
-		if (this.fan?.active)
+		if (this.view3d?.active)
 			return undefined;
 		const p = this.pan.toImage(clientX, clientY), slice = this.sliceAt(p);
 		if (slice === undefined)
@@ -774,30 +1264,30 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 	override menu() {
 		return [
 			...super.menu(),
-			viewItem(() => [viewToggle(this, this.fan)]),
+			viewItem(() => [viewToggle(this, this.view3d)]),
 			layerChooser('Slice',
 				() => this.layers,
 				() => this.layer!,
 				layer => this.choose(this.layers.indexOf(layer)), layer => `Slice ${this.layers.indexOf(layer)}`,
-				stripFaces(layer => thumbnail(layer, THUMB_SIZE)),
+				stripFaces(layer => thumbnail(colourPixels(layer), THUMB_SIZE)),
 				layer => this.sliceItems(layer),
-				layer => this.fan.highlight(layer && this.layers.indexOf(layer)),
+				layer => this.view3d.highlight(layer && this.layers.indexOf(layer)),
 				layer => reversedDrag(this.dragger(layer), () => this.layers.length)
 			),
 		];
 	}
 
 	// (the whole picture is not turned, flipped or cropped: only a slice)
-	override run(op: string, params: Record<string, any>) {
-		return !['flip', 'rotate', 'crop'].some(k => op.startsWith(k)) && super.run(op, params);
-	}
+//	override run(op: string, params: Record<string, any>) {
+//		return !['flip', 'rotate', 'crop'].some(k => op.startsWith(k)) && super.run(op, params);
+//	}
 
 	// images (dropped or pasted) as slices after the last
 	override async put(items: Put[], label = 'Add Slice') {
 		const width = this.image!.width, images = items.filter(isImage);
 		if (!images.length)
 			return;
-		const made = images.map((it): Slice => {
+		const made = images.map((it): Pixels => {
 			// (cropped or padded to the slice's size, in a copy of its own)
 			const fitted = resizePixels(it.pixels, 0, 0, width, this.sliceHeight);
 			return fitted === it.pixels ? dupPixels(fitted) : fitted;
@@ -815,7 +1305,7 @@ class ArrayMode extends AtlasMode implements SheetFanHost {
 	override raw(type: string) {
 		if (!type || type === 'image/x-rgba')
 			return makeRawImage(this.image, {type: '2d-array', depth: this.count});
-		return getImageData(bytePixels(this.image), type);
+		return getImageData(this.values.toRGBA(this.image), type);
 	}
 }
 
@@ -832,14 +1322,17 @@ const FOLD_MS			= 300;
 
 // where a ray meets the box from -half to half (the cube from -1 to 1 by default)
 export function intersectRayCube(origin: float3, dir: float3, half = float3(1, 1, 1)) {
-	const t1 = float3((-half.x - origin.x) / dir.x, (-half.y - origin.y) / dir.y, (-half.z - origin.z) / dir.z);
-	const t2 = float3(( half.x - origin.x) / dir.x, ( half.y - origin.y) / dir.y, ( half.z - origin.z) / dir.z);
-	const tmin = Math.max(Math.min(t1.x, t2.x), Math.min(t1.y, t2.y), Math.min(t1.z, t2.z));
-	const tmax = Math.min(Math.max(t1.x, t2.x), Math.max(t1.y, t2.y), Math.max(t1.z, t2.z));
+	const t1 = half.neg().sub(origin).div(dir), t2 = half.sub(origin).div(dir);
+	const tmin = Math.max(...t1.min(t2)._values), tmax = Math.min(...t1.max(t2)._values);
+//	const t1 = float3((-half.x - origin.x) / dir.x, (-half.y - origin.y) / dir.y, (-half.z - origin.z) / dir.z);
+//	const t2 = float3(( half.x - origin.x) / dir.x, ( half.y - origin.y) / dir.y, ( half.z - origin.z) / dir.z);
+//	const tmin = Math.max(Math.min(t1.x, t2.x), Math.min(t1.y, t2.y), Math.min(t1.z, t2.z));
+//	const tmax = Math.min(Math.max(t1.x, t2.x), Math.max(t1.y, t2.y), Math.max(t1.z, t2.z));
 	if (tmax < 0 || tmin > tmax)
 		return undefined;
 	const t = tmin < 0 ? tmax : tmin;	// (from inside, the wall it looks at)
-	return float3(origin.x + dir.x * t, origin.y + dir.y * t, origin.z + dir.z * t);
+//	return float3(origin.x + dir.x * t, origin.y + dir.y * t, origin.z + dir.z * t);
+	return origin.add(dir.scale(t));
 }
 
 export function cubeDirectionToFaceUV({x, y, z}: float3) {
@@ -881,29 +1374,27 @@ export class CubeOrbit extends Orbit {
 		this.eye = this.basis.z.scale(distance);
 	}
 
-	protected override grab(anchor: float3, event: PointerEvent) {
+	protected override grab(anchor: float3, event: Press) {
 		if (!this.environment)
 			return super.grab(anchor, event);
 		const point = this.surface(event.clientX, event.clientY);
 		let last = {x: event.clientX, y: event.clientY};
-		return (e: PointerEvent) => {
+		return (e: At) => {
 			const distance = this.distance, rotation = this.basis.transpose();
 			let turn: float3x3 | undefined;
 			if (point) {
 				// The cube is turned about its middle until the point is under the cursor: where the cursor's ray meets the
 				// sphere the point turns on (the near side from outside, the far from inside), or the nearest it comes to it
-				const middle = rotation.mul(this.eye.neg()), from = rotation.mul(point), radius = from.len();
-				const ray = normalise(this.ray(e.clientX, e.clientY));
-				const along = ray.dot(middle), disc = along * along - (middle.dot(middle) - radius * radius);
-				let to: float3;
-				if (disc >= 0)
-					to = ray.scale(middle.len() < radius ? along + Math.sqrt(disc) : along - Math.sqrt(disc)).sub(middle);
-				else
-					to = normalise(ray.scale(Math.max(0, along)).sub(middle)).scale(radius);
+				const middle	= rotation.mul(this.eye.neg()), from = rotation.mul(point), radius = from.len();
+				const ray		= normalise(this.ray(e.clientX, e.clientY));
+				const along		= ray.dot(middle), disc = along * along - (middle.dot(middle) - radius * radius);
+				const to		= disc >= 0
+					? ray.scale(middle.len() < radius ? along + Math.sqrt(disc) : along - Math.sqrt(disc)).sub(middle)
+					: normalise(ray.scale(Math.max(0, along)).sub(middle)).scale(radius);
 				// from outside, only a face which looks at the camera is taken hold of
 				const faces = distance < 1e-6 || ray.dot(rotation.mul(CubeMode.faceNormals[cubeDirectionToFaceUV(point).face])) < 0;
-				const d = Math.max(-1, Math.min(1, from.dot(to) / (radius * to.len())));
-				const axis = from.cross(to);	// (a right handed turn about it takes the one to the other)
+				const d		= Math.max(-1, Math.min(1, from.dot(to) / (radius * to.len())));
+				const axis	= from.cross(to);	// (a right handed turn about it takes the one to the other)
 				if (faces && axis.len() > 1e-9 && d < 1 - 1e-12)
 					turn = float3.rotate(normalise(axis), Math.acos(d));
 			} else {
@@ -920,9 +1411,14 @@ export class CubeOrbit extends Orbit {
 		};
 	}
 
-	protected override zoom(anchor: float3, factor: number, event: WheelEvent) {
+	// (a cubemap's is of its size)
+	protected override pinchFactor(apart: number) {
+		return this.environment ? apart : super.pinchFactor(apart);
+	}
+
+	protected override zoom(anchor: float3, factor: number, event: At, near?: number) {
 		if (!this.environment)
-			return super.zoom(anchor, factor, event);
+			return super.zoom(anchor, factor, event, near);
 		let distance = this.distance / factor;
 		if (distance < ENTER_DISTANCE) {
 			// near, the lens zooms (and the camera goes inside); out again, the other way
@@ -966,7 +1462,7 @@ export const UNFOLDED = [{x: 2, y: 1}, {x: 0, y: 1}, {x: 1, y: 0}, {x: 1, y: 2},
 // flat into the layout the 2D view shows (the shaders do the unfolding, by u_flatten; this moves the camera as it goes so that
 // the unfolded layout lands exactly where the 2D view draws it). A cubemap's faces, or a volume's slices, are one above
 // another in the image, in the order +X -X +Y -Y +Z -Z for the cube.
-abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4>, S extends Pixels<1 | 4> = Pixels<4>> extends AtlasMode<P, S> {
+abstract class CubeViewMode extends AtlasMode {
 	flatten				= 0;					// 0 the cube, 1 unfolded flat; between as it goes
 	flattenTarget		= 0;
 	protected orbit:	CubeOrbit;
@@ -976,8 +1472,8 @@ abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4
 	protected id		= 0;					// (an unfolding is superseded by a later one)
 	protected half		= float3(1, 1, 1);		// it is the box from -half to half (a volume's need not be a cube)
 
-	constructor(image: P, count: number, layout: {columns: number, gap: number}, slices?: S[]) {
-		super(image, count, layout, slices);
+	constructor(image: Pixels, count: number, values: ValuesInfo|undefined,layout: {columns: number, gap: number}, slices?: Pixels[]) {
+		super(image, count, values, layout, slices);
 		this.orbit = new CubeOrbit(Mode.canvas, {
 			anchor:		(x, y)	=> this.rayHit(x, y) ?? this.orbit.along(x, y, float3(0, 0, 0), 2),
 			size:		()		=> 2,
@@ -985,7 +1481,7 @@ abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4
 			dragStart:	()		=> this.stop(),
 			contextMenu:(x, y)	=> Mode.openMenu(x, y),
 			home:		()		=> this.home(),
-			click:		(x, y)	=> this.click(x, y),// this.selectAt(x, y),
+			click:		(x, y)	=> this.click(x, y),
 		}, (x, y) => this.rayHit(x, y));
 		this.gizmo		= new Gizmo(Mode.canvas, this.orbit.gizmoHooks());
 		this.orbInput	= Input.on(Mode.canvas).add(this.orbit, Place.view);
@@ -1021,7 +1517,7 @@ abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4
 	// where the camera is, unfolded
 	protected abstract unfoldedPosition(): float3;
 	protected abstract drawFlat(): void;
-	protected abstract drawSolid(mvp: number[]): void;
+	protected abstract drawSolid(mvp: float4x4): void;
 
 	override fit() {
 		if (this.turnable)
@@ -1076,7 +1572,7 @@ abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4
 		return float2(uv.x, uv.y);
 	}
 	protected faceUVToScreen(face: number, p: float2) {
-		const o = this.orbit, m = matmulExt(o.projection(float3(0, 0, 0), Mode.canvas.width / Mode.canvas.height), o.toview());
+		const o = this.orbit, m = matmulExt(o.projection(float3(0, 0, 0)), o.toview());
 		const mvp = float4x4(m.x, m.y, m.z, m.w);
 		const q = CubeMode.facePoint(face, p.x, p.y);
 		const clip = mvp.mul(float4(q.x, q.y, q.z, 1));
@@ -1139,11 +1635,11 @@ abstract class CubeViewMode<P extends {width: number, height: number} = Pixels<4
 		if (this.flatten === 1) {
 			this.drawFlat();
 		} else {
-			const gl = canvas3d.gl, o = this.orbit;
+			const o = this.orbit;
 			programBG.draw({u_viewport: [Mode.canvas.width, Mode.canvas.height]});
 			canvas3d.clear(false, true);
 			//gl.clearColor(0.06, 0.06, 0.06, 1);
-			this.drawSolid(matmulExt(o.projection(float3(0, 0, 0), Mode.canvas.width / Mode.canvas.height), o.toview()).flat());
+			this.drawSolid(matmulExt(o.projection(float3(0, 0, 0)), o.toview()));//.flat());
 		}
 		super.redraw();
 	}
@@ -1180,8 +1676,9 @@ function canvasOf(p: Pixels<4>) {
 	return canvas;
 }
 
-// the faces of the picture, one above another; undefined if it is not shaped like a cubemap
-function cubeFaces(picture: Pixels<4>): Pixels<4> | undefined {
+// the faces of the picture, one above another, in its own samples (of any channels, bytes or floats; a cell not square is taken
+// at the nearest samples); undefined if it is not shaped like a cubemap
+function cubeFaces<P extends Pixels<any>>(picture: P): P | undefined {
 	const layout = cubeLayout(picture.width, picture.height);
 	if (!layout)
 		return undefined;
@@ -1189,18 +1686,21 @@ function cubeFaces(picture: Pixels<4>): Pixels<4> | undefined {
 	const size = Math.min(cw, ch);
 	if (size < 1)
 		return undefined;
-	
-	const from	= canvasOf(picture);
-	const ctx	= createElement('canvas', { width: size, height: size * 6}).getContext('2d')!;
+
+	const n		= picture.channels ?? 4;
+	const out	= createPixels(imageType(picture), size, size * 6, n as 1 | 4);
 	layout.cells.forEach(([col, row, turned], face) => {
-		ctx.save();
-		ctx.translate(size / 2, face * size + size / 2);
-		if (turned)
-			ctx.rotate(Math.PI);
-		ctx.drawImage(from, col * cw, row * ch, cw, ch, -size / 2, -size / 2, size, size);
-		ctx.restore();
+		for (let y = 0; y < size; y++) {
+			const sy = row * ch + Math.floor((turned ? size - 1 - y : y) * ch / size);
+			for (let x = 0; x < size; x++) {
+				const sx	= col * cw + Math.floor((turned ? size - 1 - x : x) * cw / size);
+				const from	= (sy * picture.width + sx) * n, to = ((face * size + y) * size + x) * n;
+				for (let c = 0; c < n; c++)
+					out.data[to + c] = picture.data[from + c];
+			}
+		}
 	});
-	return ctx.getImageData(0, 0, size, size * 6);
+	return out as P;
 }
 
 // what the usual names of a cubemap's faces in its images' names are (in the order +X -X +Y -Y +Z -Z)
@@ -1244,8 +1744,8 @@ class CubeMode extends CubeViewMode {
 	private pressInput: InputLayer;
 
 	// (the faces are in the atlas, `image`, so that what is drawn on one is in it too, and is what is saved)
-	constructor(faces: Pixels<4>, private programCube: ShaderProgram, private programCube2D: ShaderProgram) {
-		super(faces, 6, {columns: 4, gap: 0}, sliceAtlas(faces, 6));
+	constructor(faces: Pixels, values: ValuesInfo | undefined, private programCube: ShaderProgram, private programCube2D: ShaderProgram) {
+		super(faces, 6, values, {columns: 4, gap: 0}, sliceAtlas(faces, 6));
 		this.pan.width	= faces.width * 4;		// (the unfolded layout, four faces across and three down)
 		this.pan.height	= faces.width * 3;
 		this.orbit.environment = true;
@@ -1262,11 +1762,11 @@ class CubeMode extends CubeViewMode {
 			return undefined;
 		}}, Place.tools);
 	}
-	static async create(faces: Pixels<4>) {
-		return new CubeMode(faces, await shader('cube', cubeGeometry), await shader('cube2d'));
+	static async create(faces: Pixels, values?: ValuesInfo) {
+		return new CubeMode(faces, values, await shader('cube', cubeGeometry), await shader('cube2d'));
 	}
-	protected override uploadSlice(i: number, image: Pixels<4>, rect?: float2.extent) {
-		canvas3d.updateCubeFace(this.texture!, i, image, rect);
+	protected override uploadSlice(i: number, image: Pixels, rect?: float2.extent) {
+		canvas3d.updateTexture(this.texture!, image.data, image.width, imageChannels(image), rect ?? imageRect(image), i, 'cube');
 	}
 	override shownBy() {
 		return undefined;	// (a cube's face is not drawn into)
@@ -1281,7 +1781,7 @@ class CubeMode extends CubeViewMode {
 		if (this.flatten === 1)
 			return super.carriedMvp(i, matrix);
 		// (face pixels to the cube, as the faces' points go: affine, so that the homography's divisor carries through)
-		const o = this.orbit, m = matmulExt(o.projection(float3(0, 0, 0), Mode.canvas.width / Mode.canvas.height), o.toview());
+		const o = this.orbit, m = matmulExt(o.projection(float3(0, 0, 0)), o.toview());
 		const p0 = CubeMode.facePoint(i, 0, 0), pu = CubeMode.facePoint(i, 1, 0).sub(p0).scale(1 / size), pv = CubeMode.facePoint(i, 0, 1).sub(p0).scale(1 / size);
 		const onFace = float4x4(float4(pu.x, pu.y, pu.z, 0), float4(pv.x, pv.y, pv.z, 0), float4(0, 0, 0, 0), float4(p0.x, p0.y, p0.z, 1));
 		const carried = float4x4(
@@ -1309,6 +1809,7 @@ class CubeMode extends CubeViewMode {
 	protected drawFlat() {
 		canvas3d.bindTextureCube(this.texture ?? null);
 		this.programCube2D.draw({
+			...this.values.uniforms(this.image!),
 			u_texture:	0,
 			u_size:		this.image!.width,
 			u_viewport:	[Mode.canvas.width, Mode.canvas.height],
@@ -1317,12 +1818,13 @@ class CubeMode extends CubeViewMode {
 			u_layer:	this.face,
 		});
 	}
-	protected drawSolid(mvp: number[]) {
+	protected drawSolid(mvp: float4x4) {
 		canvas3d.bindTextureCube(this.texture ?? null);
 		this.programCube.draw({
+			...this.values.uniforms(this.image!),
 			u_texture: 	0,
 			u_size:    	this.image!.width,
-			u_mvp:		mvp,
+			u_mvp:		mvp.flat(),
 			u_flatten: 	this.flatten,
 			u_layer:	this.face,
 		});
@@ -1424,7 +1926,7 @@ class CubeMode extends CubeViewMode {
 
 	// What a stroke on the chosen face does on the others: its brush goes past an edge, where it is on the face beyond
 	adjoining(p: float2, q: float2, size: number) {
-		const w = this.image.width, spill: {image: Pixels<4>, p: float2, q: float2, size: number}[] = [];
+		const w = this.image.width, spill: {image: Pixels, p: float2, q: float2, size: number}[] = [];
 		for (let to = 0; to < 6; ++to) {
 			if (to === this.face || !this.joined(to))
 				continue;
@@ -1482,7 +1984,7 @@ class CubeMode extends CubeViewMode {
 				() => this.face,
 				face => this.selectFace(face),
 				i => `Face ${CubeMode.faceNames[i]}`,
-				stripFaces(i => thumbnail(this.layers[i], THUMB_SIZE)),
+				stripFaces(i => thumbnail(colourPixels(this.layers[i]), THUMB_SIZE)),
 				() => undefined,
 				() => {},
 				undefined,
@@ -1501,7 +2003,8 @@ class CubeMode extends CubeViewMode {
 	// each scaled to the face's size; all of it one edit
 	override async put(all: Put[], label?: string, at?: float2) {
 		const items = all.filter(isImage);
-		if (!items.length)
+		// (images are of bytes of colour, which are put in a cube of those)
+		if (!items.length || this.image.channels === 1 || !(this.image.data instanceof Uint8Array || this.image.data instanceof Uint8ClampedArray))
 			return;
 		const atlas = this.image, width = atlas.width, size = width * width * 4;
 		const hit	= at && this.flatten === 0 ? this.rayHit(at.x, at.y) : undefined;
@@ -1515,7 +2018,7 @@ class CubeMode extends CubeViewMode {
 		};
 		const p0		= items[0].pixels;
 		const layout	= items.length === 1 && cubeLayout(p0.width, p0.height);
-		const six		= layout && layout.cols * layout.rows > 1 ? cubeFaces(p0) : undefined;
+		const six		= layout && layout.cols * layout.rows > 1 ? cubeFaces(p0 as Pixels<4>) : undefined;
 		// (by their names only if every one names a face, and no two the same one)
 		const named		= items.slice(0, 6).map(it => CubeMode.faceNamed(it.name));
 		const byName	= named.every((f, j) => f !== undefined && named.indexOf(f) === j);
@@ -1534,7 +2037,7 @@ class CubeMode extends CubeViewMode {
 		set(after)();
 		this.face = faces[0].face;
 		this.setSlice(this.layers[this.face]);
-		Mode.history.record(label ?? (faces.length === 1 ? `Set Face ${CubeMode.faceNames[faces[0].face]}` : 'Set Faces'), set(before), set(after));
+		Mode.history.change(label ?? (faces.length === 1 ? `Set Face ${CubeMode.faceNames[faces[0].face]}` : 'Set Faces'), set, before, after);
 	}
 
 	// the face an image's name says it is, by the usual names (the last word of the name that is one): px nx..., posx negx..., right left
@@ -1551,8 +2054,8 @@ class CubeMode extends CubeViewMode {
 
 	override raw(type: string) {
 		if (!type || type === 'image/x-rgba')
-			return makeRawImage(this.image, {type: 'cube', depth: 6});
-		return getImageData(bytePixels(this.image), type);
+			return makeRawImage(this.image, {type: 'cube', depth: 6, values: this.values.info()});
+		return getImageData(this.values.toRGBA(this.image), type);
 	}
 }
 
@@ -1560,76 +2063,28 @@ class CubeMode extends CubeViewMode {
 // Volume Mode
 //-----------------------------------------------------------------------------
 
-// Colour maps for a CT scan, Points of [HU, red, green, blue, opacity (of a voxel's depth)], straight between.
-// Hounsfield units:
-// air: 	-1000
-// fat: 	~-100
-// water:	0,
-// soft tissue (organs, muscle, blood): 20 - 80
-// bone:	300+
-const COLOUR_MAPS: Record<string, {caption: string, points: number[][]}> = {
-	tissue: { caption: 'Fat, soft tissue and bone', points: [
-		[-1024, 0, 0, 0, 0],			//OFF
-		[-400, 0.95, 0.8, 0.45, 0],		[-150, 0.95, 0.8, 0.45, 0.002], [-50, 0.95, 0.8, 0.45, 0.002],	//FAT
-		[-15, 0.5, 0.6, 0.9, 0],		[20, 0.75, 0.22, 0.18, 0.006],
-		[90, 0.85, 0.35, 0.3, 0.012],	[180, 0.95, 0.88, 0.75, 0.15],
-		[400, 1, 0.97, 0.9, 0.9],		[3071, 1, 1, 1, 1]	// BONE
-	]},
-	organs: { caption: 'Soft tissue and bone', points: [
-		[-1024, 0, 0, 0, 0],			//OFF
-		[-10, 0.75, 0.22, 0.18, 0],		[20, 0.75, 0.22, 0.18, 0.008],	[90, 0.9, 0.4, 0.3, 0.016], [180, 0.95, 0.88, 0.75, 0.2],
-		[400, 1, 0.97, 0.9, 1],			[3071, 1, 1, 1, 1]	//BONE
-	]},
-	bone: { caption: 'Bone', points: [
-		[-1024, 0, 0, 0, 0],			//OFF
-		[150, 0.9, 0.8, 0.65, 0],		[250, 0.95, 0.88, 0.75, 0.4],	[500, 1, 0.97, 0.9, 1],			[3071, 1, 1, 1, 1]	//BONE
-	]},
-	skin: { caption: 'Skin', points: [
-		[-1024, 0, 0, 0, 0],			//OFF
-		[-500, 0.95, 0.75, 0.62, 0],	[-250, 0.95, 0.75, 0.62, 1],	[3071, 0.95, 0.75, 0.62, 1]	//SKIN
-	]},
-};
-
-const HU_MIN = -1024, HU_RANGE = 4096;		// (the colour maps' range, one texel a unit, as volume.frag reads them)
-
-// a colour map as HU_RANGE colours (red, green, blue, opacity), for its texture; and as a face (its colours, where it is not clear)
-function colourMapData(points: number[][]) {
-	const data = new Float32Array(HU_RANGE * 4);
-	for (let i = 0, j = 0; i < HU_RANGE; i++) {
-		const hu = HU_MIN + i;
-		while (j < points.length - 2 && points[j + 1][0] <= hu)
-			j++;
-		const [a, b] = [points[j], points[j + 1]];
-		const t = clamp((hu - a[0]) / (b[0] - a[0]), 0, 1);
-		for (let c = 0; c < 4; c++)
-			data[i * 4 + c] = a[c + 1] + (b[c + 1] - a[c + 1]) * t;
-	}
-	return data;
-}
-const colourMapFace = (points: number[][]) => swatchFace(`linear-gradient(90deg, ${points.filter(p => p[4] > 0).map(p => `rgb(${p.slice(1, 4).map(c => Math.round(c * 255))})`)})`);
-
 // A volume, which is looked at in 3D and drawn on unfolded, its slices one above another (they are in the image, so what is drawn on one is in it too).
 // In 3D it is a box of its voxels' proportions: deeper or shallower as its slices are further apart than its pixels (a scan's often are).
 // A volume of one channel of values (a scan's) is grey through a window and is not drawn on; a CT scan's voxels can be coloured in 3D
 // by what they are of.
-class VolumeMode extends CubeViewMode<Pixels, Pixels> {
-	spheres		= true;
+class VolumeMode extends CubeViewMode {
+	spheres		= false;
 	opacity		= 1;
+	near		= 0;
 
 	constructor(volume: Pixels, depth: number, private spacing: [number, number, number] | undefined, values: ValuesInfo | undefined, private program3D: ShaderProgram, private program3D2D: ShaderProgram) {
-		super(volume, depth, gridLayout(depth, volume.width, volume.height / depth), sliceAtlas(volume, depth));
+		super(volume, depth, values, gridLayout(depth, volume.width, volume.height / depth), sliceAtlas(volume, depth));
 		// (linear, as the 3D view's rays sample it between voxels; the 2D view's at their centres)
-		this.setTexture(canvas3d.createTexture(volume.width, volume.height / depth, volume.data, {type: 'volume', depth, mag: 'linear'}));
-		this.view = viewOf(volume, values);
+		this.setTexture(canvas3d.createTexture(volume.width, this.sliceHeight, volume.data, {type: 'volume', depth, mag: 'linear'}));
 		// (the pixels are kept square, as the 2D view draws them, so the unfolded slices land on it)
 		const size = float3(volume.width, this.sliceHeight, depth * (spacing ? spacing[2] / spacing[0] : 1));
 		this.half = size.scale(1 / Math.max(size.x, size.y, size.z));
 	}
-	protected override uploadSlice(i: number, image: Pixels<4>, rect?: float2.extent) {
-		canvas3d.updateTextureLayer(this.texture!, i, image, rect, true);
+	protected override uploadSlice(i: number, image: Pixels, rect?: float2.extent) {
+		canvas3d.updateTexture(this.texture!, image.data, image.width, imageChannels(image), rect ?? imageRect(image), i, 'volume');
 	}
 	static async create(volume: Pixels, depth: number, spacing?: [number, number, number], values?: ValuesInfo) {
-		return new VolumeMode(volume, depth, spacing, values, await shader('3d', cubeGeometry), await shader('3d2d'));
+		return new VolumeMode(volume, depth, spacing, values, await shader('3d'/*, cubeGeometry*/), await shader('3d2d'));
 	}
 	// A volume unfolds with slice 0 at the top and image rows running down the screen, so it faces the camera with a half
 	// turn about x (slice 0 in front, image upright)
@@ -1645,7 +2100,7 @@ class VolumeMode extends CubeViewMode<Pixels, Pixels> {
 		canvas3d.bindTexture3D(this.texture ?? null);
 		this.program3D2D.draw({
 			u_texture:	0,
-			...this.view.uniforms(this.image),
+			...this.values.uniforms(this.image),
 			u_size:		[this.image.width, this.sliceHeight, this.count],
 			u_columns:	this.columns,
 			u_gap:		this.gap,
@@ -1655,16 +2110,23 @@ class VolumeMode extends CubeViewMode<Pixels, Pixels> {
 			u_layer:	this.index,
 		});
 	}
-	protected drawSolid(mvp: number[]) {
-		const o = this.orbit;
+	protected drawSolid(mvp: float4x4) {
+		const o		= this.orbit;
+		const size	= float3(this.image.width, this.sliceHeight, this.count);
+		// The near clip: the camera's near plane, which the shader's rays start from, moved from the bounding sphere's near side
+		// (0: off, so just in front of the camera) to its far side
+		const radius = this.half.len(), eps = radius * 1e-3;
+		const near = this.near ? Math.max(eps, o.distance - radius + this.near / 100 * 2 * radius) : eps;
+		mvp = matmulExt(o.projection(float3(0, 0, 0), near), o.toview());
+
 		canvas3d.bindTexture3D(this.texture ?? null);
 		this.program3D.draw({
 			u_texture: 	0,
-			...this.view.uniforms(this.image),
-			u_mvp:		mvp,
+			...this.values.uniforms(this.image),
+			u_mvp:		mvp.flat(),
 			u_origin:	o.eye._values,
 			u_opacity:	this.opacity,
-			u_size:		[this.image.width, this.sliceHeight, this.count],
+			u_size:		size._values,
 			u_half:		this.half._values,
 			u_light:	o.basis.z._values, // direction towards the light: a headlight, from the camera
 			u_flatten: 	this.flatten,
@@ -1685,7 +2147,7 @@ class VolumeMode extends CubeViewMode<Pixels, Pixels> {
 		if (!voxel)
 			return undefined;
 		const [x, y, z] = voxel, colour = asRGBA(getPixel(this.image, x, y + z * this.sliceHeight));
-		return colour && `Pixel ${x},${y},${z} — ${this.view.text(colour)}`;
+		return colour && `Pixel ${x},${y},${z} — ${this.values.text(colour)}`;
 	}
 	// The voxel under the pointer in 3D: the first along its ray, from where it comes into the box, by which what is behind
 	// is more hidden than seen; none if it all is seen through
@@ -1694,8 +2156,8 @@ class VolumeMode extends CubeViewMode<Pixels, Pixels> {
 		if (!hit)
 			return undefined;
 
-		const opacityAt: (i: number)=> number = this.view instanceof GreyView
-			? i => (this.view as GreyView).at(this.image, i)
+		const opacityAt: (i: number)=> number = this.values instanceof GreyValues
+			? i => (this.values as GreyValues).at(this.image, i)
 			: i => this.image.data[i * 4 + 3] / 255;
 
 		// in voxels (the box from -half to half is 0 to size), half a voxel a step
@@ -1721,18 +2183,24 @@ class VolumeMode extends CubeViewMode<Pixels, Pixels> {
 					this.spheres = on;
 					this.redraw();
 				}}),
-				sliderItem({caption: 'Opacity', label: 'Opa', min:0, max: 1, resolution: 0, markers: 10, format: v => v.toFixed(2), get: () => this.opacity, set: o => {
-					this.opacity = o;
-					this.redraw();
-				}}),
+				...(this.flatten ? [] : [
+					sliderItem({caption: 'Opacity', label: 'Opa', min:0, max: 1, resolution: 0, markers: 11, format: v => v.toFixed(2), get: () => this.opacity, set: o => {
+						this.opacity = o;
+						this.redraw();
+					}}),
+					sliderItem({label: 'near', caption:	'Near clip', min: 0, max: 100, resolution: 0, markers: 11, format: v => v ? `${Math.round(v)}%` : 'off',
+						get:		() => this.near, set: s => {this.near = s; this.redraw(); },
+					})
+					
+				]),
 			])
 		];
 	}
 	// (a volume of values as it is: written as a file the canvas makes, as it is seen)
 	override raw(type: string) {
 		if (!type || type === 'image/x-rgba')
-			return makeRawImage(this.image, {type: '3d', depth: this.count, values: this.view.info(), spacing: this.spacing});
-		return getImageData(this.view.toRGBA(this.image), type);
+			return makeRawImage(this.image, {type: '3d', depth: this.count, values: this.values.info(), spacing: this.spacing});
+		return getImageData(this.values.toRGBA(this.image), type);
 	}
 }
 
@@ -1755,11 +2223,23 @@ dropTarget.addEventListener('dragleave', e => {
 	if (e.target === dropTarget)
 		dropTarget.classList.remove('dropping');
 });
-dropTarget.addEventListener('drop', e => {
+dropTarget.addEventListener('drop', async e => {
 	dropTarget.classList.remove('dropping');
 	if (hasFiles(e)) {
 		e.preventDefault();
-		mode.drop(Array.from(e.dataTransfer!.files), e.clientX, e.clientY);
+
+		const items: Dropped[] = [];
+		for (const file of e.dataTransfer!.files) {
+			if (file.type.startsWith('image/')) {
+				try {
+					items.push({kind: 'image', name: file.name.replace(/\.[^.]*$/, ''), pixels: bitmapToImage(await createImageBitmap(file))});
+				} catch {
+					// not an image the browser can read
+				}
+			}
+		}
+		if (items.length)
+			await mode.put?.(items, undefined, float2(e.clientX, e.clientY));
 	}
 });
 
@@ -1768,18 +2248,25 @@ dropTarget.addEventListener('drop', e => {
 //-----------------------------------------------------------------------------
 
 // A new picture, in a mode made for it, replaces the one there is (and what was done to that: it is not undone)
-async function load(made: Promise<Mode>, guides?: psd.Guide[]) {
+async function load(made: Promise<Mode>, guides?: psd.Guide[], channels?: readonly KeptChannel[]) {
 	const next = await made;
-	Mode.enterPicture(next, guides);
+	Mode.reset(guides, channels);
+	Mode.enter(next);
 	next.fit();
 	next.redraw();
+}
+
+// a picture as bytes of colour, for a mode that has only those (grey through the window its file gives, else all its values; deeper
+// colour made bytes, and sRGB if it is linear)
+function colourOf(image: Pixels, values?: ValuesInfo) {
+	return valuesOf(image, values).toRGBA(image);
 }
 
 window.addEventListener('message', async event => {
 	if (handleResult(event.data))
 		return;
 
-	const message = event.data as MessageIn | RpcMessage<MessageRpc>;
+	const message = event.data as MessageIn | RpcMessage<MessageInRpc>;
 
 	switch (message.command) {
 		case 'loadTexture': {
@@ -1789,20 +2276,31 @@ window.addEventListener('message', async event => {
 		}
 		case 'load': {
 			// (in the mode for its type: cubes, arrays and pictures with layers are of colour)
-			const raw = message.image, image = receivedPixels(raw);
+			const raw = 'mips' in message.image ? await fromBlocks(message.image) : 'colour' in message.image ? await fromPlanar(message.image) : message.image;
+			// (a picture its file says is turned or flipped is shown so: the pixels saved are as shown, which is orientation 1)
+			let image = receivedPixels(raw);
+			if ('orientation' in message.image && !raw.layers?.length && !raw.depth && (raw.type ?? '2d') === '2d') {
+				const orientation = message.image.orientation!;
+				if (orientation > 1 && orientation <= 8) {
+					// (5..8 are 1..4 after a transpose, which runs the picture's x down; of 1..4, which way it is flipped: none, x, both, y)
+					const flips = (orientation - 1) & 3;
+					image = simpleTransform(image, orientation > 4, flips === 1 || flips === 2, flips >= 2);
+				}
+			}
 			switch (raw.type ?? '2d') {
 				case 'cube':
-					await load(CubeMode.create(colourOf(image, raw.values)));
+					await load(CubeMode.create(image, raw.values));
 					break;
 				case '2d-array':
-					await load(ArrayMode.create(colourOf(image, raw.values), raw.depth ?? 1));
+					await load(ArrayMode.create(image, raw.depth ?? 1, raw.values));
 					break;
 				case '3d':
 					await load(VolumeMode.create(image, raw.depth ?? 1, raw.spacing, raw.values));
 					break;
 				default:
 					// (a picture of layers keeps floats of colour; grey ones are made colour)
-					await load(raw.layers?.length ? LayeredMode.create(image.channels === 1 ? colourOf(image, raw.values) : image, raw.layers, raw.values) : ImageMode.create(image, raw.values), raw.guides);
+					await load(raw.layers?.length ? LayeredMode.create(image.channels === 1 ? colourOf(image, raw.values) : image, raw.layers, raw.values) : ImageMode.create(image, raw.values), raw.guides,
+						raw.keptChannels?.map(c => keptChannel(c, image.width, image.height)));
 			}
 			break;
 		}
@@ -1846,6 +2344,17 @@ window.addEventListener('message', async event => {
 				}
 			}
 			sendResult(message.requestId);
+			break;
+		}
+
+		case 'getBlocks': {
+			const raw = mode.raw('image/x-rgba');
+			try {
+				sendResult(message.requestId, raw && 'data' in raw ? await toBlocks(raw, message.format, message.levels) : undefined);
+			} catch (e) {
+				postMessage({command: 'error', message: e instanceof Error ? e.message : String(e)});
+				sendResult(message.requestId);
+			}
 			break;
 		}
 	}

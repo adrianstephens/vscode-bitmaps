@@ -103,7 +103,7 @@ const W = 700, H = 500;
 	check(same(px(r, 30, 25), [60, 75, 100, 255]) && same(px(r, 22, 21), [44, 63, 100, 255]) && same(px(r, 50, 25), [100, 75, 100, 255]),
 		`pasted back where it was, the picture is as it was before the cut (${px(r, 30, 25)} ${px(r, 22, 21)} ${px(r, 50, 25)})`);
 	const layers = await items.captions(page, ['Layer']);
-	check(layers.filter(c => !/^(New |Merge |Layer comps)/.test(c)).length === 2, `it is a layer over the picture, which is the background now (${layers})`);
+	check(layers.filter(c => !/^(New |Merge |Layer comps|Document)/.test(c)).length === 2, `it is a layer over the picture, which is the background now (${layers})`);
 
 	await send({command: 'undo'});
 	await pause(500);

@@ -34,7 +34,7 @@ const vscode = {
 };
 const stubs: Record<string, unknown> = {
 	'vscode': vscode, '@isopodlabs/vscode_utils/webview': {Panel: class {}}, '@isopodlabs/vscode_utils/jsx-runtime': {},
-	'./extension': {}, './embedded': {SCHEME: 'embedded'}, './fonts': {}, './SvgViewer': {},
+	'./extension': {editedFiles: {sources: new Set(), changed: {fire() {}}}}, './embedded': {SCHEME: 'embedded'}, './fonts': {}, './SvgViewer': {},
 };
 const origLoad = Module._load;
 Module._load = function (r: string, ...a: unknown[]) {
@@ -54,7 +54,7 @@ const texture = (type: string, depth: number) => {
 	data.forEach((_, i) => data[i] = (i * 7 + (i >> 7)) & 255);
 	return {width: W, height: H * depth, depth, type, data};
 };
-const token = {isCancellationRequested: false};
+const token = {isCancellationRequested: false, onCancellationRequested: () => ({dispose() {}})};
 
 // backed up as the provider does it, from what the page gives, then opened from the backup
 async function roundTrip(file: string, raw: object, more: {layersNotEditable?: boolean} = {}) {

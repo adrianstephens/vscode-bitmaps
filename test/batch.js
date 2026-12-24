@@ -8,7 +8,7 @@
 // "Wherever a ray can meet the surface" is a band around it, not everywhere: far from a union the field is only a
 // lower bound, and the shader and the mirror cull differently there and return different (both valid) bounds3.
 const { evaluate } = require('./scadhost.js');
-const { emitGlsl, countPrimitives, union, SDF } = require('../out/src/scad/sdf.js');
+const { emitGlsl, countPrimitives, union, SDF, curvePath2 } = require('../out/src/scad/sdf.js');
 const evalSdf = (s, p) => new SDF(s).eval(p);
 const bounds3 = s => new SDF(s).bounds();
 const { makeShader, close } = require('./webgl.js');
@@ -27,12 +27,12 @@ const LETTER_O = [
 	{start: P(537, 173), segs: [quad(589, 239, 589, 361), quad(589, 482, 536, 548), quad(484, 614, 395, 614), quad(305, 614, 252, 548), quad(199, 482, 199, 361), quad(199, 239, 252, 173), quad(305, 107, 395, 107), quad(484, 107, 537, 173)]},
 ];
 // (as a font's curve, which a curvepath2 holds: each contour's start, then each quadratic segment's control point and end)
-const { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2 } = require('@isopodlabs/binary_fonts');
+const { curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ2 } = require('@isopodlabs/planar');
 const shifted = (paths, dx, dy) => paths.flatMap(p => [
 	curveVertex(p.start.x + dx, p.start.y + dy, ON_BEGIN),
 	...p.segs.flatMap(s => [curveVertex(s.c.x + dx, s.c.y + dy, OFF_BEZ2), curveVertex(s.b.x + dx, s.b.y + dy, ON_CURVE)]),
 ]);
-const glyphs = (n) => ({k: 'extrude', h: 2, center: false, body: union(Array.from({length: n}, (_, i) => ({k: 'curvepath2', paths: shifted(LETTER_O, i * 32, (i % 3) * 5)})))});
+const glyphs = (n) => ({k: 'extrude', h: 2, center: false, body: union(Array.from({length: n}, (_, i) => curvePath2(shifted(LETTER_O, i * 32, (i % 3) * 5))))});
 
 const BAND = 3;
 const ROW = 'for (i = [0:19]) translate([i * 5, 0, 0])';
@@ -110,7 +110,7 @@ const CASES = {
 	// the shape of logo_and_text.scad: several lines of text, each its own extrusion of one glyph per character. Kept
 	// as unrolled code that was 87 functions and 225 KB, ten seconds to compile and a third of a second a frame.
 	{
-		const line = (n, y) => ({k: 'extrude', h: 1, center: false, body: union(Array.from({length: n}, (_, i) => ({k: 'curvepath2', paths: shifted(LETTER_O, i * 30, y)})))});
+		const line = (n, y) => ({k: 'extrude', h: 1, center: false, body: union(Array.from({length: n}, (_, i) => curvePath2(shifted(LETTER_O, i * 30, y))))});
 		const sdf = union([line(4, 0), line(4, 40), line(14, 80), line(18, 120)]);
 		const g = emitGlsl(sdf);
 		const r = await render(sdf);

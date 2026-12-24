@@ -20,7 +20,7 @@ const {openPage} = require('./pagehost');
 	const run = (spec: Record<string, unknown>, canvas = 160, side = 60, at = 50): Promise<Out | null> => page.evaluate((code: any, spec: any, canvas: number, side: number, at: number) => {
 		const w = globalThis as any, document = w.document;
 		const c3 = new w.gl.Canvas3D(document.getElementById('c'), {depth: false});
-		const program = c3.createProgram(code, w.gl.rectGeometry);
+		const program = c3.createProgram(code.vert, code.frag, w.gl.rectGeometry);
 		const r = new w.fx.EffectRenderer(c3, program);
 		const alpha = new Uint8ClampedArray(side * side).fill(255);
 		spec.shape = new w.R.Shape(new w.V.float2.extent(w.V.float2(at, at), w.V.float2(at + side, at + side)), alpha);

@@ -1,7 +1,7 @@
 // text(): finds a system font by name (src/scad/fonts.ts's findFont, matching OpenSCAD/fontconfig's own family-name
 // convention rather than a filename) and turns a string into one curvepath2 per glyph -- a path of lines and the
 // font's own quadratic Beziers, kept as curves rather than flattened, each with its own paths for its own holes --
-// unioned together, never merged into one multi-path shape (see evaluate.ts's 'text' case for why: an even-odd fill
+// unioned together, never merged into one multi-path shape (see field.ts's 'text' builder for why: an even-odd fill
 // across unrelated glyphs would punch a hole wherever two letters happened to overlap).
 //
 // This also exercises the binary_fonts fixes this feature needed: a .ttc's stream was never seeked back to 0 before
@@ -22,7 +22,8 @@ const { emitGlsl, SDF } = require('../out/src/scad/sdf.js');
 const evalSdf3 = (s, p) => new SDF(s).eval(p);
 const bounds3 = s => new SDF(s).bounds();
 const { meshUniform, checkMesh } = require('./scadhost.js');
-const { load, parseCurve } = require('@isopodlabs/binary_fonts');
+const { load } = require('@isopodlabs/binary_fonts');
+const { parseCurve } = require('@isopodlabs/planar');
 const fs = require('fs');
 const { float3 } = require('@isopodlabs/maths/vector');
 
@@ -161,7 +162,7 @@ await require('../out/src/fonts.js').localFonts();
 	// whether a face is installed, rather than substituted for another, is read off findFont's warn callback; the fonts are read
 	// through the files, as text() reads them
 	const { findFont, layoutText } = require('../out/src/fonts.js');
-	const { ON_BEGIN, OFF_BEZ2, OFF_BEZ3 } = require('@isopodlabs/binary_fonts');
+	const { ON_BEGIN, OFF_BEZ2, OFF_BEZ3 } = require('@isopodlabs/planar');
 	// a glyph's outline as a font has it: its contours (each begun by an ON_BEGIN), and its straight segments (a point on the curve
 	// straight after another)
 	const contoursOf = curve => curve.filter(v => v.flags === ON_BEGIN).length;

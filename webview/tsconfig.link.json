@@ -2,6 +2,12 @@
 	"extends": "./tsconfig.json",
 	"references": [
 		{ "path": "../../../packages/maths/tsconfig.esm.json" },
+		{ "path": "../../../packages/utilities/tsconfig.esm.json" },
 		{ "path": "../../../packages/binary_fonts/tsconfig.esm.json" },
+		{ "path": "../../../packages/binary/tsconfig.esm.json" },
+		{ "path": "../../../packages/binary_bitmaps/tsconfig.esm.json" },
+		{ "path": "../../../packages/binary_ml/tsconfig.esm.json" },
+		{ "path": "../../../packages/planar/tsconfig.esm.json" },
+		{ "path": "../../../packages/xml/tsconfig.esm.json" }
 	]
 }

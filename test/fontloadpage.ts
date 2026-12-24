@@ -16,7 +16,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 (async () => {
 	const asked: string[] = [];
 	const view = await openPage({
-		modules: {t: 'bitmap/layers/textedit.js?internals'},
+		modules: {t: 'bitmap/layers/layertext.js?internals'},
 		host: (m: any, reply: (r: unknown) => void) => {
 			if (m.command === 'loadFonts')
 				reply(m.families.map((f: string) => f === FAMILY ? {hrefs: [], faces: [{weight: 400, italic: false}, {weight: 700, italic: false}]} : undefined));

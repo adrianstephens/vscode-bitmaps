@@ -2,7 +2,7 @@
 // the picture, keeping the point of it that was under the cursor there, and the wheel zooms about the cursor. The right
 // button drags it too (a right click that has not moved is for the menu).
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import { Navigate } from './navigate.js';
+import { Navigate, type At } from './navigate.js';
 import { rectRelative } from './opengl.js';
 
 const MAX_SCALE	= 256;
@@ -83,15 +83,15 @@ export class Pan extends Navigate<float2> {
 		return this.toImage(clientX, clientY);
 	}
 
-	protected grab(anchor: float2, event: PointerEvent) {
-		return (e: PointerEvent) => {
+	protected grab(anchor: float2) {
+		return (e: At) => {
 			const p = this.toCanvas(e.clientX, e.clientY);
 			this.offset = this.clampOffset(p.sub(anchor.scale(this.scale)));
 			this.hooks.redraw();
 		};
 	}
 
-	protected zoom(anchor: float2, factor: number, event: {clientX: number, clientY: number}) {
+	protected zoom(anchor: float2, factor: number, event: At) {
 		const p = this.toCanvas(event.clientX, event.clientY);
 		this.scale	= this.clampScale(this.scale * factor);
 		this.offset	= this.clampOffset(p.sub(anchor.scale(this.scale)));

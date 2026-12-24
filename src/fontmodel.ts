@@ -2,7 +2,8 @@
 // the application, the extension or a web page's host, says what is done with an edit and with a change by what it provides for onEdit and
 // onChange), and what the viewer's page is shown of a font (its summary, the markup and detail of a glyph, and the tables as a tree).
 // No `vscode` here: web/tsconfig.json builds this file again as an ES module for a web page's host.
-import { load, Font, TTF_OTF, WOFF, WOFF2, curveVertex, ON_BEGIN, parseCurve, makeSVGPath, type Hints, type HintZones } from '@isopodlabs/binary_fonts';
+import { load, Font, TTF_OTF, WOFF, WOFF2, makeSVGPath, type Hints, type HintZones } from '@isopodlabs/binary_fonts';
+import { curveVertex, ON_BEGIN, parseCurve } from '@isopodlabs/planar';
 import { float2 } from '@isopodlabs/maths/vector';
 import type { FontInfo, GlyphDetail, TableNode } from '../webview/fontEditor.js';
 import type { Guide } from '../webview/common/guides.js';
@@ -200,6 +201,31 @@ export abstract class FontModel {
 		this.glyphEdit('outline', id, label, continues, () => font.setGlyph(id, {curve: curveOf(points), hints: stems && bandStems(stems)})!);
 	}
 
+	// characters the font has no glyph for, each given a new glyph (named uniXXXX, as fonts name them) and mapped to it, as one edit
+	addCharacters(added: {code: number, points: curveVertex[], advance: number}[], label: string) {
+		const font = this.fonts[0];
+		if (!this.editable || !font.glyphdata)
+			throw new Error('characters can be added only to a font with TrueType outlines: convert it first');
+		const name	= (code: number) => code < 0x10000 ? `uni${code.toString(16).toUpperCase().padStart(4, '0')}` : `u${code.toString(16).toUpperCase()}`;
+		const add	= () => added.map(c => font.mapCharacter(c.code, font.addGlyph(curveOf(c.points), Math.round(c.advance), name(c.code))));
+		let		maps = add();
+		const apply = (f: () => void) => {
+			f();
+			this.latest = undefined;
+			this.onChange({kind: 'reload'});
+		};
+		this.dirty = true;
+		this.onEdit({
+			label,
+			undo: () => apply(() => {
+				[...maps].reverse().forEach(m => m.undo());
+				added.forEach(() => font.removeAddedGlyph(font.glyphdata!.length - 1));
+			}),
+			redo: () => apply(() => maps = add()),
+		});
+		apply(() => {});
+	}
+
 	// the alignment zones that a CFF glyph is hinted with (those of its private dictionary, which others share) replaced by bands
 	editZones(id: number, zones: Guide[], label: string, continues = false) {
 		const font = this.fonts[0], now = font.hintZones(id);
@@ -297,6 +323,7 @@ export function fontInfo(font: Font, file: string, face: number, faces: string[]
 		lineGap:	font.hhea?.lineGap ?? 0,
 		cff:		cffOutlines(font),
 		advances,
+		mapping,
 		unicodes,
 		names,
 	};

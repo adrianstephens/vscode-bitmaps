@@ -15,9 +15,9 @@ letterSets = [
 	["A", "C", "E", "G", "L", "N", "O", "Qu", "R", "T", "U", "W"],
 	["A", "C", "D", "E", "G", "I", "L", "N", "O", "P", "T", "W"],
 ];
-set = -2;
+set = -4;
 
-edge = 20;						// edge length
+edge = 10;						// edge length
 inradius = edge / 2 * sqrt(5 / 2 + 11 / (2 * sqrt(5)));	// centre to a face
 apothem  = edge / (2 * tan(180 / 5));						// centre to that face's own edge midpoint
 tilt = atan(2);					// 63.435 degrees between adjacent face normals
@@ -134,11 +134,11 @@ module lid()
 			linear_extrude(cavity) tray_area(cell_r, groove_in + fit / 2);
 		translate([0, 0, cavity + lid_r - 1])
 			linear_extrude(1)
-				text("Beegle", size = 40, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
+				text("Beegle", size = edge * 2, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
 	}
 
 if (set >= 0) {
-	labelled_die(letterSets[set]);
+	color([1,.8,.5], $metallic=1) labelled_die(letterSets[set]);
 
 } else if (set == -1) {
 	spacing = 2 * die_r * 1.15;	// a die's own diameter, plus a gap
@@ -147,7 +147,7 @@ if (set >= 0) {
 			labelled_die(letterSets[i]);
 
 } else if (set == -2) {			// the tray, with a die (unlabelled) resting in each cell
-	tray();
+	color([1,.8,.5], $metallic=1) tray();
 //	for (c = tray_centres)
 //		translate([c[0], c[1], tray_floor + die_r])
 //			die();
@@ -160,4 +160,13 @@ if (set >= 0) {
 	color([0.5, 0.5, 0.5, 0])
 		translate([0, 0, tray_h - skirt_h])
 			lid();
+} else if (set == -5) {			// all dice
+	translate([000, 0, 0]) labelled_die(letterSets[0]);
+	translate([100, 0, 0]) labelled_die(letterSets[1]);
+	translate([200, 0, 0]) labelled_die(letterSets[2]);
+	translate([000, 100, 0]) labelled_die(letterSets[3]);
+	translate([100, 100, 0]) labelled_die(letterSets[4]);
+	translate([200, 100, 0]) labelled_die(letterSets[5]);
+	translate([100, 200, 0]) labelled_die(letterSets[6]);
+
 }

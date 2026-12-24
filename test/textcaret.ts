@@ -46,7 +46,7 @@ const W = 700, H = 500;
 
 	// flat: the caret is upright, and moves across with the text
 	const flat0 = await caretAt(0), flat6 = await caretAt(6);
-	check(flat0.length >= 2 && flat0.every(p => Math.abs(p.x - flat0[0].x) < 0.5) && flat0[flat0.length - 1].y > flat0[0].y, `flat, the caret is an upright line (${JSON.stringify(flat0)})`);
+	check(flat0.length >= 2 && flat0.every((p: any) => Math.abs(p.x - flat0[0].x) < 0.5) && flat0[flat0.length - 1].y > flat0[0].y, `flat, the caret is an upright line (${JSON.stringify(flat0)})`);
 	check(flat6[0].x > flat0[0].x + 10 && Math.abs(flat6[0].y - flat0[0].y) < 0.5, 'and further along the text, it is further across');
 
 	// warped to an arc (bend 50): the caret at either end is tilted out and lower than at the middle, and follows the bend

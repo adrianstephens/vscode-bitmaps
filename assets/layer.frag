@@ -13,7 +13,8 @@ uniform sampler2D	u_vmask;		// its vector mask, drawn, in the same way
 uniform ivec4		u_vmaskRect;
 uniform vec4		u_vmaskParams;
 
-uniform int			u_view;			// 0: the layer; 1: what its masks hide, under a red veil; 2: its masks alone, in grey
+uniform int			u_view;			// 0: the layer; 1: what its masks hide, under a veil of u_viewColour; 2: its masks alone, in grey
+uniform vec4		u_viewColour;	// (premultiplied)
 uniform ivec4		u_baseRect;		// where the layer it is clipped to is (empty if there is none)
 uniform float		u_edge;			// the width of its outline, in its own pixels
 uniform float		u_opacity;		// how much of the layer shows (0..1): its opacity, which is nothing if it is hidden
@@ -21,8 +22,11 @@ uniform float		u_floor;		// the least of it that shows of what its mask and clip
 uniform float		u_veil;			// how much of a veil is over the layer
 uniform vec4		u_outline;		// premultiplied
 uniform vec2		u_clipSize;		// what lies outside this, from the corner at 0, is not drawn (nothing is clipped if it is 0)
+uniform float		u_cut;			// above 0 (a sheet stood out by its depth): a cell across which the depth changes by more than this is not drawn, nor where
+									// there is nothing (which would hide what is behind it, even of its own sheet)
 in vec2				v_uv;
 in vec3				v_clip;
+in float			v_step;
 out vec4			fragColor;
 
 // how much of the layer a mask leaves at a pixel of the canvas: inverted if it says so, and what it hides made less by its density
@@ -40,6 +44,8 @@ void main() {
 			discard;
 	}
 	vec4 colour	= texture(u_texture, v_uv);
+	if (u_cut > 0.0 && (v_step > u_cut || colour.a <= 0.0))
+		discard;
 	colour		= vec4(colour.rgb * colour.a, colour.a);
 
 	// How much of it the picture would show, as the opacity, the mask and what it is clipped to leave of it: this is
@@ -47,7 +53,7 @@ void main() {
 	ivec2 canvas	= u_rect.xy + ivec2(floor(v_uv * vec2(u_rect.zw - u_rect.xy)));
 	float masks	= masked(u_mask, canvas, u_maskRect, u_maskParams) * masked(u_vmask, canvas, u_vmaskRect, u_vmaskParams);
 	if (u_view == 1) {
-		fragColor = vec4(1.0, 0.0, 0.0, 1.0) * 0.5 * (1.0 - masks);	// (premultiplied)
+		fragColor = u_viewColour * (1.0 - masks);
 		return;
 	}
 	if (u_view == 2) {

@@ -1,10 +1,44 @@
 {
-    "taskviewer.showLaunches": false,
+    "taskviewer.showLaunches": true,
     "taskviewer.showAll": false,
-    "js/ts.tsserver.watchOptions": {
-        "watchFile": "useFsEvents",
-        "watchDirectory": "useFsEvents",
-        "fallbackPolling": "dynamicPriorityPolling",
-        "synchronousWatchDirectory": true
-    }
+    "shader-validator.automaticVariantDiscovery": false,
+    "shader-validator.defines": {
+        "SHADER_VALIDATOR": "1"
+    },
+    "lldb.library": "/opt/homebrew/share/android-commandlinetools/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/lib/liblldb.dylib",
+    "lldb.adapterEnv": {
+      "PATH": "/opt/homebrew/share/android-commandlinetools/platform-tools:/opt/homebrew/bin:/usr/bin:/bin",
+      "DYLD_LIBRARY_PATH": "/opt/homebrew/share/android-commandlinetools/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/python3/lib",
+      "PYTHONHOME": "/opt/homebrew/share/android-commandlinetools/ndk/27.0.12077973/toolchains/llvm/prebuilt/darwin-x86_64/python3"
+    },
+    // VS Code's per-file watcher refuses anything under /Volumes, and only workspace folders get the recursive one: "../../packages"
+    // (relative, so VS Code keeps it, where an absolute path outside the folder is dropped) watches the packages where they are, so
+    // package files opened by their real path (go to definition, the debugger) and the type checker's .d.ts files see changes;
+    // each linked package by its symlink does the same for package files opened from the Explorer, under their node_modules paths
+    "files.watcherInclude": [
+        "../../packages",
+        "node_modules/@isopodlabs/binary",
+        "node_modules/@isopodlabs/binary_archives",
+        "node_modules/@isopodlabs/binary_bitmaps",
+        "node_modules/@isopodlabs/binary_fonts",
+        "node_modules/@isopodlabs/binary_meshes",
+        "node_modules/@isopodlabs/binary_ml",
+        "node_modules/@isopodlabs/dwg",
+        "node_modules/@isopodlabs/maths",
+        "node_modules/@isopodlabs/planar",
+        "node_modules/@isopodlabs/tison",
+        "node_modules/@isopodlabs/utilities",
+        "node_modules/@isopodlabs/vscode_utils",
+        "node_modules/@isopodlabs/xml"
+    ],
+    // xrviewer (C++ for the Quest): clangd, from xrviewer/compile_commands.json (make compdb), with the NDK's clang asked for its system
+    // headers; the C/C++ extension's own IntelliSense (a different front end, EDG) is off, or both would report problems
+    "clangd.path": "/opt/homebrew/opt/llvm/bin/clangd",
+    "clangd.arguments": [
+        "--compile-commands-dir=${workspaceFolder}/xrviewer",
+        "--query-driver=/opt/homebrew/share/android-commandlinetools/ndk/*/toolchains/llvm/prebuilt/*/bin/*",
+        "--header-insertion=never",
+        "--background-index"
+    ],
+    "C_Cpp.intelliSenseEngine": "disabled",
 }

@@ -1,7 +1,7 @@
 import { float3 } from '@isopodlabs/maths/vector';
 import { mesher, checkMesh } from '@isopodlabs/binary_meshes';
 import { parse } from '../src/scad/parser';
-import { evaluate } from '../src/scad/evaluate';
+import { evaluate } from '../src/scad/field';
 import type { SyncFiles } from '../src/filereader';
 import type { SDF } from '../src/scad/sdf';
 
@@ -12,7 +12,7 @@ import type { SDF } from '../src/scad/sdf';
 // cells they pass through.
 let bad = 0;
 const check = (ok: boolean, what: string) => { if (!ok) { console.log('FAIL:', what); bad++; } };
-const files: SyncFiles = {resolve: () => undefined, read: () => undefined};
+const files: SyncFiles = {resolve: () => undefined, read: () => undefined, with: async run => run()};
 
 const CASES: [string, string, number][] = [
 	// two prisms that make a box between them, meeting on a slanted plane: the seam crosses the faces where it likes

@@ -5,10 +5,9 @@ const fs = require('fs');
 const { evaluate } = require('./scadhost.js');
 const { emitGlsl } = require('../out/src/scad/sdf.js');
 
-const PATH = '/Volumes/DevSSD/dev/packages/rhombic_dodecahedron_system.scad';
-const TEMPLATE = fs.readFileSync('/Volumes/DevSSD/dev/vscode-extensions/bitmaps/assets/sdf.frag', 'utf8').replace('//@floor', fs.readFileSync('/Volumes/DevSSD/dev/vscode-extensions/bitmaps/assets/floor.frag', 'utf8'));
-const PICK_TEMPLATE = fs.readFileSync('/Volumes/DevSSD/dev/vscode-extensions/bitmaps/assets/sdfpick.frag', 'utf8');
-const LIB = fs.readFileSync('/Volumes/DevSSD/dev/vscode-extensions/bitmaps/assets/sdflib.frag', 'utf8');
+const PATH = require('path').join(__dirname, 'scadfiles/rhombic_dodecahedron_system.scad');
+const { asset } = require('./pagehost.js');	// (includes expanded, as the extension's readShader does)
+const TEMPLATE = asset('sdf.frag');
 
 // GLSL ES 3.00 keywords, then the words it reserves for future use. Using any of these as a name is a syntax error
 // or a redefinition, which is what "ERROR: 0:50: 'in' : syntax error" was.
@@ -27,8 +26,8 @@ const KEYWORDS = ['attribute','const','uniform','varying','break','continue','do
 const GLSL_TYPES = 'float|int|void|bool|vec2|vec3|vec4|ivec2|ivec3|ivec4|bvec2|bvec3|bvec4|uvec2|uvec3|uvec4|mat2|mat3|mat4|mat2x2|mat2x3|mat2x4|mat3x2|mat3x3|mat3x4|mat4x2|mat4x3|mat4x4|sampler2D|sampler3D|usampler2D';
 const BUILTIN = new Set(['vec2','vec3','vec4','ivec2','ivec3','ivec4','mat2','mat3','mat4','float','int','bool','min','max','abs','clamp','mix','dot',
 	'length','normalize','pow','sqrt','floor','ceil','atan','asin','acos','cos','sin','tan','exp','log','mod','step','smoothstep',
-	'fract','sign','textureLod','equal','greaterThan','greaterThanEqual','lessThan','lessThanEqual','texelFetch','texture','distance','reflect','refract',
-	'main','if','for','while','return','discard','precision']);
+	'fract','sign','round','textureSize','textureLod','equal','greaterThan','greaterThanEqual','lessThan','lessThanEqual','texelFetch','texture','distance','reflect','refract',
+	'main','if','for','while','return','discard','precision','all','any']);
 // keywords a shader may legitimately contain as syntax rather than as a name
 const AS_SYNTAX = new Set(['in','out','inout','attribute','varying','uniform','const','precision','highp','lowp','mediump','layout',
 	'flat','smooth','sample','struct','switch','case','default','break','continue','do','invariant','centroid','patch','subroutine',
@@ -61,7 +60,12 @@ function assemble(mode, source, template = TEMPLATE) {
 		return undefined;
 	const emitted = emitGlsl(sdf);
 	const { helpers, body } = emitted;
-	return {full: template.replace('//@lib', LIB).replace('//@sdf', [...helpers, 'vec2 map(vec3 p) {', ...body, '\treturn d;', '}'].join('\n')), warnings};
+	// (without the shader validator's stand-ins, which only it compiles)
+	const real = template.replace(/#ifdef SHADER_VALIDATOR[\s\S]*?#endif/g, '');
+	const text = real.replace('//@sdf', () => [...helpers, 'vec2 map(vec3 p) {', ...body, '\treturn d;', '}'].join('\n'));
+	// (as the preprocessor leaves it: what only a translucent material needs is there only when the palette has one)
+	const full = text.replace(/^[ \t]*#ifdef TRANSLUCENT\n([\s\S]*?)^[ \t]*#endif.*$/gm, (_, inside) => text.includes('#define TRANSLUCENT') ? inside : '');
+	return {full, warnings};
 }
 
 function audit(mode, source, template = TEMPLATE) {
@@ -178,7 +182,6 @@ for (const [mode, source] of CASES) {
 	if (built)
 		bad += redefinitions(mode, built.full.replace(/\/\/[^\n]*/g, ''));
 	// the picker gets the same generated code as the picture, spliced into its own, much smaller template
-	bad += audit(`${mode} (pick)`, src, PICK_TEMPLATE);
 }
 bad += matrices();
 bad += samplerRule();

@@ -5,9 +5,10 @@ import * as bin from '@isopodlabs/binary';
 import { gguf } from '@isopodlabs/binary_ml';
 import * as webview from '@isopodlabs/vscode_utils/webview';
 import type { JSX } from '@isopodlabs/vscode_utils/jsx-runtime';
-import { webviewPage } from './BitmapViewer';
+import { withProgress } from '@isopodlabs/vscode_utils/progress';
+import { part, type Progress } from '@isopodlabs/utilities/progress';
 import type { TensorOut, TensorIn, TensorShader, Quant } from '../webview/tensorViewer';
-import { files, setActiveViewer, readShader } from './extension';
+import { files, setActiveViewer, readShader, webviewPage } from './extension';
 
 // Turns a tensor (e.g. from a GGUF file) into a grid of values to draw, reading only what is needed to fill it.
 // Tensor elements are in ggml order: shape[0] varies fastest, so a 2D tensor is a matrix with shape[0] columns and shape[1] rows.
@@ -25,8 +26,6 @@ const STACK_VOXELS	= 16 << 20;	// and in all
 const ROWS_PER_BIN	= 3;		// rows read for each output row when reducing, however many it covers
 const CHUNK			= 1 << 22;	// elements per read
 const BAND_ELEMENTS	= 1 << 24;	// most elements of a matrix, or of one slice of a stack, the viewer is sent at once when it reduces on the GPU
-
-type Cancelled = () => boolean;
 
 type V3 = [number, number, number];
 
@@ -56,7 +55,7 @@ function spread(a: number, b: number, count: number) {
 
 // Reads the W x H matrix at element offset base, reduced to outW x outH. Each output element is the value of largest magnitude
 // among the elements it covers (of up to ROWS_PER_BIN rows of them), so outliers stay visible.
-async function sampleMatrix(t: gguf.Tensor, base: number, W: number, H: number, outW: number, outH: number, cancelled: Cancelled = () => false, rowsPerBin = ROWS_PER_BIN) {
+async function sampleMatrix(t: gguf.Tensor, base: number, W: number, H: number, outW: number, outH: number, progress?: Progress, rowsPerBin = ROWS_PER_BIN) {
 	const out		= new Float32Array(outW * outH);
 	const rows		= Array.from({length: outH}, (_, j) => spread(...Bin(j, outH, H), rowsPerBin));
 	const cols		= Array.from({length: outW}, (_, i) => Bin(i, outW, W));
@@ -83,8 +82,7 @@ async function sampleMatrix(t: gguf.Tensor, base: number, W: number, H: number, 
 	// 512 x 2048 x 256 stack, which costs several times as much as reading every row of it once. Read one contiguous
 	// range covering as many output rows as it can hold instead, and reduce them all from it.
 	for (let j = 0; j < outH; ) {
-		if (cancelled())
-			throw new Error('cancelled');
+		await progress?.(j / outH);
 
 		const lo = rows[j][0];
 		let end = j, hi = lo;
@@ -112,13 +110,13 @@ async function sampleMatrix(t: gguf.Tensor, base: number, W: number, H: number, 
 }
 
 // An overview of a W x H x D volume of dims[0] x dims[1] x dims[2] voxels, index (z * dims[1] + y) * dims[0] + x
-async function sampleVolume(t: gguf.Tensor, W: number, H: number, D: number, dims: V3, cancelled: Cancelled = () => false) {
+async function sampleVolume(t: gguf.Tensor, W: number, H: number, D: number, dims: V3, progress?: Progress) {
 	const [nx, ny, nz] = dims;
 	const out = new Float32Array(nx * ny * nz);
 	for (let z = 0; z < nz; z++) {
 		const slice = out.subarray(z * nx * ny, (z + 1) * nx * ny);
 		for (const s of spread(...Bin(z, nz, D), 2)) {
-			const m = await sampleMatrix(t, s * W * H, W, H, nx, ny, cancelled, 2);
+			const m = await sampleMatrix(t, s * W * H, W, H, nx, ny, part(progress, z / nz, (z + 1) / nz), 2);
 			for (let i = 0; i < m.length; i++) {
 				if (Math.abs(m[i]) > Math.abs(slice[i]))
 					slice[i] = m[i];
@@ -263,7 +261,7 @@ function binSize(S: number, n: number) {
 }
 
 
-async function renderTensor(t: gguf.Tensor, cancelled: Cancelled = () => false): Promise<Rendered> {
+async function renderTensor(t: gguf.Tensor, progress?: Progress): Promise<Rendered> {
 	const dims	= dimensions(t);
 	const n		= t.parameterCount();
 
@@ -286,7 +284,7 @@ async function renderTensor(t: gguf.Tensor, cancelled: Cancelled = () => false):
 		const D = Slices(dims);
 		const {block, zBlock, dims: dims2} = volumeShape(W, H, D);
 
-		const values	= await sampleVolume(t, W, H, D, dims2, cancelled);
+		const values	= await sampleVolume(t, W, H, D, dims2, progress);
 		const scale		= robustScale(values);
 		const reduced	= block > 1 || zBlock > 1 ? `, reduced to ${dims2.join(' x ')} voxels of ${block} x ${block} x ${zBlock} elements` : '';
 		return {values, dims: dims2, extent: [W, H, D], scale, info: `${W} x ${H} x ${D}${reduced}; full colour at +-${scale.toPrecision(3)}`};
@@ -297,7 +295,7 @@ async function renderTensor(t: gguf.Tensor, cancelled: Cancelled = () => false):
 	const width		= Math.ceil(W / block), height = Math.ceil(H / block);
 	const values	= block === 1 && width === W && height === H && n === W * H
 		? await t.read()
-		: await sampleMatrix(t, 0, W, H, width, height, cancelled);
+		: await sampleMatrix(t, 0, W, H, width, height, progress);
 	const scale = robustScale(values);
 	const how	= block > 1 ? `; each pixel is the largest of ${block} x ${block} elements` : '';
 	return {values, dims: [width, height, 1], extent: [W, H, 1], scale, info: `${W} x ${H}${how}; full colour at +-${scale.toPrecision(3)}`};
@@ -440,7 +438,8 @@ const shaderFiles: Record<Exclude<TensorShader, 'dequant'>, {vert: string, frag:
 };
 
 class GgufViewer extends webview.Panel<TensorOut, TensorIn> {
-	private token = 0;	// identifies the latest request, so an older one still reading can stop
+	private token = 0;	// identifies the latest request
+	private reading?: AbortController;	// aborted when a newer request comes, so an older one still reading stops
 	private gpuReduce = false;	// the viewer told us it can reduce a matrix itself (it has EXT_color_buffer_float)
 	private maxTile = MAX_IMAGE;	// and the largest staging texture it can make
 	private maxTexture = MAX_IMAGE;	// and the largest 2D texture (which holds a band's raw blocks)
@@ -558,6 +557,8 @@ class GgufViewer extends webview.Panel<TensorOut, TensorIn> {
 	// slices the viewer cannot hold) is reduced here and sent whole.
 	async show(tensor: GgufTensor) {
 		const token = ++this.token;
+		this.reading?.abort();
+		const reading = this.reading = new AbortController();
 		this.webviewPanel.title = `${path.basename(this.document.uri.fsPath)} · ${tensor.name}`;
 
 		this.postMessage({command: 'tensorSelected', index: this.document.gguf.tensors.indexOf(tensor)});
@@ -584,10 +585,7 @@ class GgufViewer extends webview.Panel<TensorOut, TensorIn> {
 
 		this.streaming = undefined;
 		try {
-			const rendered = await vscode.window.withProgress(
-				{location: vscode.ProgressLocation.Window, title: `Reading ${tensor.name}`},
-				() => renderTensor(tensor, () => token !== this.token)
-			);
+			const rendered = await withProgress(`Reading ${tensor.name}`, progress => renderTensor(tensor, progress), vscode.ProgressLocation.Window, reading.signal);
 			if (token !== this.token)
 				return;
 

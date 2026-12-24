@@ -9,10 +9,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import * as bin from '@isopodlabs/binary';
-import { load, loadAsync, Font, FontGroup, bezier2Curve, mapCurve, parseCurve, curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3 } from '@isopodlabs/binary_fonts';
+import { load, loadAsync, Font, FontGroup, TTF_OTF } from '@isopodlabs/binary_fonts';
+import { bezier2Curve, mapCurve, parseCurve, curveVertex, ON_BEGIN, ON_CURVE, OFF_BEZ3 } from '@isopodlabs/planar';
 import { float2 } from '@isopodlabs/maths/vector';
 import { type SyncFiles, type AsyncFiles, asyncFileReader } from './filereader';
-import type { GlyphRun } from '../webview/bitmap/bitmap';
+import { request } from './request';
+import type { GlyphRun, NewFont } from '../webview/bitmap/bitmap';
 
 //-----------------------------------------------------------------------------
 // finding a font by name
@@ -97,19 +99,26 @@ export function localFonts(): Promise<FontEntry[]> {
 /** The fonts as a text layer names them: a family and style, and the PostScript name a PSD finds the font by. */
 export interface InstalledFont { family: string, style: string, postscript: string, source: string }
 
-export async function installedFonts(): Promise<InstalledFont[]> {
-	return (await allFonts()).flatMap(e => e.postscript ? [{family: e.family, style: e.subfamily, postscript: e.postscript, source: e.source.name}] : []);
+/** The fonts there are to choose from; `local` for just those with files here, which are known without the network. */
+export async function installedFonts(local = false): Promise<InstalledFont[]> {
+	return (await (local ? localFonts() : allFonts())).flatMap(e => e.postscript ? [{family: e.family, style: e.subfamily, postscript: e.postscript, source: e.source.name}] : []);
 }
 
 // whether a style is a slanted one, or a bold one
 const slanted	= (style: string) => /italic|oblique/i.test(style);
 const weighty	= (style: string) => /bold|black|heavy/i.test(style) && !/semi|demi/i.test(style);
 
+// the fonts there are, for finding families in: a family that is here is not to wait for the network's to be listed
+async function fontsWith(families: string[]) {
+	const local = await localFonts();
+	return families.every(family => local.some(f => f.family.toLowerCase() === family.toLowerCase())) ? local : allFonts();
+}
+
 /** What makes families usable by a page's own text: nothing for a family the page draws by name (as the machine's). */
 export async function fontStylesheets(families: string[]): Promise<(FontSheet | undefined)[]> {
-	const entries = await allFonts();
+	const all = await fontsWith(families);
 	return Promise.all(families.map(family => {
-		const mine = entries.filter(f => f.family.toLowerCase() === family.toLowerCase()), source = mine[0]?.source;
+		const mine = all.filter(f => f.family.toLowerCase() === family.toLowerCase()), source = mine[0]?.source;
 		return !source || source.byName ? undefined
 			: source.stylesheet ? source.stylesheet(family)
 			: {hrefs: [], faces: [...new Map(mine.map(e => [`${weighty(e.subfamily)}${slanted(e.subfamily)}`, {weight: weighty(e.subfamily) ? 700 : 400, italic: slanted(e.subfamily)}])).values()]};
@@ -118,7 +127,7 @@ export async function fontStylesheets(families: string[]): Promise<(FontSheet | 
 
 /** The font of a family in a face as data, with at least the characters of `text`, for a page to draw with; none for a font it draws by name. */
 export async function fontData(family: string, bold: boolean, italic: boolean, text: string) {
-	const entry = chooseFont(await allFonts(), {font: '', family, bold, italic});
+	const entry = chooseFont(await fontsWith([family]), {font: '', family, bold, italic});
 	const bytes = entry && !entry.source.byName ? await entry.read?.(text) : undefined;
 	return bytes && bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
 }
@@ -157,7 +166,7 @@ export function findFont(family: string, style: string | undefined, files: SyncF
 	let candidates: FontEntry[] = entries.filter(e => e.family.toLowerCase() === family.toLowerCase());
 	const inexact = !candidates.length;
 
-	if (!candidates.length)
+	if (!candidates.length && family)
 		candidates	= entries.filter(e => e.family.toLowerCase().includes(family.toLowerCase()));
 
 	if (!candidates.length) {
@@ -169,7 +178,7 @@ export function findFont(family: string, style: string | undefined, files: SyncF
 		if (!candidates.length)
 			candidates = entries.filter(e => e.family === entries[0].family);
 	}
-	if (inexact)
+	if (inexact && family)
 		warn(`text(): font "${family}" not found, using "${candidates[0].family}"`);
 
 	const entry = (style ? candidates.find(e => e.subfamily.toLowerCase() === style.toLowerCase()) : undefined)
@@ -351,7 +360,8 @@ async function entriesOf(filePath: string, source: FontSource): Promise<FontEntr
 	const read	= source.byName ? undefined : bytes;
 	const entry	= (font: {family(): string | undefined, subfamily(): string, postscriptName(): string | undefined}, ttcIndex?: number): FontEntry[] => {
 		const family = font.family();
-		return family ? [{family, subfamily: font.subfamily(), postscript: font.postscriptName(), filePath, ttcIndex, source, read}] : [];
+		// (a name with a dot is one of macOS's own fonts, which no program is to list and no page can draw by name)
+		return family && !family.startsWith('.') ? [{family, subfamily: font.subfamily(), postscript: font.postscriptName(), filePath, ttcIndex, source, read}] : [];
 	};
 	try {
 		// (a WOFF is compressed, so is read whole; any other only as far as its names)
@@ -451,24 +461,37 @@ export function setFontStore(s: FontStore) {
 const storeKey = (key: string) => key.replace(/[^\w.@-]+/g, '_');
 
 const getJSON = async (url: string) => {
-	const r = await fetch(url, {signal: AbortSignal.timeout(10000)});
+	const r = await request(url, {signal: AbortSignal.timeout(10000)});
 	if (!r.ok)
 		throw new Error(`${url}: ${r.status}`);
 	return r.json() as Promise<any>;
 };
 
-/** A list from the network, kept for a week where there is somewhere to keep it; empty if it cannot be had (as offline), and asked again next time. */
+/** What a promise gives, or an error if it gives nothing in time (whatever it is waiting for, which a fetch's own signal may not end). */
+const within = <T>(ms: number, promise: Promise<T>) => {
+	let timer: ReturnType<typeof setTimeout>;
+	return Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('timed out')), ms); })]).finally(() => clearTimeout(timer));
+};
+
+/** A list from the network, kept for a week where there is somewhere to keep it. If it cannot be had (as offline) it is the one kept, however
+ *  old, or empty with none, and is asked for again next time. */
 function weekly<T>(key: string, fetchList: () => Promise<T[]>): () => Promise<T[]> {
 	const local = (): {getItem(k: string): string | null, setItem(k: string, v: string): void} | undefined => store ? undefined : (globalThis as any).localStorage;
 	let list: Promise<T[]> | undefined;
 	return () => list ??= (async () => {
+		let old: T[] = [];
 		try {
 			const text = store ? await store.get(storeKey(`${key}.json`)).then(b => b && new TextDecoder().decode(b)) : local()?.getItem(key);
 			const kept = JSON.parse(text ?? 'null');
 			if (kept && Date.now() - kept.when < WEEK)
 				return kept.list as T[];
+			old = kept?.list ?? [];
 		} catch {}
-		const fetched = await fetchList();
+		const fetched = await within(12000, fetchList()).catch(() => undefined);
+		if (!fetched) {
+			list = undefined;
+			return old;
+		}
 		try {
 			const text = JSON.stringify({when: Date.now(), list: fetched});
 			if (store)
@@ -507,7 +530,7 @@ function fetched(key: string, get: () => Promise<Uint8Array | undefined>, keep =
 }
 
 const fetchBytes = async (url: string) => {
-	const r = await fetch(url);
+	const r = await request(url);
 	return r.ok ? new Uint8Array(await r.arrayBuffer()) : undefined;
 };
 
@@ -563,9 +586,9 @@ function makeGoogleFonts() {
 			const text = encodeURIComponent([...new Set(chars)].sort().join(''));
 			// (not stored: each is for its own few characters)
 			return fetched(`google/${g.id}|${bold}|${italic}|${text}`, async () => {
-				let css = await fetch(`https://fonts.googleapis.com/css2?${query(g, [[italic, bold ? 700 : 400]])}&text=${text}`);
+				let css = await request(`https://fonts.googleapis.com/css2?${query(g, [[italic, bold ? 700 : 400]])}&text=${text}`);
 				if (!css.ok)
-					css = await fetch(`https://fonts.googleapis.com/css2?family=${encodeURIComponent(g.family)}&text=${text}`);
+					css = await request(`https://fonts.googleapis.com/css2?family=${encodeURIComponent(g.family)}&text=${text}`);
 				const url = css.ok ? (await css.text()).match(/url\(([^)]+)\)/)?.[1] : undefined;
 				return url ? fetchBytes(url) : undefined;
 			}, false);
@@ -598,11 +621,57 @@ function makeFontshareFonts() {
 		(g, bold, italic) => {
 			const face = spec(g, [[italic, bold ? 700 : 400]]);
 			return fetched(`fontshare/${face}`, async () => {
-				const css	= await fetch(`https://api.fontshare.com/v2/css?f[]=${face}`);
+				const css	= await request(`https://api.fontshare.com/v2/css?f[]=${face}`);
 				const url	= css.ok ? (await css.text()).match(/url\('?([^')]+\.woff2)'?\)/)?.[1] : undefined;
 				return url ? fetchBytes(url.startsWith('//') ? `https:${url}` : url) : undefined;
 			});
 		});
 }
 
-sources.push(platform ? makeFileFonts('system', true, () => fontFilesIn(systemFontDirs(platform))) : makePageFonts(), makeGoogleFonts(), makeFontsourceFonts(), makeFontshareFonts());
+//-----------------------------------------------------------------------------
+// fonts made here
+//-----------------------------------------------------------------------------
+
+// The fonts made from a text layer's letters are kept in the store as files, with a list of them (a page, which has no store, has them for the session)
+const MADE = 'made-fonts.json';
+interface Made extends Pick<FontEntry, 'family' | 'subfamily' | 'postscript'> { file: string }
+const madeFiles = new Map<string, Uint8Array>();
+let madeHere: Made[] = [];
+
+const madeList = async () => {
+	try {
+		return store ? JSON.parse(new TextDecoder().decode(await store.get(MADE))) as Made[] : madeHere;
+	} catch {
+		return [];
+	}
+};
+
+const madeFonts: FontSource = {
+	name:	'Made',
+	byName:	false,
+	local:	true,
+	list:	async () => (await madeList()).map(({file, ...names}) => ({...names, source: madeFonts, read: async () => madeFiles.get(file) ?? await store?.get(file)})),
+};
+
+/** Makes a font of glyphs given as outlines, and keeps it, in a family of its own named after `family`. */
+export async function makeFont({family: like, bold, italic, upm, glyphs}: NewFont): Promise<InstalledFont> {
+	const have	= new Set((await localFonts()).map(f => f.family.toLowerCase())), base = `${like.replace(/ Made( \d+)?$/, '')} Made`;
+	let family	= base;
+	for (let n = 2; have.has(family.toLowerCase()); n++)
+		family = `${base} ${n}`;
+	const style	= `${bold ? 'Bold' : ''}${bold && italic ? ' ' : ''}${italic ? 'Italic' : ''}` || 'Regular';
+	const font	= Font.create({family, style, upm});
+	for (const {code, curve, advance} of glyphs)
+		font.mapCharacter(code, font.addGlyph(curve.map(v => curveVertex(v.x, v.y, v.flags)), advance));
+
+	const bytes	= TTF_OTF.write(font), file = storeKey(`made/${family}-${style}.ttf`);
+	const made	= {family, subfamily: style, postscript: font.postscriptName()!, file};
+	madeFiles.set(file, bytes);
+	madeHere = [...await madeList(), made];
+	await store?.set(file, bytes);
+	await store?.set(MADE, new TextEncoder().encode(JSON.stringify(madeHere)));
+	everything = here = undefined;
+	return {family, style, postscript: made.postscript, source: madeFonts.name};
+}
+
+sources.push(madeFonts, platform ? makeFileFonts('system', true, () => fontFilesIn(systemFontDirs(platform))) : makePageFonts(), makeGoogleFonts(), makeFontsourceFonts(), makeFontshareFonts());

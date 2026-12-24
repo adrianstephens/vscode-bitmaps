@@ -1,65 +1,26 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
 precision highp sampler3D;
+
+#include "colour.glsl"
+
 uniform sampler3D	u_texture;
-uniform bool		u_grey;		// the texture is of values (in red), seen through u_window (black at its x, white at its y), as opaque as bright
-uniform vec2		u_window;
-uniform bool		u_linear;	// the colour is linear light (HDR, which may go beyond 1): shown sRGB, after these
-uniform float		u_exposure;	// stops brighter it is shown
-uniform int			u_tone;		// how colour beyond white comes in: 0 clipped, 1 Reinhard (by luminance), 2 ACES (Narkowicz's fit)
+
 uniform vec3		u_size;		// x=width, y=height, z=slices
 uniform int			u_columns;	// the slices are laid out this many across
 uniform float		u_gap;		// with this much space between them (in texels)
-uniform int			u_layer;	// the one drawn on, which is outlined
 uniform vec2		u_viewport;
 uniform float		u_scale;
 uniform vec2		u_offset;
+uniform int			u_layer;	// the one drawn on, which is outlined
+
 out vec4			fragColor;
-
-vec4 background(vec2 frag) {
-	ivec2 grid	= ivec2(floor(frag / 64.0));
-	int checker = (grid.x + grid.y) & 1;
-	return checker == 0
-		? vec4(0.24, 0.24, 0.24, 1.0)
-		: vec4(0.12, 0.12, 0.12, 1.0);
-}
-
-vec4 blend(vec4 a, vec4 b) {
-	return a * (1.0 - b.a) + b;
-}
-
-float oblate(vec2 uv, float p) {
-	vec2 dist = pow(fract(uv) - 0.5, vec2(p));
-	return pow(dist.x + dist.y, 1.0 / p);
-}
-
-float disc(float dist, float radius, float edge) {
-	return smoothstep(radius + edge, radius - edge, dist);
-}
-// behind a slice: tinted, so its extent shows where it is transparent
-vec4 tint(vec4 back) {
-	return vec4(mix(back.rgb, vec3(0.32, 0.42, 0.58), 0.35), 1.0);
-}
-
-// (as bitmap.frag shows linear light)
-vec3 srgb(vec3 c) {
-	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-}
-vec3 shown(vec3 c) {
-	if (!u_linear)
-		return c;
-	c = max(c * exp2(u_exposure), 0.0);
-	if (u_tone == 1)
-		c /= 1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722));
-	else if (u_tone == 2)
-		c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
-	return srgb(clamp(c, 0.0, 1.0));
-}
 
 vec4 sampleTex(vec2 uv, int layer) {
 	vec3 pixelUV = vec3((floor(uv) + 0.5) / u_size.xy, (float(layer) + 0.5) / u_size.z);
 	vec4 c = texture(u_texture, pixelUV);
-	c = u_grey ? vec4(clamp((c.r - u_window.x) / (u_window.y - u_window.x), 0.0, 1.0)) : vec4(shown(c.rgb), c.a);
+	c = picture(c);
 	return vec4(c.rgb * c.a, c.a);	// the texture is straight alpha, blend() wants it premultiplied
 }
 

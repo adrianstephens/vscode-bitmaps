@@ -296,22 +296,24 @@ const BUILTIN = {
 	// before: a componentwise builtin that is not componentwise turns into NaN, which reads as a broken shader
 	fract: (a) => Array.isArray(a) ? a.map(x => x - Math.floor(x)) : a - Math.floor(a),
 	sign: (a) => Array.isArray(a) ? a.map(Math.sign) : Math.sign(a),
-	// the two the template provides, written here as the template writes them
+	// the ones sdflib.glsl provides that the generated code calls, written here as sdflib writes them
 	sdNgon: (p, r, n) => {
 		const sector = 3.14159265358979 / n;
 		const angle = Math.atan2(p[0], p[1]) - (1.5707963267948966 - sector);
 		const fold = angle - 2 * sector * Math.floor(angle / (2 * sector) + 0.5);
 		return Math.hypot(...p) * Math.cos(fold) - r * Math.cos(sector);
 	},
-	sdTri2: (q, a, b, c) => {
-		const e0 = V.sub(b, a), e1 = V.sub(c, b), e2 = V.sub(a, c);
-		const w0 = V.sub(q, a), w1 = V.sub(q, b), w2 = V.sub(q, c);
-		const s0 = e0[0] * w0[1] - e0[1] * w0[0], s1 = e1[0] * w1[1] - e1[1] * w1[0], s2 = e2[0] * w2[1] - e2[1] * w2[0];
-		const t = (w, e) => Math.min(1, Math.max(0, (w[0] * e[0] + w[1] * e[1]) / (e[0] * e[0] + e[1] * e[1] || 1)));
-		const d0 = V.sub(w0, V.mul(e0, t(w0, e0))), d1 = V.sub(w1, V.mul(e1, t(w1, e1))), d2 = V.sub(w2, V.mul(e2, t(w2, e2)));
-		const d = Math.sqrt(Math.min(V.dot(d0, d0), V.dot(d1, d1), V.dot(d2, d2)));
-		return (s0 < 0 || s1 < 0 || s2 < 0) ? d : -d;
+	sdBox: (p, size, center) => {
+		const q = p.map((x, i) => Math.abs(x - (center ? 0 : size[i] / 2)) - size[i] / 2);
+		return Math.hypot(...q.map(x => Math.max(x, 0))) + Math.min(Math.max(...q), 0);
 	},
+	sdSquare: (p, size, center) => BUILTIN.sdBox(p, size, center),
+	sdSlab: (z, h, center) => center ? Math.abs(z) - h / 2 : Math.max(-z, z - h),
+	sdCylinder: (p, r, h, center) => Math.max(Math.hypot(p[0], p[1]) - r, BUILTIN.sdSlab(p[2], h, center)),
+	opUnion: (a, b) => a[0] <= b[0] ? a : b,
+	opIntersect: (a, b) => a[0] >= b[0] ? a : b,
+	opSubtract: (a, b) => -b[0] > a[0] ? [-b[0], a[1]] : a,
+	boxDist: (p, lo, hi) => Math.hypot(...p.map((x, i) => Math.max(lo[i] - x, x - hi[i], 0))),
 };
 V.dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
 BUILTIN.normalize = (a) => { const l = Math.hypot(...a) || 1e-20; return a.map(x => x / l); };

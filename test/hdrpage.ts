@@ -3,7 +3,7 @@ import * as items from './menuitems';
 
 // Pictures deeper than bytes in the headless Chrome page (npx tsc -b first, then npx ts-node test/hdrpage.ts). Linear light (HDR, an
 // EXR's) is seen sRGB, through View's Exposure and Tone, which change only how it is seen: the extension is given its values as they
-// are; a volume of it, unfolded, is seen the same way. Colour of 16 bits (not linear) is seen as it is, with no Exposure.
+// are; a volume of it, unfolded, and a cube of it are seen the same way. Colour of 16 bits (not linear) is seen as it is, with no Exposure.
 
 let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
@@ -54,7 +54,7 @@ const LEVELS = [0.5, 1, 4], SW = 32, SH = 16;
 	check(near(reinhard, LEVELS.map(v => srgb(v / (1 + v)))), `Reinhard brings it within white (${reinhard})`);
 
 	await items.choose(page, ['View', 'Tone', 'Clipped at white']);
-	await inPage(`mode.view.exposure = -2; mode.redraw();`);
+	await inPage(`mode.values.exposure = -2; mode.redraw();`);
 	await pause(200);
 	const darker = await seen();
 	check(near(darker, LEVELS.map(v => srgb(Math.min(1, v / 4)))), `two stops darker, twice white is under white (${darker})`);
@@ -71,10 +71,36 @@ const LEVELS = [0.5, 1, 4], SW = 32, SH = 16;
 	await inPage(`mode.pan.reset(); mode.unfold(true);`);
 	await pause(1200);
 	await items.choose(page, ['View', 'Tone', 'Clipped at white']);
-	await inPage(`mode.view.exposure = -2; mode.redraw();`);
+	await inPage(`mode.values.exposure = -2; mode.redraw();`);
 	await pause(200);
 	const volume = await seen();
 	check(near(volume, LEVELS.map(v => srgb(Math.min(1, v / 4)))), `a volume of it is seen the same way (${volume})`);
+
+	// a cube of linear light (each face twice white) goes up as floats, and is seen through Exposure too: three stops darker, a quarter
+	const F = 16;
+	await send({command: 'load', image: {data: Float32Array.from({length: F * F * 6 * 4}, (_, i) => (i & 3) === 3 ? 1 : 2), width: F, height: F * 6, depth: 6, type: 'cube', values: {linear: true}}});
+	await pause(800);
+	await items.choose(page, ['View', 'Tone', 'Clipped at white']);
+	await inPage(`mode.values.exposure = -3; mode.redraw();`);
+	await pause(300);
+	const cube = (await shot()).at(W / 2, H / 2);
+	check(near(cube, [srgb(0.25), srgb(0.25), srgb(0.25)]), `a cube of it is seen the same way (${cube})`);
+
+	// a cube of one channel of values is seen as it is by one of colour (values are grey, as opaque as bright), and a strip of six faces of them is
+	// cut into a cube of values
+	const half = new Uint8Array(F * F * 6).fill(128);
+	await send({command: 'load', image: {data: half, width: F, height: F * 6, channels: 1, depth: 6, type: 'cube'}});
+	await pause(800);
+	const grey = (await shot()).at(W / 2, H / 2);
+	await send({command: 'load', image: {data: new Uint8Array(F * F * 6 * 4).fill(128), width: F, height: F * 6, depth: 6, type: 'cube'}});
+	await pause(800);
+	const colour = (await shot()).at(W / 2, H / 2);
+	check(near(grey, colour), `a cube of one channel is seen as one of colour is (${grey} / ${colour})`);
+	await send({command: 'load', image: {data: new Uint8Array(F * 6 * F).fill(128), width: F * 6, height: F, channels: 1}});
+	await pause(500);
+	await inPage(`return mode.run('toCubemap')`);
+	await pause(800);
+	check(await inPage(`return mode.image.channels === 1 && mode.image.height === mode.image.width * 6`), `and a strip of values is made into one`);
 
 	// colour of 16 bits, as floats that are not linear: seen as it is, with no exposure
 	await send({command: 'load', image: {data: Float32Array.from(data, (v, i) => (i & 3) === 3 ? 1 : v / 4), width: SW * LEVELS.length, height: SH}});

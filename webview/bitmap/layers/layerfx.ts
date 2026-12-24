@@ -5,15 +5,16 @@
 
 import { float2 } from '@isopodlabs/maths/vector';
 import { createElement } from '@isopodlabs/vscode_utils/webview/shared.js';
-import { type Canvas3D, type ShaderProgram, type Offscreen, imageRect } from '../../common/opengl.js';
+import { type Canvas3D, type ShaderProgram, type Offscreen } from '../../common/opengl.js';
+import { createPixels, imageRect, pixelsFrom, updateRect } from '../../common/pixels.js';
 import { Shape, strokeAlpha } from '../raster.js';
-import { gradientStyle, type GradientFill } from './shapeedit.js';
+import { gradientStyle, type GradientFill } from './layershape.js';
 import type { psd } from '@isopodlabs/binary_bitmaps';
 
 import { CascadeItem, valueItem, toggleItem, choiceItem, colourItems, svgFace, valueFace, swatchFace, multiplicativeStep } from '../../common/cascade.js';
 import { type RGB, RGBtoHex, clamp01, lerp } from '../../common/colour.js';
-import { Colour, solidOf, isSolid, validGradient, gradientSpec, gradientDefaults, BLEND_MODE, LOCATIONS, shapeOf, findVectorMask, vectorMask, ownFill, Vec2 } from './shapeedit.js';
-import type { Layer, LayerMask, PixelLayer, BlocksEdit } from './layers.js';
+import { Colour, solidOf, isSolid, validGradient, gradientSpec, gradientDefaults, BLEND_MODE, LOCATIONS, shapeOf, findVectorMask, vectorMask, ownFill, Vec2 } from './layershape.js';
+import type { Layer, LayerMask, PixelLayer, BlocksEdit, Source } from './layers.js';
 import { Value, Items, LayerBlocks, items, list, one, E, SpecOf, Specs, merge, fill, put, mergeList, Bool, BoolOr, Percent, Double, Unit, Text, Obj, Merge, List, Lookup, Union, Default, Optional, readSpec, writeSpec, Post, fromList} from './psdblocks.js';
 
 //=============================================================================
@@ -214,6 +215,14 @@ function layerStyle(blocks: LayerBlocks | undefined): LayerStyle | undefined {
 		stroke:			one(i.FrFX, x => { const s = readSpec(strokeSpec, x); return s.paint ? s : undefined; }),
 	};
 }
+
+/** The layer's bevel as what else follows it (a text's depth) has it, if one is drawn (it and the style on): how wide it is, in pixels, whether it
+ *  is round (smooth) and not straight (chiselled), and whether it goes down, not up. */
+export function bevelOf(blocks: LayerBlocks | undefined) {
+	const style = layerStyle(blocks), bevel = style?.enabled && style.bevel?.enabled && style.bevel.style !== 'stroke' ? style.bevel : undefined;
+	return bevel && {size: bevel.size, round: bevel.technique === 'smooth', down: bevel.direction === 'down'};
+}
+export type BevelShape = NonNullable<ReturnType<typeof bevelOf>>;
 
 function withLayerStyle(blocks: LayerBlocks, style: LayerStyle): LayerBlocks {
 	const block = blocks.lfx2
@@ -493,7 +502,7 @@ function glowSettings(id: string, e: Edit<Glow>, inner: boolean): CascadeItem[] 
 	];
 }
 
-function bevelSettings(id: string, e: Edit<BevelEmboss>): CascadeItem[] {
+function bevelSettings(id: string, e: Edit<BevelEmboss>, more: CascadeItem[] = []): CascadeItem[] {
 	// the highlight and the shadow: each a colour, a blend mode and an opacity
 	const light = (which: 'highlight' | 'shadow', caption: string): CascadeItem => {
 		const part: Edit<BevelEmboss['highlight']> = {get: () => e.get()[which], set: (change, final) => e.set(x => change(x[which]), final)};
@@ -518,6 +527,15 @@ function bevelSettings(id: string, e: Edit<BevelEmboss>): CascadeItem[] {
 			{value: 'emboss' as const, face: valueFace('', 'Embs'), caption: 'Emboss'},
 			{value: 'pillow' as const, face: valueFace('', 'Pilw'), caption: 'Pillow emboss'},
 		]),
+		// (drawn the same, smooth, here; a text's depth is round with it, straight with a chisel)
+		choiceItem({
+			caption: 'Technique',
+			get: () => e.get().technique, set: v => e.set(x => { x.technique = v; }, true)
+		}, [
+			{value: 'smooth' as const, face: valueFace('', 'Smth'), caption: 'Smooth'},
+			{value: 'hard' as const, face: valueFace('', 'ChsH'), caption: 'Chisel hard'},
+			{value: 'soft' as const, face: valueFace('', 'ChsS'), caption: 'Chisel soft'},
+		]),
 		choiceItem({
 			caption: 'Direction',
 			get: () => e.get().direction, set: v => e.set(x => { x.direction = v; }, true)
@@ -531,6 +549,7 @@ function bevelSettings(id: string, e: Edit<BevelEmboss>): CascadeItem[] {
 		numberItem(e, {label: 'alt', caption: 'Altitude (degrees)', min: 0, max: 90, presets: [0, 15, 30, 45, 60, 90], step: step(5)}, x => x.altitude, (x, v) => { x.altitude = v; x.globalLight = false; }),
 		light('highlight', 'Highlight'),
 		light('shadow', 'Shadow'),
+		...more,
 	];
 }
 
@@ -587,8 +606,9 @@ function strokeSettings(id: string, e: Edit<StrokeEffect>): CascadeItem[] {
 //-----------------------------------------------------------------------------
 
 /** The layer's style: the whole of it turned on or off, and each effect, which a click turns on or off (and gives the layer, if it has
- *  none of it), with its settings coming out of it. Satin and pattern overlays are not drawn here, but one that a file has can be turned off. */
-export function styleItem(edit: BlocksEdit): CascadeItem {
+ *  none of it), with its settings coming out of it. Satin and pattern overlays are not drawn here, but one that a file has can be turned off.
+ *  `bevelMore`: what else the layer has its bevel do (a text's depth), among the bevel's settings. */
+export function styleItem(edit: BlocksEdit, bevelMore?: () => CascadeItem[]): CascadeItem {
 	const style = () => layerStyle(edit.get()) ?? emptyStyle();
 	// (a change that leaves the style as it was is not an edit)
 	const write = (change: (s: LayerStyle) => void, final: boolean) => {
@@ -648,7 +668,7 @@ export function styleItem(edit: BlocksEdit): CascadeItem {
 				...several('fx-inner-shadow', 'Inner shadow', 'InSh', s => s.innerShadows, newEffect.innerShadow, (id, e) => shadowSettings(id, e, false)),
 				effect('fx-outer-glow', 'Outer glow', 'OGlo', s => s.outerGlow, s => s.outerGlow = newEffect.outerGlow(), (id, e) => glowSettings(id, e, false)),
 				effect('fx-inner-glow', 'Inner glow', 'IGlo', s => s.innerGlow, s => s.innerGlow = newEffect.innerGlow(), (id, e) => glowSettings(id, e, true)),
-				effect('fx-bevel', 'Bevel & emboss', 'Bevl', s => s.bevel, s => s.bevel = newEffect.bevel(), bevelSettings),
+				effect('fx-bevel', 'Bevel & emboss', 'Bevl', s => s.bevel, s => s.bevel = newEffect.bevel(), (id, e) => bevelSettings(id, e, bevelMore?.())),
 				...several('fx-colour', 'Colour overlay', 'Colr', s => s.colourOverlays, newEffect.colourOverlay, (id, e) => [colourOf(`${id}-colour`, e), ...common(e)]),
 				effect('fx-gradient', 'Gradient overlay', 'Grad', s => s.gradientOverlay, s => s.gradientOverlay = newEffect.gradientOverlay(), (id, e) => [...common(e), ...gradientSettings(id, e)]),
 				effect('fx-stroke', 'Stroke', 'Strk', s => s.stroke, s => s.stroke = newEffect.stroke(), strokeSettings),
@@ -871,23 +891,24 @@ export class EffectRenderer {
 // a shadow's shift: the light is at `angle` degrees, so the shadow falls the other way
 const shift = (s: Shadow) => ({dx: -Math.cos(s.angle * Math.PI / 180) * s.distance, dy: Math.sin(s.angle * Math.PI / 180) * s.distance});
 
-// One of a layer's styles as a layer for the compositor
+// One of a layer's styles, as what the compositor draws
 interface StyleLayer {
-	layer:		PixelLayer;
+	source:		Source;
 	name:		string;
 	blend:		BLEND_MODE;
 	opacity:	number;
 	below:		boolean;	// beneath the layer, not over it
 }
 
-// Styles are kept with the layer until what they were made from changes: `deps` are those (a layer's blocks, pixels and masks; a group's are
-// those of the layers in it that show, which is also the shape its styles follow)
-const made = new WeakMap<Layer, {deps: unknown[], parts: StyleLayer[]}>();
+// Styles are kept with the blocks that say them (so a copy of a layer has its styles) until what they were made from changes: `deps` are
+// those (a layer's blocks, pixels and masks; a group's are those of the layers in it that show, which is also the shape its styles follow)
+const made = new WeakMap<object, {deps: unknown[], parts: StyleLayer[]}>();
 let epoch = 0;		// (a count of the changes to pixels, which a group's styles follow)
 
 /** The layer's styles are to be made again (its pixels were changed). */
 export function forgetEffects(layer: Layer) {
-	made.delete(layer);
+	if (layer.blocks)
+		made.delete(layer.blocks);
 	epoch++;
 }
 
@@ -923,48 +944,32 @@ function groupShape(group: Extract<Layer, {kind: 'group'}>, width: number, heigh
 	box = box.intersect(imageRect({width, height}));
 	if (box.empty())
 		return;
-	const w = box.size().x, h = box.size().y, out = new Float32Array(w * h);
-	for (const {shape, opacity} of parts) {
-		const x0 = Math.max(box.min.x, shape.min.x), x1 = Math.min(box.max.x, shape.max.x), y0 = Math.max(box.min.y, shape.min.y), y1 = Math.min(box.max.y, shape.max.y);
-		for (let y = y0; y < y1; y++)
-			for (let x = x0; x < x1; x++) {
-				const a = shape.at(x, y) / 255 * opacity, o = (y - box.min.y) * w + (x - box.min.x);
-				out[o] = 1 - (1 - out[o]) * (1 - a);
-			}
-	}
-	return new Shape(box, Uint8ClampedArray.from(out, v => Math.round(v * 255)));
+	// (each part's coverage over the box, the box's corner at 0, 0)
+	const {x: bx, y: by} = box.min, {x: w, y: h} = box.size(), out = createPixels(Float32Array, w, h, 1);
+	for (const {shape, opacity} of parts)
+		updateRect(out, new float2.extent(shape.min.sub(box.min), shape.max.sub(box.min)), (v, x, y) => 1 - (1 - v) * (1 - shape.at(x + bx, y + by) / 255 * opacity));
+	return new Shape(box, Uint8ClampedArray.from(out.data, v => Math.round(v * 255)));
 }
 
+// (the layer's visibility, opacity and clipping are not in them: they are the layer's, which whatever draws them reads)
 export function styleLayers(layer: Layer, width: number, height: number, below: boolean): StyleLayer[] {
+	const blocks = layer.blocks;
+	if (!blocks)
+		return [];
 	const size = `${width}x${height}`, deps = dependsOn(layer, size);
-	let entry = made.get(layer);
+	let entry = made.get(blocks);
 	if (!entry || entry.deps.length !== deps.length || entry.deps.some((d, i) => d !== deps[i])) {
 		entry = {deps, parts: buildStyles(layer, width, height)};
-		made.set(layer, entry);
+		made.set(blocks, entry);
 	}
-
-	// (what can change without the layer's blocks or pixels doing so)
-	return entry.parts.filter(p => p.below === below).map(p => {
-		const effect	= p.layer;
-		effect.name		= `${layer.name} (${p.name})`;
-		effect.visible	= layer.visible;
-		effect.opacity	= layer.opacity * p.opacity;
-		effect.blend	= p.blend;
-		effect.clipped	= layer.clipped;
-		return p;
-	});
+	return entry.parts.filter(p => p.below === below);
 }
 
-/** A layer's styles as layers made of pixels (the gradient overlay and the stroke), the ones the compositor is given after it. The rest
- *  (shadows, glows and colour overlays) are made on the GPU, and are in withEffects only. */
-export function effectLayers(layer: PixelLayer, width: number, height: number): PixelLayer[] {
-	return styleLayers(layer, width, height, false).map(p => p.layer).filter(l => !l.effect);
-}
 
-// a layer whose pixels the compositor makes from the effect when it first wants them
-function effectLayer(spec: EffectSpec, width: number, height: number): PixelLayer | undefined {
-	const region = effectRegion(spec, width, height);
-	return region && {kind: 'image', name: '', left: region.min.x, top: region.min.y, opacity: 1, visible: true, blend: 'norm', image: {data: new Uint8ClampedArray(0), width: region.max.x - region.min.x, height: region.max.y - region.min.y}, effect: spec};
+// what the GPU makes of the effect, over the part of the canvas it covers
+function effectSource(spec: EffectSpec, width: number, height: number): Source | undefined {
+	const rect = effectRegion(spec, width, height);
+	return rect && {kind: 'effect', spec, rect};
 }
 
 // What the layer's masks leave of the shape the styles follow: Photoshop puts them on the layer as it shows, its masks applied, and
@@ -988,19 +993,16 @@ function keptBy(shape: Shape, mask: LayerMask): Shape | undefined {
 	if (x1 <= x0 || y1 <= y0)
 		return;
 
-	const width = x1 - x0, height = y1 - y0, alpha = new Uint8ClampedArray(width * height);
-	for (let y = 0; y < height; y++) {
-		for (let x = 0; x < width; x++) {
-			const mx = x + x0 - left, my = y + y0 - top, inside = mx >= 0 && my >= 0 && mx < mw && my < mh;
-			const m = inside ? dense(mask.inverted ? 255 - data[my * mw + mx] : data[my * mw + mx]) : outside;
-			alpha[y * width + x] = shape.mask![(y + y0 - sy) * sw + x + x0 - sx] * m / 255;
-		}
-	}
-	return new Shape(float2.extent.fromSize(float2(x0, y0), float2(width, height)), alpha);
+	const width = x1 - x0, height = y1 - y0;
+	return new Shape(float2.extent.fromSize(float2(x0, y0), float2(width, height)), pixelsFrom(Uint8ClampedArray, width, height, (x, y) => {
+		const mx = x + x0 - left, my = y + y0 - top, inside = mx >= 0 && my >= 0 && mx < mw && my < mh;
+		const m = inside ? dense(mask.inverted ? 255 - data[my * mw + mx] : data[my * mw + mx]) : outside;
+		return shape.mask![(y + y0 - sy) * sw + x + x0 - sx] * m / 255;
+	}).data);
 }
 
 // something painted (a colour, or a gradient laid out on the shape's box) over a rectangle of the canvas, kept to where `alpha` is
-function painted(left: number, top: number, width: number, height: number, alpha: ArrayLike<number>, paint: (ctx: CanvasRenderingContext2D) => void): PixelLayer {
+function painted(left: number, top: number, width: number, height: number, alpha: ArrayLike<number>, paint: (ctx: CanvasRenderingContext2D) => void): Source {
 	const ctx = createElement('canvas', {width, height}).getContext('2d', {willReadFrequently: true})!;
 	ctx.save();
 	ctx.translate(-left, -top);
@@ -1009,7 +1011,7 @@ function painted(left: number, top: number, width: number, height: number, alpha
 	const keep = ctx.getImageData(0, 0, width, height);
 	for (let i = 0; i < alpha.length; i++)
 		keep.data[i * 4 + 3] = Math.round(keep.data[i * 4 + 3] * alpha[i] / 255);
-	return {kind: 'image', name: '', left, top, opacity: 1, visible: true, blend: 'norm', image: {data: keep.data, width, height}};
+	return {kind: 'pixels', left, top, image: {data: keep.data, width, height}};
 }
 
 
@@ -1037,11 +1039,11 @@ function buildStyles(layer: Layer, width: number, height: number): StyleLayer[] 
 		return [];
 
 	const out: StyleLayer[] = [];
-	const add		= (image: PixelLayer | undefined, name: string, e: {blend: BLEND_MODE, opacity: number}, below = false) => image && out.push({layer: image, name, blend: e.blend, opacity: e.opacity, below});
-	const shadow	= (s: Shadow, inside: boolean) => effectLayer({
+	const add		= (source: Source | undefined, name: string, e: {blend: BLEND_MODE, opacity: number}, below = false) => source && out.push({source, name, blend: e.blend, opacity: e.opacity, below});
+	const shadow	= (s: Shadow, inside: boolean) => effectSource({
 		kind: 'shadow', inside, shape, colour: s.colour, ...shift(s), size: s.size, spread: s.size * Math.min(1, s.choke), contour: s.contour, knockout: !inside && s.knockout !== false,
 	}, width, height);
-	const glow		= (g: Glow, inside: boolean) => effectLayer({
+	const glow		= (g: Glow, inside: boolean) => effectSource({
 		kind: 'glow', inside, shape, colour: g.colour, dx: 0, dy: 0, size: g.size, spread: g.size * Math.min(1, g.choke), contour: g.contour,
 		precise: g.technique === 'precise', range: g.technique === 'softer' ? g.range : undefined, centre: inside && g.source === 'center',
 	}, width, height);
@@ -1055,7 +1057,7 @@ function buildStyles(layer: Layer, width: number, height: number): StyleLayer[] 
 
 	// over it, from the colour overlays at the bottom up to the stroke
 	for (const o of overlays)
-		add(effectLayer({kind: 'fill', inside: true, shape, colour: o.colour, dx: 0, dy: 0, size: 0, spread: 0}, width, height), 'colour overlay', o);
+		add(effectSource({kind: 'fill', inside: true, shape, colour: o.colour, dx: 0, dy: 0, size: 0, spread: 0}, width, height), 'colour overlay', o);
 
 	if (overlay) {
 		const g = overlay;
@@ -1075,7 +1077,7 @@ function buildStyles(layer: Layer, width: number, height: number): StyleLayer[] 
 	if (bevel) {
 		const mask = {inner: 'inside', outer: 'outside', emboss: 'all', pillow: 'both', stroke: 'all'}[bevel.style] as 'inside' | 'outside' | 'all' | 'both';
 		for (const [highlight, light, name] of [[false, bevel.shadow, 'bevel shadow'], [true, bevel.highlight, 'bevel highlight']] as const) {
-			add(effectLayer({
+			add(effectSource({
 				kind: 'bevel', inside: mask === 'inside', shape, colour: light.colour, dx: 0, dy: 0, size: bevel.size, spread: 0,
 				bevel: {depth: bevel.depth * BEVEL_HEIGHT * bevel.size, altitude: bevel.altitude, angle: bevel.angle, direction: bevel.direction === 'down' ? -1 : 1, highlight, mask},
 			}, width, height), name, {blend: light.blend as BLEND_MODE, opacity: light.opacity});
@@ -1097,26 +1099,18 @@ function buildStyles(layer: Layer, width: number, height: number): StyleLayer[] 
 	return out;
 }
 
-/** What a fill layer shows, as a layer of pixels for the compositor: its colour or gradient, all over the canvas or through its shape.
- *  Undefined if it is not a fill layer (a shape layer has its fill in 'vscg', and is its pixels). */
-export function fillLayer(layer: PixelLayer, width: number, height: number): PixelLayer | undefined {
+/** What a fill layer with no shape shows, as what the compositor draws: its colour or gradient, all over the canvas. Undefined if it is
+ *  not one (a fill seen through a vector mask is a shape, whose pixels shapePixels paints). */
+export function fillSource(layer: PixelLayer, width: number, height: number): Source | undefined {
 	const blocks = layer.blocks;
-	if (!blocks || blocks.vscg || !(blocks.SoCo || blocks.GdFl))
+	if (!blocks || blocks.vscg || !(blocks.SoCo || blocks.GdFl) || findVectorMask(blocks))
 		return;
-
-	const shape	= findVectorMask(blocks) ? shapeOf(layer, width, height) : new Shape(imageRect({width, height}));
-	if (!shape)
-		return;
-
-	const fill = ownFill(blocks), colour = fill?.type === 'solid' ? fill.colour : undefined, gradient = fill?.type === 'solid' ? undefined : fill;
-	if (colour)
-		return effectLayer({kind: 'fill', inside: true, shape, colour, dx: 0, dy: 0, size: 0, spread: 0}, width, height);
-	if (gradient) {
-		const {x: left, y: top} = shape.min, {x: w, y: h} = shape.size();
-		const alpha = shape.mask ?? new Uint8ClampedArray(w * h).fill(255);
-		return painted(left, top, w, h, alpha, ctx => {
-			ctx.fillStyle = gradientStyle(ctx, gradient, shape, {width, height});
-			ctx.fillRect(left, top, w, h);
+	const shape = new Shape(imageRect({width, height})), fill = ownFill(blocks);
+	if (fill?.type === 'solid')
+		return effectSource({kind: 'fill', inside: true, shape, colour: fill.colour, dx: 0, dy: 0, size: 0, spread: 0}, width, height);
+	if (fill)
+		return painted(0, 0, width, height, new Uint8ClampedArray(width * height).fill(255), ctx => {
+			ctx.fillStyle = gradientStyle(ctx, fill, shape, {width, height});
+			ctx.fillRect(0, 0, width, height);
 		});
-	}
 }

@@ -1,7 +1,7 @@
 import { float3 } from '@isopodlabs/maths/vector';
 import { mesher, checkMesh, volume } from '@isopodlabs/binary_meshes';
 import { parse } from '../src/scad/parser';
-import { evaluate } from '../src/scad/evaluate';
+import { evaluate } from '../src/scad/field';
 
 // A height field with a cliff 30 times steeper than the slope the file states. The field is a bound on distance only if the
 // slope is, so a mesher that trusts it drops the cubes the cliff passes through; it looks at the gradient instead, and gets

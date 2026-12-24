@@ -16,7 +16,7 @@ const { float3 } = require('@isopodlabs/maths/vector');
 // worst, so a bad case looked like agreement, and !Number.isFinite(NaN) tripped the *other* branch instantly.
 const evalSdf = (sdf, p) => evalSdf3(sdf, float3(p[0], p[1], p[2]));
 
-const PATH = '/Volumes/DevSSD/dev/packages/rhombic_dodecahedron_system.scad';
+const PATH = require('path').join(__dirname, 'scadfiles/rhombic_dodecahedron_system.scad');
 const CASES = [
 	['rotated box', 'rotate([30,0,0]) cube([1,2,3]);'],
 	['rotated, scaled box', 'rotate([30,0,0]) scale([2,1,0.5]) cube([1,2,3]);'],

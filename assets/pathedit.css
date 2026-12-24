@@ -1,24 +1,24 @@
 /* the point editor (pathedit.ts): the grid, its rulers and the guides, the outline and its points, the transform box, and the cursors of the
    shapes it draws. Shared by the pages that hold one: the font inspector, the SVG editor and the bitmap editor's shape layers. */
-.insp-minor { stroke: var(--vscode-editorLineNumber-foreground); stroke-opacity: 0.12; fill: none; }
-.insp-major { stroke: var(--vscode-editorLineNumber-foreground); stroke-opacity: 0.3; fill: none; }
-/* the rulers along the top and left (the grid's numbers), and the guides dragged out of them */
-.insp-ruler { fill: var(--vscode-editorWidget-background, var(--vscode-editor-background)); fill-opacity: 0.95; stroke: var(--vscode-editorWidget-border, var(--vscode-editorLineNumber-foreground)); stroke-width: 0.5; }
-.insp-ruler-ticks { fill: none; stroke: var(--vscode-editorLineNumber-foreground); stroke-opacity: 0.6; stroke-width: 1; }
-.insp-ruler-labels text { font-size: 9px; fill: var(--vscode-editorLineNumber-foreground); pointer-events: none; }
-.insp-guide { fill: none; stroke: rgb(0, 190, 255); stroke-width: 1; pointer-events: none; }
-.insp-guide.dashed { stroke-dasharray: 4 4; }
-.insp-guide-mark { fill: rgb(0, 190, 255); pointer-events: none; }
-/* a font's stem hints and alignment zones: bands across the view, a ghost stem's other edge faint */
-.insp-stem, .insp-zone { fill: none; stroke-width: 1; pointer-events: none; }
-.insp-stem { stroke: var(--vscode-charts-orange); }
-.insp-zone { stroke: var(--vscode-charts-purple); }
-.insp-stem.faint, .insp-zone.faint { stroke-dasharray: 2 3; stroke-opacity: 0.6; }
-.insp-stem.dashed, .insp-zone.dashed { stroke-dasharray: 4 4; }
-.insp-stem-band { fill: var(--vscode-charts-orange); fill-opacity: 0.1; pointer-events: none; }
-.insp-zone-band { fill: var(--vscode-charts-purple); fill-opacity: 0.1; pointer-events: none; }
-.insp-stem-mark { fill: var(--vscode-charts-orange); pointer-events: none; }
-.insp-zone-mark { fill: var(--vscode-charts-purple); pointer-events: none; }
+/* the grid, the rulers along the top and left (the grid's numbers), and the guides dragged out of them: drawn by common/guides.ts on a
+   canvas over the view, which takes these as custom properties (a page can give its own, as bitmap.css does) */
+.insp-guides {
+  position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none;
+  --line-number: var(--vscode-editorLineNumber-foreground, #858585);
+  --orange: var(--vscode-charts-orange, #d18616);
+  --purple: var(--vscode-charts-purple, #b180d7);
+  --insp-minor: color-mix(in srgb, var(--line-number) 12%, transparent);
+  --insp-major: color-mix(in srgb, var(--line-number) 30%, transparent);
+  --insp-ruler: color-mix(in srgb, var(--vscode-editorWidget-background, var(--vscode-editor-background, #252526)) 95%, transparent);
+  --insp-ruler-edge: var(--vscode-editorWidget-border, var(--line-number));
+  --insp-ticks: color-mix(in srgb, var(--line-number) 60%, transparent);
+  --insp-text: var(--line-number);
+  --insp-guide: rgb(0, 190, 255);
+  --insp-stem: var(--orange);
+  --insp-zone: var(--purple);
+  --insp-stem-band: color-mix(in srgb, var(--orange) 10%, transparent);
+  --insp-zone-band: color-mix(in srgb, var(--purple) 10%, transparent);
+}
 .insp-base { stroke: var(--vscode-charts-blue); }
 .insp-metric-line { stroke: var(--vscode-charts-purple); stroke-dasharray: 4 3; stroke-opacity: 0.8; }
 .insp-metric { font-size: 10px; fill: var(--vscode-charts-purple); }

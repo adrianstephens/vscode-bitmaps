@@ -3,7 +3,7 @@
 // extension reads a shape into the points the editor takes.
 import { vscode, RPC, handleResult, Splitter } from '@isopodlabs/vscode_utils/webview/shared.js';
 import { createSession } from './common/svgsession.js';
-import type { curveVertex } from '@isopodlabs/binary_fonts/curves';
+import type { curveVertex } from '@isopodlabs/planar';
 import { ViewOptions, DEFAULT_OPTIONS, simplifyPoints, fitStroke } from './common/pathedit.js';
 import { Guides } from './common/guides.js';
 

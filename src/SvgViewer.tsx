@@ -6,10 +6,10 @@ import * as webview from '@isopodlabs/vscode_utils/webview';
 import * as path from 'path';
 import type { MessageIn, MessageOut } from '../webview/svgEditor';
 
-import { setActiveViewer } from './extension';
-import { webviewPage, parseSize } from './BitmapViewer';
+import { setActiveViewer, webviewPage, parseSize, openWith } from './extension';
 import { StatusLine } from './FontViewer';
-import { parseSVGshape, makeCurve, bezier3Curve } from '@isopodlabs/binary_fonts';
+import { parseSVGshape } from '@isopodlabs/binary_fonts';
+import { makeCurve, bezier3Curve } from '@isopodlabs/planar';
 import { embedded, parseDataUri, dataUri, type EmbeddedImage } from './embedded';
 import * as xml from '@isopodlabs/xml';
 
@@ -195,7 +195,7 @@ class SvgViewer extends webview.Panel<MessageOut, MessageIn> {
 		this.images.get(id)?.image.dispose();
 		const image = embedded.add(`${id}${picture.extension}`, picture.data, data => this.postMessage({command: 'setImage', id, href: dataUri(picture.mime, data)}));
 		this.images.set(id, {image, mime: picture.mime});
-		await vscode.commands.executeCommand('vscode.openWith', image.uri, 'bitmap.viewer');
+		await openWith(image.uri, 'bitmap.viewer');
 	}
 
 	private send() {
@@ -242,6 +242,9 @@ export class SvgViewerProvider implements vscode.CustomEditorProvider<SvgDocumen
 		context.subscriptions.push(
 			vscode.window.registerCustomEditorProvider('svg.viewer', this, {webviewOptions: {retainContextWhenHidden: true}}),
 			{dispose: () => this.statusLine.dispose()},
+			vscode.commands.registerCommand('svg.new', newSvg),
+			// an SVG made elsewhere (the bitmap editor's trace, perhaps from another extension), opened unsaved
+			vscode.commands.registerCommand('svg.openText', (name: string, text: string) => openSvg(name, text)),
 		);
 	}
 

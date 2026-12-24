@@ -45,7 +45,7 @@
 		{
 			"label": "Open Extension Dev Window",
 			"type": "shell",
-			"command": "NODE_PRESERVE_SYMLINKS=1 code --extensionDevelopmentPath=${workspaceFolder} --inspect-brk-extensions=9230 /Volumes/DevSSD/dev/packages/binary",
+			"command": "code --extensionDevelopmentPath=${workspaceFolder} --inspect-brk-extensions=9230 /Volumes/DevSSD/dev/packages/binary",
 			"problemMatcher": [],
 			"dependsOn": "npm: watch-link"
 		},
@@ -88,6 +88,59 @@
 			"command": "D=/Volumes/Web/orbiscrude/editors && rsync -rRL --no-perms --delete --exclude=.DS_Store --exclude='*.map' --exclude='*.d.ts' --exclude=serve.log package.json web assets out/webview out/web $D/ && for p in vscode_utils maths binary binary_ml xml binary_bitmaps binary_fonts; do mkdir -p $D/node_modules/@isopodlabs/$p && rsync -rL --no-perms --delete --exclude=.DS_Store --exclude='*.map' --exclude='*.d.ts' --exclude=serve.log --include='esm/***' --include='dist/***' --include='assets/***' --exclude='*' node_modules/@isopodlabs/$p/ $D/node_modules/@isopodlabs/$p/ || exit 1; done",
 			"problemMatcher": [],
 			"dependsOn": "web: start"
+		},
+		{
+			"label": "xrviewer deploy quest",
+			"type": "shell",
+			"command": "/usr/bin/make deploy",
+			"options": {
+				"cwd": "${workspaceFolder}/xrviewer"
+			},
+			"problemMatcher": [],
+		},
+		{
+			"label": "xrviewer run quest",
+			"type": "shell",
+			"command": "/usr/bin/make run",
+			"options": {
+				"cwd": "${workspaceFolder}/xrviewer"
+			},
+			"problemMatcher": [],
+		},
+		{
+			"label": "xrviewer run mac",
+			"type": "shell",
+			"command": "/usr/bin/make runmac",
+			"options": {
+				"cwd": "${workspaceFolder}/xrviewer"
+			},
+			"problemMatcher": [],
+		},
+		{
+			// the app's log and the engine's, and a crash's report (libc and DEBUG, fatal lines only), in a terminal panel: what the headset
+			// still holds of it (earlier runs too, by their times), then new lines as they come
+			"label": "xrviewer log",
+			"type": "shell",
+			"command": "/opt/homebrew/share/android-commandlinetools/platform-tools/adb logcat -s xrviewer isopod libc:F DEBUG:F",
+			"isBackground": true,
+			"problemMatcher": [],
+			"presentation": {"reveal": "always", "panel": "dedicated"}
+		},
+		{
+			// the headset kept awake when taken off (its proximity sensor ignored), so it does not ask for the account again on waking;
+			// until "headset sleeps normally" or a restart (the display stays on: battery, heat)
+			"label": "headset stays awake",
+			"type": "shell",
+			"command": "/opt/homebrew/share/android-commandlinetools/platform-tools/adb shell am broadcast -a com.oculus.vrpowermanager.prox_close",
+			"problemMatcher": [],
+			"presentation": {"reveal": "silent"}
+		},
+		{
+			"label": "headset sleeps normally",
+			"type": "shell",
+			"command": "/opt/homebrew/share/android-commandlinetools/platform-tools/adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable",
+			"problemMatcher": [],
+			"presentation": {"reveal": "silent"}
 		}
 	],
 	"inputs": [

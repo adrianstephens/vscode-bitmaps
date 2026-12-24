@@ -9,7 +9,8 @@ const bitmaps = require('@isopodlabs/binary_bitmaps');
 
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const ROOT = path.join(__dirname, '..');
-const asset = name => fs.readFileSync(path.join(ROOT, 'assets', name), 'utf8');
+// (with each #include "file" replaced by the file's, as the extension's readShader does)
+const asset = name => fs.readFileSync(path.join(ROOT, 'assets', name), 'utf8').replace(/^[ \t]*#extension\s+GL_GOOGLE_include_directive\b.*$/gm, '').replace(/^[ \t]*#include\s+"([^"]+)"/gm, (_, file) => asset(file));
 
 // the bitmap viewer's shaders by name, read from the table BitmapViewer.tsx serves its page from (so no test keeps a list of its own)
 const shaderFiles = () => Object.fromEntries([...fs.readFileSync(path.join(ROOT, 'src', 'BitmapViewer.tsx'), 'utf8')
@@ -46,11 +47,13 @@ function serve(script, width, height, bitmap, modules, programs, bodyStyle = '',
 				res.end(bitmap ? `<!DOCTYPE html><html><head>
 					<script type="importmap">${JSON.stringify({imports: {
 						'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/',
-						'@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js',
+						'@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/polynomial': '/node_modules/@isopodlabs/maths/esm/polynomial.js', '@isopodlabs/maths/real': '/node_modules/@isopodlabs/maths/esm/real.js', '@isopodlabs/planar': '/node_modules/@isopodlabs/planar/esm/index.js',
 						'@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js',
+						'@isopodlabs/utilities/progress': '/node_modules/@isopodlabs/utilities/esm/progress.js',
 					}})}</script>
 					<link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/shared.css">
 					<link rel="stylesheet" href="/assets/bitmap.css">
+					<link rel="stylesheet" href="/assets/pathedit.css">
 					<link rel="stylesheet" href="/assets/cascade.css">
 					<script>
 						// what the page sends the extension, with its buffers as text (page.evaluate and exposeFunction carry only JSON)
@@ -63,8 +66,9 @@ function serve(script, width, height, bitmap, modules, programs, bodyStyle = '',
 					${entry(script, modules, programs)}</body></html>` : `<!DOCTYPE html><html><head>
 					<script type="importmap">${JSON.stringify({imports: {
 						'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/',
-						'@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js',
+						'@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/binary_ml/browser': '/node_modules/@isopodlabs/binary_ml/esm/browser.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/polynomial': '/node_modules/@isopodlabs/maths/esm/polynomial.js', '@isopodlabs/maths/real': '/node_modules/@isopodlabs/maths/esm/real.js', '@isopodlabs/planar': '/node_modules/@isopodlabs/planar/esm/index.js',
 						'@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js',
+						'@isopodlabs/utilities/progress': '/node_modules/@isopodlabs/utilities/esm/progress.js',
 					}})}</script>
 					${styles.map(s => `<link rel="stylesheet" href="${s.startsWith('/') ? s : `/assets/${s}`}">`).join('')}
 					${body ? '' : `<style>html, body, #main { margin: 0; width: ${width}px; height: ${height}px; overflow: hidden } canvas { width: 100%; height: 100%; display: block } .hidden { display: none }</style>`}
@@ -135,7 +139,8 @@ async function openPage({script, width = 400, height = 300, host = () => {}, pro
 	// (buffers the page sent come as {__buffer: base64})
 	const decode = v => v && v.__buffer !== undefined ? Buffer.from(v.__buffer, 'base64') : Array.isArray(v) ? v.map(decode) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, decode(x)])) : v;
 	const reply = m => result => page.evaluate(unpackInPage, pack({resultId: m.requestId, result}));
-	await page.exposeFunction('toHost', m => m.command === 'getShaders' && shaders[m.type] ? reply(m)(shaders[m.type]) : host(decode(m), reply(m)));
+	await page.exposeFunction('toHost', m => m.command === 'getShader' && (bitmap || modules) ? reply(m)({asset: asset(m.name)})
+		: m.command === 'getShaders' && shaders[m.type] ? reply(m)(shaders[m.type]) : host(decode(m), reply(m)));
 	await page.goto(`http://localhost:${server.address().port}/index.html`);
 	if (modules)
 		await page.waitForFunction('window.ready === true');
@@ -187,4 +192,39 @@ async function openPage({script, width = 400, height = 300, host = () => {}, pro
 	};
 }
 
-module.exports = { openPage, asset, pause, serveFile };
+// The view-projection matrix of a camera at `origin` whose right, up and back axes are `basis` (a mat3's 9 numbers, by columns), with
+// fovy the cotangent of half the vertical field of view, and its inverse: u_viewProj and u_unproject as the mesh viewer gives them to
+// its full-screen passes (the floor, a .scad file's field), each 16 numbers by columns
+function cameraUniforms({origin, basis, fovy, aspect, near = 0.05, far = 1e4}) {
+	const [r, u, b] = [basis.slice(0, 3), basis.slice(3, 6), basis.slice(6, 9)];
+	const dot = (a, c) => a[0] * c[0] + a[1] * c[1] + a[2] * c[2];
+	// world to camera, by rows
+	const view = [[...r, -dot(r, origin)], [...u, -dot(u, origin)], [...b, -dot(b, origin)], [0, 0, 0, 1]];
+	const proj = [[fovy / aspect, 0, 0, 0], [0, fovy, 0, 0], [0, 0, (far + near) / (near - far), 2 * far * near / (near - far)], [0, 0, -1, 0]];
+	const m = proj.map(row => [0, 1, 2, 3].map(j => row.reduce((sum, v, k) => sum + v * view[k][j], 0)));
+	const columns = a => [0, 1, 2, 3].flatMap(j => a.map(row => row[j]));
+	return {u_viewProj: columns(m), u_unproject: columns(inverse4(m))};
+}
+// The lights as the mesh viewer gives them (webview/meshEditor.ts lightUniforms; assets/lights.glsl), `strength` times as strong:
+// Backlit turns them down to 0.15 and puts a light box of 1.4 behind the model
+function lightUniforms(strength = 1, lightBox = 0) {
+	return {u_keyLight: [-0.4, 0.6, 0.7, strength], u_fillLight: [0.7, -0.2, 0.5, 0.35 * strength], u_ambient: 0.25 * strength, u_lightBox: lightBox};
+}
+// a 4x4 matrix's inverse, by rows, by Gauss-Jordan elimination
+function inverse4(m) {
+	const a = m.map((row, i) => [...row, ...[0, 1, 2, 3].map(j => i === j ? 1 : 0)]);
+	for (let c = 0; c < 4; c++) {
+		const p = [c, c + 1, c + 2, c + 3].filter(i => i < 4).reduce((best, i) => Math.abs(a[i][c]) > Math.abs(a[best][c]) ? i : best, c);
+		[a[c], a[p]] = [a[p], a[c]];
+		const d = a[c][c];
+		a[c] = a[c].map(v => v / d);
+		for (let i = 0; i < 4; i++)
+			if (i !== c) {
+				const f = a[i][c];
+				a[i] = a[i].map((v, j) => v - f * a[c][j]);
+			}
+	}
+	return a.map(row => row.slice(4));
+}
+
+module.exports = { openPage, asset, pause, serveFile, cameraUniforms, lightUniforms };

@@ -2,6 +2,7 @@ import * as path from 'path';
 import * as http from 'http';
 import * as fs from 'fs';
 const {menu, strips} = require('./cascadehost');
+import { lines, runs, GUIDE, RULER } from './guideink';
 
 // Guides in the path editor (pathedit.ts), on the SVG editor's page, in headless Chrome: with the grid on, the view has rulers along its
 // top and left; a right click on one brings up the guides' menu (a guide there, dividing the drawing, the guide whose mark it is on);
@@ -11,7 +12,8 @@ const {menu, strips} = require('./cascadehost');
 // (npx tsc -b first, then: TS_NODE_TRANSPILE_ONLY=1 npx ts-node test/pathguides.ts)
 
 const ROOT = path.join(__dirname, '..');
-const { parseSVGshape, makeCurve, bezier3Curve } = require('@isopodlabs/binary_fonts');
+const { parseSVGshape } = require('@isopodlabs/binary_fonts');
+const { makeCurve, bezier3Curve } = require('@isopodlabs/planar');
 const shapePoints = (name: string, attributes: any) => bezier3Curve(makeCurve(parseSVGshape({name, attributes}, true) ?? {run() {}}), 1e-6);
 let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
@@ -30,7 +32,7 @@ const SVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodi
 		if (url === '/index.html') {
 			res.writeHead(200, {'content-type': 'text/html'});
 			res.end(`<!DOCTYPE html><html><head>
-				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary_fonts/curves': '/node_modules/@isopodlabs/binary_fonts/esm/curves.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js'}})}</script>
+				<script type="importmap">${JSON.stringify({imports: {'@isopodlabs/vscode_utils/webview/': '/node_modules/@isopodlabs/vscode_utils/dist/webview/', '@isopodlabs/maths/vector': '/node_modules/@isopodlabs/maths/esm/vector.js', '@isopodlabs/maths/geometry': '/node_modules/@isopodlabs/maths/esm/geometry.js', '@isopodlabs/binary_fonts': '/node_modules/@isopodlabs/binary_fonts/esm/browser.js', '@isopodlabs/binary': '/node_modules/@isopodlabs/binary/esm/index.js', '@isopodlabs/xml': '/node_modules/@isopodlabs/xml/esm/xml.js', '@isopodlabs/maths/linear': '/node_modules/@isopodlabs/maths/esm/linear.js', '@isopodlabs/maths/polynomial': '/node_modules/@isopodlabs/maths/esm/polynomial.js', '@isopodlabs/maths/real': '/node_modules/@isopodlabs/maths/esm/real.js', '@isopodlabs/maths/quaternion': '/node_modules/@isopodlabs/maths/esm/quaternion.js', '@isopodlabs/planar': '/node_modules/@isopodlabs/planar/esm/index.js'}})}</script>
 				<link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/shared.css"><link rel="stylesheet" href="/node_modules/@isopodlabs/vscode_utils/assets/tree.css"><link rel="stylesheet" href="/assets/bitmap.css"><link rel="stylesheet" href="/assets/pathedit.css"><link rel="stylesheet" href="/assets/font.css"><link rel="stylesheet" href="/assets/svg.css"><link rel="stylesheet" href="/assets/cascade.css">
 				<script>window.acquireVsCodeApi = () => ({postMessage: m => window.toHost(m)});</script>
 			</head><body class="tensors">
@@ -89,11 +91,16 @@ const SVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodi
 		await pause(300);
 	};
 	// the guides drawn, as the places across the view of their lines (from the window's edge)
-	const drawn = () => page.$$eval('#insp-view .insp-guide:not(.dashed)', (ps: Element[]) => ps.flatMap(p => [...(p.getAttribute('d') ?? '').matchAll(/M(-?[\d.]+),(-?[\d.]+)/g)].map(m => +m[1] ? `x${Math.round(+m[1])}` : `y${Math.round(+m[2])}`)));
+	// (vertical ones are found along a row, clear of the rulers, and horizontal ones down a column)
+	const canvas = '#insp-view .insp-guides';
+	const drawn = async () => [
+		...(await lines(page, canvas, {y: 150}, GUIDE)).map(x => `x${Math.round(x)}`),
+		...(await lines(page, canvas, {x: 200}, GUIDE)).map(y => `y${Math.round(y)}`),
+	];
 
-	check(await page.$$eval('#insp-view .insp-ruler', (r: Element[]) => r.length) === 2, 'with the grid on, the view has two rulers');
+	check((await runs(page, canvas, {y: 150}, RULER)).length > 0 && (await runs(page, canvas, {x: 200}, RULER)).length > 0, 'with the grid on, the view has two rulers');
 	const shown = await drawn();
-	check(shown.length === 1 && shown[0] === `x${Math.round(at(300, 0).x - view.x)}`, `the file's vertical guide is drawn at x 300, the one at an angle is not (${shown})`);
+	check(shown.length === 1 && Math.abs(+shown[0].slice(1) - (at(300, 0).x - view.x)) <= 1, `the file's vertical guide is drawn at x 300, the one at an angle is not (${shown}; ${at(300, 0).x - view.x})`);
 
 	// the cursors: on a ruler, the new guide one (the line it makes, with a plus; the top ruler's are vertical), and on a mark the arrows
 	// that move its guide
@@ -176,6 +183,23 @@ const SVG = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:sodipodi="http://sodi
 	await page.mouse.click(top(250).x, top(250).y);
 	await pause(300);
 	check(guides() === 'slant x250 x300' && lastEdit() === 'New guide', `a click on the top ruler makes a guide at x 250 (${guides()}; ${lastEdit()})`);
+
+	// guides hidden: the rulers stay, with a menu that only shows them again; none is drawn, and a click on a ruler makes none
+	await menu(page, top(30).x, top(30).y, ['guides-show']);
+	await page.keyboard.press('Escape');
+	await pause(150);
+	check((await runs(page, canvas, {y: 150}, RULER)).length > 0 && (await drawn()).length === 0, `hidden, the guides are not drawn but the rulers are (${await drawn()})`);
+	ids = (await strips(page, top(150).x, top(150).y, []))[0] ?? [];
+	await page.keyboard.press('Escape');
+	await pause(150);
+	check(ids.join(' ') === 'guides-show', `hidden, the ruler's menu only shows them again (${ids.join(' ')})`);
+	await page.mouse.click(top(100).x, top(100).y);
+	await pause(300);
+	check(guides() === 'slant x250 x300', `hidden, a click on a ruler makes no guide (${guides()})`);
+	await menu(page, top(30).x, top(30).y, ['guides-show']);
+	await page.keyboard.press('Escape');
+	await pause(150);
+	check((await drawn()).length === 2, `shown again from the ruler's menu (${await drawn()})`);
 
 	await browser.close();
 	server.close();

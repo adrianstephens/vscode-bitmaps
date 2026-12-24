@@ -1,4 +1,5 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 // A convolution of an area of the image by a square kernel (up to 7 by 7; beyond the edge is the edge's own). A smoothing kernel
 // (its weights positive, adding to 1) takes the colours weighted by their alpha, and gives the alpha convolved too, as blur.frag
 // does; any other works on the colours alone (their luminance, if `u_grey`), adds `u_bias` to what it makes, and leaves the alpha.
@@ -13,24 +14,9 @@ uniform float		u_bias;		// 0..1
 uniform float		u_grey;		// 1: from the luminance, to grey
 uniform float		u_smooth;	// 1: a smoothing kernel
 uniform float		u_clamp;	// 1: what any other makes is kept within 0..1; 0 (linear light): only above 0
-// Only for the filter shown on the picture as it is changed (see paint.ts's previewShade), which draws into the picture's own texture:
-// the filter is limited to the selection's box, and the mask's coverage says how much of it a pixel takes. (Off, in the filter's own passes.)
-uniform sampler2D	u_selection;	// the selection's coverage over its box, in r (when u_masked)
-uniform ivec4		u_selected;		// the selection's box: its least corner, and the one past its greatest
-uniform float		u_bounded;		// 1: limited to the selection, 0: all of it
-uniform float		u_masked;		// 1: the box has u_selection's coverage, 0: all of it is selected
 out vec4			fragColor;
 
-vec4 selected(ivec2 p, vec4 was, vec4 now) {
-	if (u_bounded < 0.5)
-		return now;
-	if (any(lessThan(p, u_selected.xy)) || any(greaterThanEqual(p, u_selected.zw)))
-		return was;
-	ivec2 s = p - u_selected.xy;
-	float cover	= u_masked > 0.5 ? texelFetch(u_selection, s, 0).r : 1.0;
-	float a		= mix(was.a, now.a, cover);
-	return vec4(a > 0.0 ? mix(was.rgb * was.a, now.rgb * now.a, cover) / a : now.rgb, a);
-}
+#include "selected.glsl"
 
 void main() {
 	ivec2 size	= textureSize(u_image, 0);

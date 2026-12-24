@@ -58,6 +58,11 @@ class EmbeddedImages implements vscode.FileSystemProvider {
 		};
 	}
 
+	/** Whether the image is one of this extension's */
+	has(uri: vscode.Uri) {
+		return this.entries.has(uri.toString());
+	}
+
 	/** Calls back when an image's bytes are changed by its owner (not by the editor saving it). */
 	onChange(uri: vscode.Uri, callback: () => void) {
 		return this.onDidChangeFile(events => {

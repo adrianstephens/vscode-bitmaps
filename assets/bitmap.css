@@ -36,14 +36,16 @@ html, body {
   pointer-events: none;
 }
 
-/* the grid, its strips and the guides over the picture (common/guides.ts draws them as it does the path editor's rulers, in
-   pathedit.css): white strips, and a grid that shows over any picture */
-#guides .insp-minor { stroke: rgb(128, 128, 128); stroke-opacity: 0.4; }
-#guides .insp-major { stroke: rgb(128, 128, 128); stroke-opacity: 0.8; }
-#guides .insp-ruler { fill: #fff; fill-opacity: 0.9; stroke: none; }
-#guides .insp-ruler-ticks { stroke: #000; stroke-opacity: 0.4; }
-#guides .insp-ruler-labels text { fill: #000; }
-#guides .insp-minor, #guides .insp-major, #guides .insp-guide, #guides .insp-ruler-ticks { shape-rendering: crispEdges; }
+/* the grid, its strips and the guides over the picture (common/guides.ts draws them on this canvas as it does the path editor's, which
+   pathedit.css gives its colours): white strips, and a grid that shows over any picture */
+#guides {
+  --insp-minor: rgba(128, 128, 128, 0.4);
+  --insp-major: rgba(128, 128, 128, 0.8);
+  --insp-ruler: rgba(255, 255, 255, 0.9);
+  --insp-ruler-edge: transparent;
+  --insp-ticks: rgba(0, 0, 0, 0.4);
+  --insp-text: #000;
+}
 
 #viewport {
   flex: 1;
@@ -176,6 +178,49 @@ body.tensors {
   overflow: hidden;
   vertical-align: bottom;
   text-overflow: ellipsis;
+  opacity: 0.7;
+}
+
+/* the series of a DICOMDIR */
+
+body.dicomdir {
+  overflow: auto;
+}
+
+#directory {
+  padding: 8px 0;
+  line-height: 24px;
+  white-space: nowrap;
+  outline: none;
+}
+
+#directory .children {
+  margin-left: 12px;
+}
+
+#directory .children > .select {
+  padding-left: 22px;
+}
+
+#directory .select:hover {
+  background: var(--vscode-list-hoverBackground);
+}
+
+#directory .select.cursor {
+  background: var(--vscode-list-inactiveSelectionBackground);
+}
+
+#directory:focus .select.cursor {
+  color: var(--vscode-list-activeSelectionForeground);
+  background: var(--vscode-list-activeSelectionBackground);
+}
+
+#directory .select {
+  cursor: pointer;
+}
+
+#directory .detail {
+  margin-left: 8px;
   opacity: 0.7;
 }
 

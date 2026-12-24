@@ -1,32 +1,18 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
+
+#include "colour.glsl"
+
 uniform samplerCube u_texture;
+
 uniform float	u_size;
 uniform vec2	u_viewport;
 uniform float	u_scale;
 uniform vec2	u_offset;
 uniform int		u_layer;	// the face drawn on, which is outlined
+
 out vec4		fragColor;
-
-vec4 background(vec2 frag) {
-	ivec2 grid	= ivec2(floor(frag / 64.0));
-	int checker = (grid.x + grid.y) & 1;
-	return checker == 0
-		? vec4(0.24, 0.24, 0.24, 1.0)
-		: vec4(0.12, 0.12, 0.12, 1.0);
-}
-vec4 blend(vec4 a, vec4 b) {
-	return a * (1.0 - b.a) + b;
-}
-
-float oblate(vec2 uv, float p) {
-	vec2 dist = pow(fract(uv) - 0.5, vec2(p));
-	return pow(dist.x + dist.y, 1.0 / p);
-}
-
-float disc(float dist, float radius, float edge) {
-	return smoothstep(radius + edge, radius - edge, dist);
-}
 
 const int faces[12] = int[12](
 	-1,  2, -1, -1,  // row 0
@@ -52,7 +38,7 @@ vec4 sampleTex(vec2 uv) {
 		return vec4(0.0);
 
 	vec3 dir = faceDirection(face, fract(coord) * 2.0 - 1.0);
-	return texture(u_texture, dir);
+	return picture(texture(u_texture, dir));
 }
 
 void main() {

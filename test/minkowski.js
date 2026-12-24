@@ -1,6 +1,6 @@
 // minkowski(): commutative and associative, so which operand is "the shape" and which are "what it is grown by" is
 // not fixed by write order (any one operand not resolving to a sphere/circle becomes the body, wherever it is
-// written -- see supportOf/supportsOf/circleSupportsOfSdf and the 'minkowski' case in evaluate.ts), and Minkowski
+// written -- see supportsOf/circleSupportsOfSdf and the 'minkowski' builder in field.ts), and Minkowski
 // distributes over union: a union()/for loop of spheres as one operand grows the body separately by each and unions
 // the results, rather than summing their radii the way separate sibling operands (genuinely different terms of the
 // same sum) do.

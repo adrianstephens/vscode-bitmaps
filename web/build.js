@@ -14,7 +14,7 @@ function findEsbuild() {
 
 const shim = name => path.join(__dirname, 'shims', name);
 const bundles = {
-	scad: 'src/scad/render.ts',
+	scad: 'src/scad/field.ts',
 	mesh: 'src/meshmodel.ts',
 	fonts: 'src/fonts.ts',
 };
@@ -32,7 +32,7 @@ const bundles = {
 			conditions:		['browser'],
 			sourcemap:		'inline',
 			logLevel:		'warning',
-			alias:			{'path/posix': shim('path.js'), path: shim('path.js'), fs: shim('node.js'), 'fs/promises': shim('node.js'), os: shim('node.js'), zlib: shim('node.js'), crypto: shim('node.js')},
+			alias:			{'path/posix': shim('path.js'), path: shim('path.js'), fs: shim('node.js'), 'fs/promises': shim('node.js'), os: shim('node.js'), util: shim('node.js'), zlib: shim('node.js'), crypto: shim('node.js')},
 			inject:			[shim('buffer.js')],
 			define:			{'process.env.NODE_ENV': '"production"'},
 		};

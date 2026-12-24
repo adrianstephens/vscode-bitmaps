@@ -1,5 +1,6 @@
 const {openPage, pause} = require('./pagehost');
 const cascade = require('./cascadehost');
+import { lines as across, runs, drawn, RULER } from './guideink';
 import * as fs from 'fs';
 import { load, Font } from '@isopodlabs/binary_fonts';
 
@@ -57,19 +58,28 @@ const W = 900, H = 700;
 	const h0 = JSON.stringify(hints());
 	await page.waitForSelector(`.glyph-cell[data-id="${id}"]`);
 	await page.evaluate((id: number) => document.querySelector(`.glyph-cell[data-id="${id}"]`)!.dispatchEvent(new MouseEvent('dblclick', {bubbles: true})), id);
-	await page.waitForSelector('#insp-view .insp-stem');
+	await page.waitForSelector('#insp-view .insp-guides');
 	await pause(300);
 
 	// the screen y of each solid horizontal edge, and the view's scale from them (font y 0 to 656: the H's two ghosts)
-	const lines = (cls: string) => page.$$eval(`#insp-view path.${cls}`, (ps: Element[]) => ps.map(p => p.getAttribute('d')!));
-	const ys = (d: string[]) => [...d.join('').matchAll(/M0,([-\d.]+)H/g)].map(m => +m[1]).sort((a, b) => a - b);
-	const solid = ys(await lines('insp-stem:not(.faint):not(.dashed)'));
+	// (drawn on the canvas over the view, across it: found down a column clear of the rulers, in the stems' orange and the zones' purple)
+	const canvas = '#insp-view .insp-guides', STEM = 'a > 200 && r > 180 && g > 100 && g < 170 && b < 80', ZONE = 'a > 200 && r > 150 && g < 150 && b > 180';
+	const column = await page.$eval('#insp-view', (e: Element) => e.getBoundingClientRect().width - 40);
+	const ys = (colour: string) => across(page, canvas, {x: column}, colour).then(v => v.sort((a, b) => a - b));
+	const solid = await ys(STEM);
 	check(solid.length === 4, `the H's horizontal stems drawn: edges at ${solid}`);
-	check((await lines('insp-stem.faint')).length === 1 && ys(await lines('insp-stem.faint')).length === 2, 'its ghosts each have a faint edge');
-	const s = (solid[3] - solid[0]) / 656, y = (fy: number) => solid[3] - fy * s, rect = await page.$eval('#insp-view', (e: Element) => { const r = e.getBoundingClientRect(); return {x: r.x, y: r.y, w: r.width}; });
+	check(await drawn(page, canvas, 'a > 100 && a < 200 && r > 180 && g > 100 && g < 170 && b < 80') > 0, 'its ghosts each have a faint edge');
+	// (the edges are on whole device pixels: the scale and where font y 0 is come from all four, which are at 656, 381, 309 and 0)
+	const known = [656, 381, 309, 0], mean = (v: number[]) => v.reduce((a, b) => a + b, 0) / v.length, kf = mean(known), ks = mean(solid);
+	const s = -known.reduce((a, f, i) => a + (f - kf) * (solid[i] - ks), 0) / known.reduce((a, f) => a + (f - kf) ** 2, 0), base = ks + kf * s;
+	const y = (fy: number) => base - fy * s, rect = await page.$eval('#insp-view', (e: Element) => { const r = e.getBoundingClientRect(); return {x: r.x, y: r.y, w: r.width, h: r.height}; });
 	const x = rect.x + rect.w - 40;
 	check(Math.abs(y(381) - solid[1]) < 1 && Math.abs(y(309) - solid[2]) < 1, `the crossbar's edges are at 309 and 381 (${solid})`);
-	check(ys(await lines('insp-zone')).length === 16, 'the 8 zones drawn');
+	// (each zone's two edges, which are drawn where they are: some are too near another to be told apart)
+	const zoneEdges = Object.values(font.hintZones(id)!).flatMap((v: any) => Array.isArray(v) ? v.flatMap((z: any) => typeof z?.x === 'number' ? [z.x, z.y] : []) : []);
+	const zoneRuns = [...await runs(page, canvas, {x: column}, ZONE), ...await runs(page, canvas, {x: column}, STEM)];		// (a stem's edge is over the zone's, where they are one)
+	const unseen = zoneEdges.filter(f => y(f) > 0 && y(f) < rect.h && !zoneRuns.some(([a, b]) => y(f) >= a - 1.5 && y(f) <= b + 1.5));
+	check(zoneEdges.length === 16 && !unseen.length, `the 8 zones drawn (${zoneEdges.length} edges, ${zoneRuns.length} runs, not found: ${unseen.map(f => `${f}@${y(f).toFixed(1)}`)}; view ${rect.h})`);
 
 	const drag = async (fy: number, dy: number) => {
 		await page.keyboard.down('Meta');
@@ -87,10 +97,10 @@ const W = 900, H = 700;
 	await drag(381, -20 * s);
 	const moved = hints().h.find(t => t.x === 309);
 	check(steps.length === n0 + 1 && steps[n0].label === 'Move stem' && moved?.y === 401, `a stem edge dragged is an edit of the glyph: ${JSON.stringify(moved)} (${steps.at(-1)?.label})`);
-	check(Math.abs(ys(await lines('insp-stem:not(.faint):not(.dashed)'))[1] - y(401)) < 1, 'and is shown where it went');
+	check(Math.abs((await ys(STEM))[1] - y(401)) < 1, 'and is shown where it went');
 	steps[n0].undo();
 	await pause(300);
-	check(JSON.stringify(hints()) === h0 && Math.abs(ys(await lines('insp-stem:not(.faint):not(.dashed)'))[1] - y(381)) < 1, 'undone, in the font and the page');
+	check(JSON.stringify(hints()) === h0 && Math.abs((await ys(STEM))[1] - y(381)) < 1, 'undone, in the font and the page');
 
 	// every point up 1 unit: the stems on them go along (the vertical ones keep their x)
 	await page.mouse.click(x, rect.y + 40);
@@ -108,13 +118,14 @@ const W = 900, H = 700;
 	const z0 = JSON.stringify(font.hintZones(id));
 	await drag(724, -30 * s);
 	const blues = font.hintZones(id)!.blues;
-	check(steps.at(-1)?.label === 'Move zone' && blues.some(z => z.x === 712 && z.y === 754), `a zone edge dragged is an edit of the zones: ${JSON.stringify(blues.slice(-2))}`);
+	check(steps.at(-1)?.label === 'Move zone' && blues.some(z => z.x === 712 && Math.abs(z.y - 754) <= 1), `a zone edge dragged is an edit of the zones: ${JSON.stringify(blues.slice(-2))}`);
 	steps.at(-1)!.undo();
 	check(JSON.stringify(font.hintZones(id)) === z0, 'undone');
 	await pause(300);
 
 	// the left ruler's menu at y = 200: a stem of the standard width (67) going up from there
-	const ruler = await page.$eval('#insp-view .insp-rulers rect:nth-of-type(2)', (r: Element) => { const b = r.getBoundingClientRect(); return b.x + b.width / 2; });
+	const [from, to] = (await runs(page, '#insp-view .insp-guides', {y: y(200)}, RULER))[0];		// (the left ruler, against the edge)
+	const ruler = (await page.$eval('#insp-view .insp-guides', (c: Element) => c.getBoundingClientRect().x)) + (from + to) / 2;
 	const ids = (await cascade.strips(page, ruler, rect.y + y(200), []))[0];
 	check(ids.includes('stem-y') && ids.includes('zone-here') && ids.includes('guide-here'), `the ruler offers a stem and a zone there, and a guide: ${ids}`);
 	await page.keyboard.press('Escape');

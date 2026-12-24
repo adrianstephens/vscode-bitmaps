@@ -1,19 +1,17 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
-in vec3 v_direction;
-flat in int v_face;
-uniform int			u_layer;	// the face drawn on, which is outlined
-uniform samplerCube u_texture;
-uniform float		u_size;
-out vec4 fragColor;
 
-float oblate(vec2 uv, float p) {
-	vec2 dist = pow(fract(uv) - 0.5, vec2(p));
-	return pow(dist.x + dist.y, 1.0 / p);
-}
-float disc(float dist, float radius, float edge) {
-	return smoothstep(radius + edge, radius - edge, dist);
-}
+#include "colour.glsl"
+
+in vec3				v_direction;
+flat in int			v_face;
+
+uniform samplerCube u_texture;
+uniform int			u_layer;	// the face drawn on, which is outlined
+uniform float		u_size;
+
+out vec4			fragColor;
 
 void main() {
 	// 1. Project 3D vector to 2D UV of the active face
@@ -38,7 +36,7 @@ void main() {
 
 	// 4. Explicit lookup at the center of the texel to avoid bleeding
 	vec3 snappedDir = floor(v_direction * u_size + 0.5) / u_size;
-	vec4 texColor	= textureLod(u_texture, snappedDir, 0.0);
+	vec4 texColor	= picture(textureLod(u_texture, snappedDir, 0.0));
 
 	fragColor = texColor * circleMask;
 

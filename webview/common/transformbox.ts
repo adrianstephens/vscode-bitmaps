@@ -42,7 +42,7 @@ export const rotateCursor = (() => {
 
 // where a point goes, and whether it goes anywhere (behind the horizon it does not)
 export function applyHV(m: float3x3, x: float2): float3 {
-	const p = m.mul(float3.extend(x, 1));
+	const p = m.mul(x.extend(1));
 	return float3(p.x / p.z, p.y / p.z, p.z);
 }
 export function applyH(m: float3x3, x: number, y: number): float3 {
@@ -84,15 +84,19 @@ function convex(p: float2[]) {
 }
 const parallelogram = (q: float2[]) => q[0].sub(q[1]).add(q[2]).sub(q[3]).len() < 1e-6 * (1 + q[0].len());
 
-// the modes, for a menu's choice of them: only those that keep the box a parallelogram, for what must stay affine
-export function modeChoices(affine = false) {
+/** What a transform may make of its box: any quadrilateral or a warp ('any'), a quadrilateral ('projective', for what a homography can carry: text), or
+ *  only a parallelogram ('affine'). */
+export type TransformLimit = 'any' | 'projective' | 'affine';
+
+// the modes, for a menu's choice of them: only those that keep the box a quadrilateral, or a parallelogram, for what is limited to that
+export function modeChoices(limit: TransformLimit = 'any') {
 	return ([
 		{value: 'free',			face: svgFace(transformIcons.free),			caption: 'Scale and rotate'},
 		{value: 'skew',			face: svgFace(transformIcons.skew),			caption: 'Skew'},
 		{value: 'distort',		face: svgFace(transformIcons.distort),		caption: 'Distort'},
 		{value: 'perspective',	face: svgFace(transformIcons.perspective),	caption: 'Perspective'},
 		{value: 'warp',			face: svgFace(transformIcons.warp),			caption: 'Warp: drag the corners, the handles beside them, or anywhere on the grid'},
-	] as {value: TransformMode, face: string, caption: string}[]).slice(0, affine ? 2 : 5);
+	] as {value: TransformMode, face: string, caption: string}[]).slice(0, limit === 'affine' ? 2 : limit === 'projective' ? 4 : 5);
 }
 
 // A warp's handles, of its grid of 16 points (four rows of four): the corners and the points beside them, which bend its edges. The four
@@ -236,14 +240,18 @@ export function planar(c: Carry): [float3x3, Warp | undefined] {
 }
 
 // A free transform under way: a box (in whatever space its owner works in) taken to a quadrilateral, or bent by a warp. One that is to stay
-// affine cannot be distorted or warped (by its mode, or by Ctrl/Command on a corner): its quadrilateral is always a parallelogram.
+// affine cannot be distorted or warped (by its mode, or by Ctrl/Command on a corner): its quadrilateral is always a parallelogram. One that is
+// to stay projective cannot be warped.
 export class BoxTransform {
 	quad:	float2[];
 	grid:	float2[] | undefined;		// the warp's control points, while it is a warp
 	private current: TransformMode = 'free';
 	private bent	= false;			// the warp has been dragged: it is more than the quadrilateral
 
-	constructor(readonly box: float2.extent, mode: TransformMode = 'free', readonly affine = false) {
+	readonly affine: boolean;
+
+	constructor(readonly box: float2.extent, mode: TransformMode = 'free', private limit: TransformLimit = 'any') {
+		this.affine = limit === 'affine';
 		this.quad = box.corners();
 		this.setMode(mode);
 	}
@@ -257,6 +265,8 @@ export class BoxTransform {
 	setMode(mode: TransformMode) {
 		if (this.affine && mode !== 'skew')
 			mode = 'free';
+		else if (this.limit === 'projective' && mode === 'warp')
+			mode = 'distort';
 		if (mode === 'warp') {
 			this.grid ??= Warp.grid(this.box, this.matrix);
 		} else if (this.grid) {
@@ -270,8 +280,7 @@ export class BoxTransform {
 
 	// what takes the box to the quadrilateral
 	get matrix() {
-		return float3x3.toQuad(this.quad).matmul(float3x3.from2D(float2x3.toBox(this.box)).inverse());
-		//return float3x3.boxToQuad(this.box, this.quad);
+		return float3x3.toQuad(this.quad).matmul(float2x3.toBox(this.box).to3x3().inverse());
 	}
 
 	// what it carries the box by

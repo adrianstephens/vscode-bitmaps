@@ -6,7 +6,7 @@ import { createElement, createSVGElement, SVG_NS } from '@isopodlabs/vscode_util
 import { PathEditor, ViewOptions, svgPath, type DragHandler, type ElementTransform, type ShapeKind, type ToolChoice, View } from './pathedit.js';
 import { type Guides, type Guide } from './guides.js';
 import { float2, float2x3 } from '@isopodlabs/maths/vector';
-import type { curveVertex } from '@isopodlabs/binary_fonts/curves';
+import type { curveVertex } from '@isopodlabs/planar';
 import { choiceItem, valueItem, svgFace, swatchFace, colourItems, type CascadeItem } from './cascade.js';
 import { Tree } from '@isopodlabs/vscode_utils/webview/tree.js';
 import { type RGB, RGBtoHex, RGBfromHex, mixRGB, clamp01, cssColour } from './colour.js';
@@ -1355,9 +1355,6 @@ export function createSession(ui: SessionUi, backend: SessionBackend): Session {
 			const fill = {theme: 'none', white: '#fff', black: '#000', checker: 'url(#svg-checker)'}[background] ?? 'none';
 			let back = `<defs><pattern id="svg-checker" width="16" height="16" patternUnits="userSpaceOnUse"><rect width="16" height="16" fill="#fff"/><rect width="8" height="8" fill="#ccc"/><rect x="8" y="8" width="8" height="8" fill="#ccc"/></pattern></defs>`
 				+ `<rect class="svg-paper" x="${num(X(v.x))}" y="${num(Y(v.y))}" width="${num(v.w * s)}" height="${num(v.h * s)}" fill="${fill}"/>`;
-
-			if (this.option('grid'))
-				back += this.gridMarkup(view, w, h);
 
 			if (this.option('metrics'))
 				back += ui.metrics?.(view, w, h) ?? ''

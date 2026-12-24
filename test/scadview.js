@@ -1,6 +1,6 @@
-// The scad viewer's page for real, in headless Chrome, as meshview.js does the mesh viewer's: a model evaluated and
-// generated as ScadViewer does, the page's picture checked, its picker asked what is under the cursor, and its camera
-// (the orbit the two viewers share) zoomed and turned.
+// A .scad file's field in the mesh viewer's page for real, in headless Chrome, as meshview.js does meshes: a model evaluated and
+// generated as MeshViewer does for a .scad file, the page's picture checked, its picker asked what is under the cursor, and its camera
+// zoomed and turned.
 const { evaluate } = require('./scadhost.js');
 const { emitGlsl, SDF } = require('../out/src/scad/sdf.js');
 const bounds3 = s => new SDF(s).bounds();
@@ -10,27 +10,34 @@ const W = 400, H = 300;
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };
 
-// the 'sdf' message ScadViewer.model() makes of a file
+// the 'model' message MeshViewer's upload makes of a .scad file drawn as its field
 function sdfMessage(source) {
 	const {sdf, warnings, camera} = evaluate(source, '/tmp/test.scad');
 	const box = bounds3(sdf), {helpers, body, data} = emitGlsl(sdf);
 	const plain = v => ({x: v.x, y: v.y, z: v.z});
 	return {
-		command:	'sdf',
-		code:		[...helpers, 'vec2 map(vec3 p) {', ...body, '\treturn d;', '}'].join('\n'),
-		data,
-		center:		plain(box.max.add(box.min).scale(0.5)),
-		half:		plain(box.max.sub(box.min).scale(0.5)),
-		info:		'test', warnings, camera,
+		command: 'model', meshes: [], instances: [], textures: [], info: '', warnings, unit: 'mm', up: 'z', follows: {file: 'test.scad', draws: 'field', camera},
+		field: {
+			code:		[...helpers, 'vec2 map(vec3 p) {', ...body, '\treturn d;', '}'].join('\n'),
+			data,
+			center:		plain(box.max.add(box.min).scale(0.5)),
+			half:		plain(box.max.sub(box.min).scale(0.5)),
+			info:		'test', labels: [],
+		},
 	};
 }
 
 (async () => {
 	let ready;
+	const asked = [];		// the points the page asked the parts of
 	const readyPromise = new Promise(r => ready = r);
-	const view = await openPage({script: 'sdf.js', width: W, height: H, problems: m => check(false, m), host: (m, reply) => {
+	const view = await openPage({script: 'meshEditor.js', width: W, height: H, problems: m => check(false, m), host: (m, reply) => {
 		if (m.command === 'getShaders')
-			return reply({vert: asset('sdf.vert'), lib: asset('sdflib.frag'), frag: asset('sdf.frag').replace('//@floor', asset('floor.frag')), pick: asset('sdfpick.frag')});
+			return reply({vert: asset('mesh.vert'), frag: asset('mesh.frag'), beadVert: asset('bead.vert'), beadFrag: asset('bead.frag'), solidVert: asset('solid.vert'), solidFrag: asset('solid.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag'), fieldFrag: asset('sdf.frag')});
+		if (m.command === 'partsAt') {
+			asked.push(m.p);
+			return reply([]);
+		}
 		if (m.command === 'getGlyphs')
 			return reply(undefined);
 		if (m.command === 'ready')
@@ -41,7 +48,8 @@ function sdfMessage(source) {
 	try {
 		await readyPromise;
 		await view.send(sdfMessage('color("red") cube(10, center = true);'));
-		// the scad page draws smaller while it settles, so wait for the full-size frame
+		await view.send({command: 'fitToWindow'});
+		// a field is drawn smaller while the view moves, so wait for the full-size frame
 		await pause(600);
 		const first = await view.shot('scad');
 		const red = ([r, g, b]) => r > 100 && g < 70 && b < 70;
@@ -67,6 +75,22 @@ function sdfMessage(source) {
 		const second = await view.shot('scad-second-batch');
 		check(red(second.at(W >> 1, H >> 1)), `a second batched model should draw its own boxes: the middle is ${second.at(W >> 1, H >> 1)}`);
 		check(second.count(red) > 1500, `and as red as they are: ${second.count(red)} red pixels`);
+		// a field placed as any object is (here doubled and moved along x), drawn and picked there, its parts asked of in its own frame
+		const placed = sdfMessage('color("red") cube(10, center = true);');
+		placed.field.transform = [2, 0, 0,  0, 2, 0,  0, 0, 2,  30, 0, 0];
+		await view.send(placed);
+		await view.send({command: 'fitToWindow'});
+		await pause(600);
+		const big = await view.shot('scad-placed');
+		check(red(big.at(W >> 1, H >> 1)), `a placed field should be framed and drawn: the middle is ${big.at(W >> 1, H >> 1)}`);
+		asked.length = 0;
+		const at = (await view.tooltipAt(W / 2, H / 2)).match(/\((-?[\d.]+), (-?[\d.]+), (-?[\d.]+)\)/)?.slice(1).map(Number);
+		await pause(300);
+		const own = asked.at(-1);
+		check(at && at[0] > 19.9 && at[0] < 40.1 && Math.max(Math.abs(at[1]), Math.abs(at[2])) < 10.1 && [at[0] - 30, at[1], at[2]].some(v => Math.abs(Math.abs(v) - 10) < 0.05),
+			`picked on the doubled cube's surface around x 30: ${at}`);
+		check(own && at && Math.abs(own.x - (at[0] - 30) / 2) < 0.02 && Math.abs(own.y - at[1] / 2) < 0.02 && Math.abs(own.z - at[2] / 2) < 0.02,
+			`its parts asked of in its own frame: ${JSON.stringify(own)} for ${at}`);
 		console.log(`scad cube: tooltip ${JSON.stringify(tip.split('\n')[0])}; zoom ${before} -> ${zoomed.count(red)} red pixels, turn changed ${moved} samples`);
 	} finally {
 		await view.close();

@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { promisify } from 'util';
 
 // `use`/`include`/surface()/import() read files from inside the synchronous parser and evaluator, and a blocking
 // readFileSync/existsSync there stalls the extension host (keystrokes are dropped). So they read from a cache that
@@ -18,13 +19,22 @@ import * as path from 'path';
 //
 // Between runs an entry is kept only while its mtime and size still match (one async stat each, at the start of
 // with()), a missing file is looked for again, and an entry no run has used for a while is dropped.
+//
+// A path found is given as the file is named on disk, where it differs only in case from the path written (a case-blind disk takes
+// "carol.jpg" for carol.JPG), so that it is the same path an editor has the file open under, and a watcher of it sees it changed.
+//
+// A file being edited and not yet saved is read as the editor has it rather than from disk (`unsaved`, asked at the start of
+// each with() and as each file is loaded): its entry is kept while the edit's version is the same, and once the edit is saved
+// or given up, the file is read from disk again.
 
 type Reader<T = any> = (bytes: Uint8Array) => T | Promise<T>;
 
 interface FileEntry {
 	mtimeMs:	number;
+	edit?:		number;										// the version of the unsaved edit it was read from
 	size:		number;
 	used:		number;										// the last run that asked for it
+	name?:		string;										// the file as named on disk, if not as asked for (see named)
 	values:		Map<string, {value?: any, error?: string}>;
 }
 
@@ -40,6 +50,25 @@ export interface AsyncFiles {
 }
 
 
+// `reader` noting every file a run read through it, and every place a file it asked for was looked for and not found (beside the
+// file that asked), so that a viewer can watch them and run again when one changes or appears
+export function tracking(reader: SyncFiles, first?: string) {
+	const read = new Set<string>(first ? [first] : []), missing = new Set<string>();
+	const files: SyncFiles = {
+		resolve:	(written, dir) => {
+			const full = reader.resolve(written, dir);
+			if (full)
+				read.add(full);
+			else
+				missing.add(path.resolve(dir, written));
+			return full;
+		},
+		read:		(full, key, made) => { read.add(full); return reader.read(full, key, made); },
+		with:		run => reader.with(run),
+	};
+	return {files, read, missing};
+}
+
 export const asyncFileReader: AsyncFiles = {
 	async read<T>(full: string, _key?: string, reader?: (bytes: Uint8Array) => T | Promise<T>): Promise<T | undefined> {
 		const bytes = await fs.promises.readFile(full);
@@ -49,6 +78,25 @@ export const asyncFileReader: AsyncFiles = {
 
 const KEEP_RUNS = 32;
 
+const realpath = promisify(fs.realpath.native);
+// the file as named on disk, if that differs in case from `full`: the case of each of its last parts that are the same but for case, the
+// rest as written (not where a link leads, /var to /private/var, which an editor would have it open as)
+async function named(full: string) {
+	try {
+		const real = (await realpath(full)).split(path.sep), asked = full.split(path.sep);
+		for (let i = asked.length - 1, j = real.length - 1; i >= 0 && j >= 0 && asked[i].toLowerCase() === real[j].toLowerCase(); i--, j--)
+			asked[i] = real[j];
+		const name = asked.join(path.sep);
+		return name !== full ? name : undefined;
+	} catch {}
+}
+
+// an unsaved edit of a file: its version (which changes with each change) and its text
+export interface UnsavedEdit {
+	version:	number;
+	bytes():	Uint8Array | Promise<Uint8Array>;		// (which may fail, as an editor gone may: the file is then read from disk)
+}
+
 export class FileReader implements SyncFiles {
 	private entries			= new Map<string, FileEntry | null>();	// null: looked for and not there (or not a file)
 //	private missingStats	= new Set<string>();
@@ -56,7 +104,7 @@ export class FileReader implements SyncFiles {
 	private queue: Promise<unknown> = Promise.resolve();
 	private run				= 0;
 
-	constructor(private libraryPath: () => string[] = () => []) {}
+	constructor(private libraryPath: () => string[] = () => [], private unsaved: (full: string) => UnsavedEdit | undefined = () => undefined) {}
 
 	private lookup(full: string) {
 		const entry = this.entries.get(full);
@@ -84,7 +132,7 @@ export class FileReader implements SyncFiles {
 			if (x === undefined)
 				complete = false;
 			else if (x && complete && !found)
-				found = full;
+				found = this.entries.get(full)?.name ?? full;
 		}
 		return found;
 	}
@@ -113,7 +161,11 @@ export class FileReader implements SyncFiles {
 			// drop what changed on disk since the last run, what nothing has used lately, and retry what was missing
 			await Promise.all([...this.entries].map(async ([full, entry]) => {
 				if (entry && this.run - entry.used <= KEEP_RUNS) {
-					try {
+					const edit = this.unsaved(full);
+					if (edit || entry.edit !== undefined) {
+						if (edit?.version === entry.edit)
+							return;
+					} else try {
 						const stat = await fs.promises.stat(full);
 						if (stat.mtimeMs === entry.mtimeMs && stat.size === entry.size)
 							return;
@@ -140,21 +192,37 @@ export class FileReader implements SyncFiles {
 				this.missingValues	= new Map;
 
 				await Promise.all([...values.entries()].map(async ([full, readers]) => {
+					const fromDisk = async () => new Uint8Array(await fs.promises.readFile(full));
+					const made = async (entry: FileEntry, bytes: () => Uint8Array | Promise<Uint8Array>) => {
+						this.entries.set(full, entry);
+						if (readers.size) {
+							const read = await bytes();
+							for (const [key, reader] of readers) {
+								try {
+									entry.values.set(key, {value: await reader(read)});
+								} catch (e: any) {
+									entry.values.set(key, {error: e?.message ?? String(e)});
+								}
+							}
+						}
+					};
+					const edit = this.unsaved(full);
+					if (edit)
+						return made({mtimeMs: 0, size: 0, edit: edit.version, used: this.run, values: new Map()}, async () => {
+							try {
+								return await edit.bytes();
+							} catch {
+								return fromDisk();
+							}
+						});
 					try {
 						const stat = await fs.promises.stat(full);
 						if (stat.isFile()) {
-							const entry = {mtimeMs: stat.mtimeMs, size: stat.size, used: this.run, values: new Map()};
-							this.entries.set(full, entry);
-							if (readers.size) {
-								const bytes = new Uint8Array(await fs.promises.readFile(full));
-								for (const [key, reader] of readers ?? []) {
-									try {
-										entry.values.set(key, {value: await reader(bytes)});
-									} catch (e: any) {
-										entry.values.set(key, {error: e?.message ?? String(e)});
-									}
-								}
-							}
+							const name = await named(full);
+							await made({mtimeMs: stat.mtimeMs, size: stat.size, used: this.run, values: new Map(), name}, fromDisk);
+							// (found by either path; asked for as named, it is read afresh if an editor has it unsaved)
+							if (name && !this.entries.has(name) && !this.unsaved(name))
+								this.entries.set(name, this.entries.get(full)!);
 							return;
 						}
 					} catch {}

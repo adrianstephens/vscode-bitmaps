@@ -44,14 +44,17 @@ function png2x2() {
 }
 
 (async () => {
+	const placed = [];		// the edits the page sent: instances given new transforms
 	let ready;
 	const readyPromise = new Promise(r => ready = r);
 	// the extension's side: the shaders assembled as MeshViewer's getShaders does
 	const view = await openPage({script: 'meshEditor.js', width: W, height: H, problems: m => check(false, m), host: (m, reply) => {
 		if (m.command === 'getShaders')
-			return reply({vert: asset('mesh.vert'), frag: asset('mesh.frag'), beadVert: asset('bead.vert'), beadFrag: asset('bead.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag').replace('//@floor', asset('floor.frag'))});
+			return reply({vert: asset('mesh.vert'), frag: asset('mesh.frag'), beadVert: asset('bead.vert'), beadFrag: asset('bead.frag'), solidVert: asset('solid.vert'), solidFrag: asset('solid.frag'), floorVert: asset('sdf.vert'), floorFrag: asset('meshfloor.frag')});
 		if (m.command === 'getGlyphs')
 			return reply(undefined);
+		if (m.command === 'place')
+			placed.push(m);
 		if (m.command === 'ready')
 			ready();
 		else if (m.command === 'error')
@@ -162,6 +165,115 @@ function png2x2() {
 			}));
 			check(greenIn(0, width / 2) && greenIn(width / 2, width), 'both inserts should be drawn');
 			console.log(`DXF: ${info}`);
+
+			//--- choosing the right-hand copy and moving it: by dragging it, then by the handle's Z arrow; Escape gives a drag up ---
+			const page = view.page, green = ([r, g, b]) => g > 1.6 * r && g > 1.6 * b;
+			let spot;
+			for (let x = width - 1; x > width / 2 && !spot; x--)
+				for (let y = 0; y < height && !spot; y++)
+					if (green(at(x, y)) && green(at(x - 3, y)) && green(at(x - 6, y)))
+						spot = {x: x - 3, y};
+			const instanceAt = async (x, y) => Number(/\(([^)]*)\)/.exec(await view.tooltipAt(x, y))?.[1].split(',')[0]) > 0 ? 1 : 0;		// (by which side of x = 0 it is)
+			const right = message.instances.findIndex(i => i.transform.w.x > 0);
+			check(spot && await instanceAt(spot.x, spot.y) === 1, `a spot on the right-hand copy: ${JSON.stringify(spot)}`);
+			await page.mouse.click(spot.x, spot.y);
+			await pause(300);
+			const chosen = await view.shot('inserts-chosen');
+			check(/1 chosen/.test(await view.info()), `a click should choose the copy: ${await view.info()}`);
+			const [r0] = at(spot.x, spot.y), [r1] = chosen.at(spot.x, spot.y);
+			check(r1 > r0 + 20, `the chosen copy should be tinted: red ${r0} -> ${r1}`);
+
+			const drag = async (from, to, escape = false) => {
+				await page.mouse.move(from.x, from.y);
+				await page.mouse.down();
+				for (let i = 1; i <= 6; i++) {
+					await page.mouse.move(from.x + (to.x - from.x) * i / 6, from.y + (to.y - from.y) * i / 6);
+					if (escape && i === 4)
+						await page.keyboard.press('Escape');
+				}
+				await page.mouse.up();
+				await pause(300);
+			};
+			// across the floor: its height stays, it goes right, the other copy stays put
+			await drag(spot, {x: spot.x + 30, y: spot.y});
+			const moved = placed.at(-1), t = moved?.placements[0]?.transform;
+			check(placed.length === 1 && moved.label === 'Move' && moved.placements.length === 1 && moved.placements[0].instance === right, `one move of the right copy: ${JSON.stringify(placed)}`);
+			check(t && t[9] > 10.5 && Math.abs(t[11]) < 1e-6, `it should move right across the floor, not up: ${t?.slice(9)}`);
+
+			// a drag given up with Escape sends nothing
+			await drag(spot, {x: spot.x + 40, y: spot.y + 20}, true);
+			check(placed.length === 1, `a drag given up should send nothing: ${placed.length} edits`);
+
+			// the handle's middle is the bright dot (away from the corner's axes, whose letters are white too), and its Z arrow the blue
+			// above it: dragged further along itself, it raises the copy
+			const middle = shot => {
+				let dot, best = 0;
+				for (let y = 0; y < height; y++)
+					for (let x = 0; x < width; x++) {
+						const [r, g, b] = shot.at(x, y), v = Math.min(r, g, b);
+						if (v > 225 && v > best && !(x > width - 90 && y < 90))
+							best = v, dot = {x, y};
+					}
+				return dot;
+			};
+			let shot = await view.shot('inserts-handle'), dot = middle(shot);
+			let arrow, far = 0;
+			for (let y = dot ? dot.y - 60 : 0; dot && y < dot.y - 20; y++)
+				for (let x = dot.x - 40; x <= dot.x + 40; x++) {
+					const [r, g, b] = shot.at(x, y), d = Math.hypot(x - dot.x, y - dot.y);
+					if (Math.abs(r - 83) < 30 && Math.abs(g - 155) < 30 && b > 215 && d > 30 && d < 60 && d > far)
+						far = d, arrow = {x, y};
+				}
+			check(arrow, `the handle's Z arrow should be above its middle: dot ${JSON.stringify(dot)}`);
+			if (arrow) {
+				const along = {x: (arrow.x - dot.x) / far, y: (arrow.y - dot.y) / far};
+				await drag(arrow, {x: arrow.x + along.x * 30, y: arrow.y + along.y * 30});
+				const raised = placed.at(-1).placements[0]?.transform;
+				check(placed.length === 2 && raised && raised[11] > 0.5 && Math.abs(raised[9] - t[9]) < 1e-6, `the Z arrow should raise it, and only that: ${raised?.slice(9)}`);
+			}
+
+			// undone, as the extension sends back the transforms it had: drawn where it was
+			await view.send({command: 'placements', transforms: message.instances.map(i => [i.transform.x, i.transform.y, i.transform.z, i.transform.w].flatMap(c => [c.x, c.y, c.z]))});
+			await pause(300);
+			// (the same picture as when it was chosen, but for the handle's part the pointer is over)
+			await page.mouse.move(5, height - 40);
+			await pause(300);
+			const undone = await view.shot('inserts-undone');
+			let differ = 0;
+			for (let y = 0; y < height; y++)
+				for (let x = 0; x < width; x++)
+					differ += chosen.at(x, y).reduce((d, v, i) => d + Math.abs(v - undone.at(x, y)[i]), 0) > 60 ? 1 : 0;
+			check(differ < width * height * 0.01, `undone, the copy should be drawn where it was: ${differ} pixels differ`);
+
+			// the Z ring (the blue round it, its near half below the middle) dragged round: a turn about Z, about the middle of the copy
+			shot = undone;
+			dot = middle(shot);
+			let ring;
+			for (let y = dot ? dot.y + 20 : height; y < height; y++)
+				for (let x = 0; x < width; x++) {
+					const [r, g, b] = shot.at(x, y), d = Math.hypot(x - dot.x, y - dot.y);
+					// (away from the other rings, which cross it)
+					const clear = () => [...Array(21)].every((_, i) => [...Array(21)].every((_, j) => {
+						const [r, g, b] = shot.at(Math.min(width - 1, Math.max(0, x + i - 10)), Math.min(height - 1, Math.max(0, y + j - 10)));
+						return !(g > 120 && g > r + 40 && g > b + 40) && !(r > 150 && r > g + 60 && r > b + 60);
+					}));
+					if (!ring && Math.abs(r - 83) < 30 && Math.abs(g - 155) < 30 && b > 215 && d > 90 && d < 150 && clear())
+						ring = {x, y, d};
+				}
+			check(ring, 'the Z ring should be below the middle of the handle');
+			if (ring) {
+				const n = placed.length, tangent = {x: -(ring.y - dot.y) / ring.d, y: (ring.x - dot.x) / ring.d};
+				await drag(ring, {x: ring.x + tangent.x * 40, y: ring.y + tangent.y * 40});
+				const turn = placed.at(-1), m = turn?.placements[0]?.transform;
+				const centre = m && [0, 1, 2].map(k => m[k] * 2.5 + m[3 + k] * 2.5 + m[6 + k] * 2.5 + m[9 + k]);
+				check(placed.length === n + 1 && turn.label === 'Rotate' && Math.abs(m[1]) > 0.05 && Math.abs(m[2]) < 1e-6 && Math.abs(m[8] - 1) < 1e-6 && Math.abs(Math.hypot(m[0], m[1]) - 1) < 1e-6,
+					`the Z ring should turn the copy about Z: ${JSON.stringify(m)}`);
+				check(centre && Math.hypot(centre[0] - 12.5, centre[1] - 2.5, centre[2] - 2.5) < 1e-4, `turned about its middle, which stays at (12.5, 2.5, 2.5): ${centre}`);
+			}
+			await page.keyboard.press('Escape');
+			await pause(100);
+			check(!/chosen/.test(await view.info()), `Escape should choose none: ${await view.info()}`);
+			console.log(`choose and move: tinted red ${r0} -> ${r1}, moved to x ${t?.[9].toFixed(2)}, raised ${placed[1]?.placements[0].transform[11].toFixed(2)}, turned ${(Math.atan2(placed[2]?.placements[0].transform[1], placed[2]?.placements[0].transform[0]) * 180 / Math.PI).toFixed(1)}°`);
 		}
 
 		//--- G-code: three layers of top infill zigzagging over a square, each move drawn as its bead in the feature's colour ---
@@ -178,6 +290,30 @@ function png2x2() {
 			const z = Number(/^\(([^)]*)\)/.exec(tip)?.[1].split(',')[2]);
 			check(z > 0.4 && z <= 0.6 + 1e-4, `the bead under the cursor should be in the top layer: z ${z}`);
 			console.log(`G-code: ${info}`);
+
+			// the drawing sequence: playing draws the print from its first move, so after a moment less of it is red than when all is drawn
+			const reds = async () => {
+				const {at} = await view.shot('gcode-seq');
+				let n = 0;
+				for (let y = 0; y < height; y += 4)
+					for (let x = 0; x < width; x += 4) {
+						const [r, g, b] = at(x, y);
+						n += r > 1.6 * g && r > 1.6 * b ? 1 : 0;
+					}
+				return n;
+			};
+			const all = await reds();
+			await view.page.mouse.click(40, H - 40, {button: 'right'});
+			await pause(500);
+			await view.page.click('.cascade-button[data-id=sequence]');
+			await pause(300);
+			await view.page.click('.cascade-button[data-id=sequence-play]');
+			await pause(1500);
+			await view.page.click('.cascade-button[data-id=sequence-play]');
+			await pause(300);
+			const part = await reds();
+			check(all > 0 && part < all * 0.6 && part > 0, `a print being drawn should show part of its beads: ${part} of ${all} red samples`);
+			console.log(`drawing sequence: ${part} of ${all} red samples after 1.5 s of play`);
 		}
 	} finally {
 		await view.close();

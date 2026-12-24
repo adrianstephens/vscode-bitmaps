@@ -3,15 +3,18 @@
 // The floor is not part of the model -- it never enters the field, the bounding box or the voxel cache -- so what it
 // has to get right is narrow: be exactly where it says, refuse the rays that do not hit it, and stop drawing a level
 // of grid once its lines are closer together than a pixel.
-const fs = require('fs');
 const { makeMap } = require('./glsl.js');
+const { asset } = require('./pagehost.js');
 
 let bad = 0;
 const check = (ok, msg) => { if (!ok) { console.log(`   FAIL: ${msg}`); bad++; } };
 
-const TEMPLATE = fs.readFileSync(__dirname + '/../assets/floor.frag', 'utf8');
+// the raymarcher with floor.glsl included (floorFade is the raymarcher's own)
+const TEMPLATE = asset('sdf.frag');
+// a function of the template: where it is defined (a type and its name at the start of a line), not where it is called
 function fromTemplate(name) {
-	const at = TEMPLATE.indexOf(`${name}(`);
+	const def = new RegExp(`^\\w+\\s+${name}\\(`, 'm').exec(TEMPLATE);
+	const at = def ? def.index + def[0].length - name.length - 1 : -1;
 	if (at < 0)
 		throw new Error(`${name} is not in the template`);
 	const start = TEMPLATE.lastIndexOf('\n', TEMPLATE.lastIndexOf('\n', at) - 1) + 1;

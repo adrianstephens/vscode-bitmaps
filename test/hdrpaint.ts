@@ -65,7 +65,7 @@ const W = 700, H = 500, w = 100, h = 80;
 	p = await pixel(w - 1 - 50, 40);
 	check(near(p, [2, 2, 2, 1], 1e-3), `a flip keeps them too (${p})`);
 
-	await inPage(`mode.view.exposure = -3; mode.redraw();`);
+	await inPage(`mode.values.exposure = -3; mode.redraw();`);
 	p = await pixel(w - 1 - 50, 40);
 	check(near(p, [2, 2, 2, 1], 1e-3), `exposure changes only how it is seen (${p})`);
 

@@ -1,153 +1,52 @@
-// The .scad viewer: it parses and evaluates the document into a field, generates the raymarcher for that field, and
-// hands it to the page. It is a custom *text* editor, so the document is the ordinary TextDocument: typing in it (or
-// in a text editor beside it) re-renders, and nothing is written back.
+// The .scad commands: a file opened in the mesh viewer beside its text (its 'scad.viewer' view, see MeshViewer.tsx, which draws it as
+// its field or its solids and follows its text), its mesh made for saving, and its CSG tree written out.
 import * as vscode from 'vscode';
-import * as webview from '@isopodlabs/vscode_utils/webview';
 import * as path from 'path';
 
-import { files, setActiveViewer, readShader, digitAtlas } from './extension';
-import { webviewPage } from './BitmapViewer';
-import type { MessageOut, MessageIn } from '../webview/sdfViewer';
+import { files } from './extension';
 import { parse } from './scad/parser';
-import { evaluate, evaluateCsg } from './scad/evaluate';
-import { renderScad } from './scad/render';
+import { evaluateCsg } from './scad/evaluate';
+import { evaluate, solidsOf } from './scad/field';
 import { localFonts } from './fonts';
 import * as SDF from './scad/sdf';
 import { float4 } from '@isopodlabs/maths/vector';
-import { Yielder } from '@isopodlabs/binary_bitmaps';
+import { withProgress } from '@isopodlabs/vscode_utils/progress';
 
-import { modelOf, checkMesh, fillHoles, mesher, type Material } from '@isopodlabs/binary_meshes';
+import { checkMesh, fillHoles, mesher, type Material, type Model } from '@isopodlabs/binary_meshes';
 import { MeshViewerProvider } from './MeshViewer';
 
-const DEBOUNCE = 250;		// ms of quiet before a keystroke is evaluated
-
-class ScadViewer extends webview.Panel<MessageOut, MessageIn> {
-	private pendingRender?:	ReturnType<typeof setTimeout>;
-	private disposed	= false;
-	private watch:		vscode.Disposable;
-	// a render that waits on a surface()'s PNG can be overtaken by a later edit's, and only the latest is drawn
-	private renders		= 0;
-	// a module the menu asked to run, called after the file's own text; the file draws nothing itself when it is offered
-	private run?:		string;
-	// what the files this document reads amount to, so an edit does not rebuild an imported mesh that has not changed
-
-	constructor(webviewPanel: vscode.WebviewPanel, assets: webview.Assets, public document: vscode.TextDocument) {
-		super(webviewPanel, assets);
-
-		webviewPanel.webview.options = {enableScripts: true, localResourceRoots: assets.localRoots()};
-		webviewPanel.webview.html = webviewPage(webviewPanel, assets, name => this.webviewUri(name), 'out/webview/sdf.js', `OpenSCAD · ${path.basename(document.uri.fsPath)}`, [
-			<div id="main">
-				<canvas id="viewport" />
-				<div id="scad-tooltip" class="hidden" />
-				<div id="scad-info" />
-				<pre id="scad-error" class="hidden" />
-			</div>,
-		], 'tensors', ['assets/scad.css']);
-
-		this.watch = vscode.workspace.onDidChangeTextDocument(event => {
-			if (event.document === this.document) {
-				if (this.pendingRender)
-					clearTimeout(this.pendingRender);
-				this.pendingRender = setTimeout(() => {
-					this.pendingRender = undefined;
-					if (!this.disposed)
-						this.render();
-				}, DEBOUNCE);
-			}
-		});
+// the .scad file a command is for: the one it was given (from the title menu), or the active tab's
+function scadFile(uri: vscode.Uri | undefined, what: string) {
+	if (!uri) {
+		const tab = vscode.window.tabGroups.activeTabGroup.activeTab?.input;
+		uri = tab instanceof vscode.TabInputCustom || tab instanceof vscode.TabInputText
+			? tab.uri : vscode.window.activeTextEditor?.document.uri;
 	}
-
-	dispose() {
-		this.disposed = true;
-		this.watch.dispose();
-		if (this.pendingRender)
-			clearTimeout(this.pendingRender);
-	}
-
-
-	// what the current text says the model is
-	private async render() {
-		const which		= ++this.renders;
-		try {
-			const {run, names, drawn, model} = await renderScad(this.document.getText(), this.document.uri.fsPath, files, this.run, () => which !== this.renders || this.disposed);
-			this.run = run;
-			// a text that draws something of itself has no need of the modules to be offered, unless one is being run
-			this.postMessage({command: 'modules', names: !drawn || run ? names : [], running: run});
-			if (model)
-				this.postMessage({command: 'sdf', ...model});
-		} catch (error: any) {
-			this.postMessage({command: 'error', message: `${error?.message ?? error}`});
-		}
-	}
-
-
-	async command(message: MessageOut) {
-		switch (message.command) {
-			case 'getShaders':
-				return {
-					vert:	await readShader(this.localUri('assets/sdf.vert')),
-					lib:	await readShader(this.localUri('assets/sdflib.frag')),
-					frag:	(await readShader(this.localUri('assets/sdf.frag'))).replace('//@floor', await readShader(this.localUri('assets/floor.frag'))),
-					pick:	await readShader(this.localUri('assets/sdfpick.frag')),
-				};
-
-			// undefined when no usable font is installed, in which case the floor simply goes without numbers
-			case 'getGlyphs':
-				return digitAtlas();
-
-			case 'run':
-				this.run = message.name;
-				this.render();
-				break;
-
-			case 'ready':
-				this.render();
-				break;
-
-			case 'error':
-				vscode.window.showErrorMessage(`OpenSCAD: ${message.message}`);
-				break;
-		}
-	}
+	if (uri?.fsPath.endsWith('.scad'))
+		return uri;
+	vscode.window.showErrorMessage(`${what}: open a .scad file first.`);
 }
 
-export class ScadViewerProvider implements vscode.CustomTextEditorProvider {
-	private readonly assets: webview.Assets;
-	private active: ScadViewer | undefined;
-
-	constructor(context: vscode.ExtensionContext) {
-		this.assets = new webview.Assets(context.extensionUri);
-		context.subscriptions.push(
-			vscode.window.registerCustomEditorProvider('scad.viewer', this, {webviewOptions: {retainContextWhenHidden: true}, supportsMultipleEditorsPerDocument: true}),
-			// the preview is opened beside the text rather than instead of it, so the file stays editable; as a preview
-			// tab it is replaced by the next file opened there rather than piling up
-			vscode.commands.registerCommand('scad.openPreview', async (uri?: vscode.Uri) => {
-				const target = uri ?? vscode.window.activeTextEditor?.document.uri;
-				if (target)
-					await vscode.commands.executeCommand('vscode.openWith', target, 'scad.viewer', {viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true});
-			}),
-		);
-	}
-
-	async resolveCustomTextEditor(document: vscode.TextDocument, webviewPanel: vscode.WebviewPanel) {
-		await localFonts();
-		const editor = new ScadViewer(webviewPanel, this.assets, document);
-		const activate = () => {
-			this.active = editor;
-			setActiveViewer(editor);
-		};
-		activate();
-
-		webviewPanel.onDidDispose(() => {
-			editor.dispose();
-			if (this.active === editor)
-				this.active = undefined;
-		});
-		webviewPanel.onDidChangeViewState(event => {
-			if (event.webviewPanel.active)
-				activate();
-		});
-	}
+export function scadCommands(context: vscode.ExtensionContext) {
+	context.subscriptions.push(
+		// the viewer is opened beside the text rather than instead of it, so the file stays editable; as a preview tab it is replaced by
+		// the next file opened there rather than piling up
+		vscode.commands.registerCommand('scad.openPreview', async (uri?: vscode.Uri) => {
+			const target = uri ?? vscode.window.activeTextEditor?.document.uri;
+			if (target)
+				await vscode.commands.executeCommand('vscode.openWith', target, 'scad.viewer', {viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true});
+		}),
+		vscode.commands.registerCommand('scad.openMesh', (uri?: vscode.Uri) => {
+			uri = scadFile(uri, 'Mesh');
+			if (uri)
+				exportMesh(uri);
+		}),
+		vscode.commands.registerCommand('scad.exportCsg', (uri?: vscode.Uri) => {
+			uri = scadFile(uri, 'Export CSG');
+			if (uri)
+				exportCsg(uri, vscode.Uri.file(uri.fsPath.substring(0, uri.fsPath.length - 5) + '.csg'));
+		}),
+	);
 }
 
 // The file's materials as a mesh file gives them: each colour (with its alpha), and the rest of what the viewer draws it
@@ -169,6 +68,7 @@ export async function exportMesh(target: vscode.Uri) {
 	const document = await vscode.workspace.openTextDocument(target);
 
 	try {
+		await localFonts();
 		// a final export, not the live preview -- OpenSCAD's own $preview is false for this too
 		const file		= await files.with(() => parse(document.getText(), target.fsPath, files));
 		const result	= await files.with(() => evaluate(file, target.fsPath, files, {$preview: false}));
@@ -202,27 +102,13 @@ export async function exportMesh(target: vscode.Uri) {
 		// only a file with a color() (or a $ material) in it has anything to say about colour
 		const palette	= sdf.materials();
 		const materials	= palette.length > 1;
-		// (the notification's bar goes by increments, of the share of the stage that is done since the last)
-		const reporter = (progress: vscode.Progress<{message?: string; increment?: number}>) => {
-			let shown = 0, digits = 1;
-			return (message: string, fraction?: number) => {
-				const percent = fraction === undefined ? shown : fraction * 100;
-				if (Math.floor(percent * digits) === Math.floor(shown * digits))
-					digits *= 10;
-				else if (digits > 100)
-					digits /= 10;
-				progress.report({message: fraction === undefined ? message : `${message} ${Math.floor(percent * digits) / digits}%`, increment: Math.max(0, percent - shown)});
-				shown = Math.max(shown, percent);
-			};
-		};
-		const meshed	= await vscode.window.withProgress({location: vscode.ProgressLocation.Notification, title: 'Meshing', cancellable: true}, (progress, token) =>
+		const meshed	= await withProgress('Meshing', progress =>
 			mesher.meshAdaptive(sdf, {
 				materials,
 				// the smallest cells, a few times the tolerance
 				cells: Math.min(8192, Math.max(256, Math.ceil(longest / (picked.tolerance * 4)))),
 				tolerance: picked.tolerance,
-				progress: reporter(progress),
-				yield: Yielder(15, () => token.isCancellationRequested)
+				progress,
 			})
 		);
 
@@ -232,9 +118,7 @@ export async function exportMesh(target: vscode.Uri) {
 		// A cube holds one vertex, so where the surface passes through it twice (a filament, a sheet thinner than the cube, a
 		// pinch) the mesh is left with holes and folds. Shut the holes; what is left is the folds.
 		const openBefore = checkMesh(meshed).open;
-		const mesh = await vscode.window.withProgress({location: vscode.ProgressLocation.Notification, title: 'Filling holes', cancellable: true}, (progress, token) =>
-			fillHoles(meshed, {progress: reporter(progress), yield: Yielder(15, () => token.isCancellationRequested)})
-		) as typeof meshed;
+		const mesh = await withProgress('Filling holes', progress => fillHoles(meshed, {progress})) as typeof meshed;
 
 		// the materials the faces have, in the order of the palette, and no others
 		const used = materials ? palette.map((_, i) => i).filter(i => mesh.faceMaterials!.includes(i)) : [];
@@ -242,10 +126,20 @@ export async function exportMesh(target: vscode.Uri) {
 		if (materials)
 			mesh.faceMaterials = mesh.faceMaterials!.map(m => index.get(m) ?? -1);
 		const fns = used.filter(i => palette[i].colorFn).length;
-		const model = modelOf(mesh, path.basename(target.fsPath, '.scad'));
-		model.materials = used.map(i => meshMaterial(palette[i], i));
-		model.unit = 'mm';
+		const solids = solidsOf(mesh, sdf.root, path.basename(target.fsPath, '.scad'));
+		const objects = solids.map(({name, mesh}) => ({name, mesh, children: [], metadata: {}, properties: {}}));
+		const model: Model = {
+			unit:		'mm',
+			metadata:	{},
+			materials:	used.map(i => meshMaterial(palette[i], i)),
+			textures:	[],
+			objects,
+			build:		objects.map(object => ({object})),
+			extras:		{},
+		};
 		let extra = used.length ? ` in ${used.length} material${used.length > 1 ? 's' : ''}` : '';
+		if (solids.length > 1)
+			extra += `, as ${solids.length} objects (${solids.map(s => s.name).join(', ')})`;
 		if (fns)
 			extra += ` (${fns > 1 ? `${fns} colours that are` : 'a colour that is'} a function of the point, as one colour each)`;
 
@@ -272,6 +166,8 @@ export async function exportMesh(target: vscode.Uri) {
 			vscode.window.showInformationMessage(`${summary}. Closed surface, volume ${stats.volume.toFixed(1)} mm³.`);
 
 	} catch (error: any) {
+		if (error instanceof vscode.CancellationError)
+			return;
 		if (error instanceof mesher.TooFine)
 			vscode.window.showErrorMessage(`Mesh: this model is too detailed to mesh that finely (${error.message}). Try a coarser setting.`);
 		else
@@ -293,4 +189,3 @@ export async function exportCsg(target: vscode.Uri, destination: vscode.Uri) {
 		vscode.window.showErrorMessage(`Export CSG: ${error?.message ?? error}`);
 	}
 }
-export const zzProbe = 1;

@@ -4,11 +4,10 @@
 // Nothing here touches the DOM, so it can be run (and tested) outside a webview.
 
 import { float2, float3x3 } from '@isopodlabs/maths/vector';
-import { curveFlatten, curveVertex } from '@isopodlabs/binary_fonts/curves';
+import { curveFlatten, curveVertex } from '@isopodlabs/planar';
 
-import { Pixels, imageRect, readRect } from '../common/opengl.ts';
-import { clamp } from '../common/colour.ts';
-import { Shape, signedDistance, roundOut, warpPixels } from './raster.ts';
+import { Pixels, readRect, pixelsFrom } from '../common/pixels.ts';
+import { Shape, signedDistance, roundOut, warpPixels, maskExtent } from './raster.ts';
 import { type Carry, carriedBounds, shiftCarry } from '../common/transformbox.ts';
 
 // how a new selection joins the one there is
@@ -17,14 +16,14 @@ export type SelectMode = 'replace' | 'add' | 'subtract' | 'intersect';
 const SUB = 4;	// sub-scanlines a pixel row is sampled at, for antialiasing
 
 export class Selection extends Shape {
-	private loops?: number[][];
+	private loops?: float2[][];
 
 	// `mask` is the coverage of each pixel of the box, row by row; without one the whole box is selected
 	constructor(area: float2.extent, mask?: Uint8ClampedArray<ArrayBuffer>) {
 		super(area, mask);
 	}
 
-	bounds() {
+	bounds(): float2.extent {
 		return this;
 	}
 
@@ -44,20 +43,15 @@ export class Selection extends Shape {
 			out[i] = fn(i);		// (which the array clamps to 0..255, and rounds)
 		return new Selection(area, out).trimmed();
 	}
+	// (x, y in the picture)
 	static fromFunc2(area: float2.extent, fn: (x: number, y: number) => number) {
-		const size		= area.size();
-		const length	= size.x * size.y;
-		const out		= new Uint8ClampedArray(length);
-		for (let y = 0, i = 0; y < size.y; y++)
-			for (let x = 0; x < size.x; x++)
-				out[i++] = fn(x, y);		// (which the array clamps to 0..255, and rounds)
-		return new Selection(area, out).trimmed();
+		const {x: left, y: top} = area.min, {x: width, y: height} = area.size();
+		return new Selection(area, pixelsFrom(Uint8ClampedArray, width, height, (x, y) => fn(x + left, y + top)).data).trimmed();
 	}
 
 	// the inside of closed polygons (a pixel is inside where the winding number is not zero, so holes need the opposite
 	// direction), within a width x height image; undefined if nothing is
 	static fromPolygons(contours: ArrayLike<float2>[], size: float2) {
-		const {x: width, y: height} = size;
 		type Edge = {x0: number, y0: number, x1: number, y1: number, dir: number};
 		const edges: Edge[] = [];
 		const box = new float2.extent;
@@ -143,27 +137,14 @@ export class Selection extends Shape {
 		if (ext.empty())
 			return undefined;
 
-		const {x: w, y: h} = ext.size();
-		const mask = new Uint8ClampedArray(w * h);
-		for (let y = 0; y < h; y++) {
-			const y1 = y + ext.min.y;
-			for (let x = 0; x < w; x++) {
-				const x1 = x + ext.min.x;
-				const a = current.at(x1, y1), c = other.at(x1, y1);
-				mask[y * w + x] = mode === 'add' ? Math.max(a, c) : mode === 'subtract' ? Math.round(a * (255 - c) / 255) : Math.min(a, c);
-			}
-		}
-		return new Selection(ext, mask).trimmed();
+		return	mode === 'add'		? Selection.fromFunc2(ext, (x, y) => Math.max(current.at(x, y), other.at(x, y)))
+			:	mode === 'subtract' ? Selection.fromFunc2(ext, (x, y) => Math.round(current.at(x, y) * (255 - other.at(x, y)) / 255))
+			:	Selection.fromFunc2(ext, (x, y) => Math.min(current.at(x, y), other.at(x, y)));
 	}
 
 	// everything in a width x height image that this is not
 	invert(size: float2) {
-		const {x: width, y: height} = size;
-		const mask = new Uint8ClampedArray(width * height);
-		for (let y = 0; y < height; y++)
-			for (let x = 0; x < width; x++)
-				mask[y * width + x] = 255 - this.at(x, y);
-		return new Selection(imageRect({width, height}), mask).trimmed();
+		return Selection.fromFunc2(new float2.extent(float2(0,0), size), (x, y) => 255 - this.at(x, y));
 	}
 
 	// the coverage of each pixel as `cover` makes it from the signed distance of its centre from the edge (negative inside)
@@ -181,19 +162,9 @@ export class Selection extends Shape {
 		if (!mask)
 			return this.empty() ? undefined : this;
 		const w = this.width, h = this.height;
-		let x0 = w, y0 = h, x1 = 0, y1 = 0;
-		for (let y = 0; y < h; y++)
-			for (let x = 0; x < w; x++)
-				if (mask[y * w + x]) {
-					x0 = Math.min(x0, x); x1 = Math.max(x1, x + 1);
-					y0 = Math.min(y0, y); y1 = Math.max(y1, y + 1);
-				}
-		if (x1 <= x0)
-			return undefined;
-		if (x0 === 0 && y0 === 0 && x1 === w && y1 === h)
-			return this;
-		const part = new float2.extent(float2(x0, y0), float2(x1, y1));
-		return new Selection(part.translate(this.min), readRect(Pixels(mask, w, h, 1), part));
+		const part = maskExtent(w, h, mask);
+		if (part)
+			return new Selection(part.translate(this.min), readRect(Pixels(mask, w, h, 1), part));
 	}
 
 	// A selection that is a whole box (no pixel of it partly selected)
@@ -222,12 +193,12 @@ export class Selection extends Shape {
 	}
 	
 
-	// The edge between what is more than half selected and what is not, as closed loops of pixel corners: [x0, y0, x1, y1, ...]
+	// The edge between what is more than half selected and what is not, as closed loops of pixel corners
 	outline() {
 		if (this.loops)
 			return this.loops;
 		if (!this.mask)
-			return this.loops = [[this.min.x, this.min.y, this.max.x, this.min.y, this.max.x, this.max.y, this.min.x, this.max.y]];
+			return this.loops = [this.corners()];
 
 		const {x: l, y: t} = this.min, w = this.width, h = this.height, mask = this.mask;
 		const inside = (x: number, y: number) => x >= 0 && y >= 0 && x < w && y < h && mask[y * w + x] >= 128;
@@ -246,10 +217,10 @@ export class Selection extends Shape {
 			}
 
 		const dx = [0, 1, 0, -1, 0], dy = [0, 0, 1, 0, -1];
-		const loops: number[][] = [];
+		const loops: float2[][] = [];
 		for (const [key] of out) {
 			while (out.get(key)) {
-				const loop: number[] = [];
+				const loop: float2[] = [];
 				let x = key % stride, y = Math.floor(key / stride), last = 0;
 				for (;;) {
 					const dirs = out.get(y * stride + x) ?? 0;
@@ -259,7 +230,7 @@ export class Selection extends Shape {
 					const pick = last && (dirs & last) ? last : dirs & -dirs;
 					out.set(y * stride + x, dirs & ~pick);
 					if (pick !== last)
-						loop.push(l + x, t + y);
+						loop.push(float2(l + x, t + y));
 					last = pick;
 					const d = 1 + Math.log2(pick);
 					x += dx[d]; y += dy[d];

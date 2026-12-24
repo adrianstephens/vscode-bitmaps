@@ -26,10 +26,14 @@
 		"node_modules/@isopodlabs/dwg/dist/**/*.js",
 		"node_modules/@isopodlabs/maths/dist/*.js",
 		"node_modules/@isopodlabs/maths/esm/*.js",
+		"node_modules/@isopodlabs/planar/dist/*.js",
+		"node_modules/@isopodlabs/planar/esm/*.js",
 		"node_modules/@isopodlabs/utilities/dist/*.js",
+		"node_modules/@isopodlabs/utilities/esm/*.js",
 		"node_modules/@isopodlabs/vscode_utils/dist/**/*.js",
 		"node_modules/@isopodlabs/vscode_utils/assets",
 		"node_modules/@isopodlabs/tison/dist/**/*.js",
+		"node_modules/@isopodlabs/*/package.json",
 		"out/**/*.js",
 		"assets",
 		"LICENSE.txt",
@@ -103,7 +107,14 @@
 					},
 					{
 						"filenamePattern": "*.dcm"
-					},
+					}
+				]
+			},
+			{
+				"viewType": "dicomdir.viewer",
+				"displayName": "DICOMDIR Series",
+				"priority": "default",
+				"selector": [
 					{
 						"filenamePattern": "DICOMDIR"
 					}
@@ -199,7 +210,7 @@
 			},
 			{
 				"viewType": "scad.viewer",
-				"displayName": "OpenSCAD SDF Viewer",
+				"displayName": "OpenSCAD Viewer",
 				"priority": "option",
 				"selector": [
 					{
@@ -225,6 +236,61 @@
 				"icon": "$(screen-normal)"
 			},
 			{
+				"command": "mesh.viewSolids",
+				"title": "View Solids",
+				"category": "Mesh",
+				"icon": "$(symbol-structure)"
+			},
+			{
+				"command": "mesh.fit",
+				"title": "Fit to Window",
+				"icon": "$(screen-normal)"
+			},
+			{
+				"command": "mesh.slice",
+				"title": "Slice to G-code",
+				"category": "Mesh",
+				"icon": "$(layers)"
+			},
+			{
+				"command": "mesh.print",
+				"title": "Print G-code over Serial Port",
+				"category": "Mesh",
+				"icon": "$(play)"
+			},
+			{
+				"command": "mesh.printToSD",
+				"title": "Send G-code to the Printer's SD Card",
+				"category": "Mesh",
+				"icon": "$(save)"
+			},
+			{
+				"command": "mesh.printControl",
+				"title": "Pause or Cancel Print",
+				"category": "Mesh"
+			},
+			{
+				"command": "mesh.headset",
+				"title": "Show in Headset",
+				"category": "Mesh",
+				"icon": "$(broadcast)"
+			},
+			{
+				"command": "mesh.headsetStop",
+				"title": "Stop Showing in Headset",
+				"category": "Mesh"
+			},
+			{
+				"command": "svg.fit",
+				"title": "Fit to Window",
+				"icon": "$(screen-normal)"
+			},
+			{
+				"command": "svg.openText",
+				"title": "Open SVG Text in the SVG Editor",
+				"category": "SVG"
+			},
+			{
 				"command": "gguf.previousSlice",
 				"title": "GGUF: Previous Slice",
 				"icon": "$(chevron-left)"
@@ -236,7 +302,7 @@
 			},
 			{
 				"command": "scad.openPreview",
-				"title": "Open SDF Preview to the Side",
+				"title": "Open Preview to the Side",
 				"icon": "$(preview)"
 			},
 			{
@@ -248,6 +314,12 @@
 				"command": "scad.exportCsg",
 				"title": "Export CSG…",
 				"icon": "$(file-code)"
+			},
+			{
+				"command": "bitmap.print",
+				"title": "Print Image in Browser",
+				"category": "Bitmap",
+				"icon": "$(output)"
 			},
 			{
 				"command": "bitmap.toCubemap",
@@ -351,6 +423,48 @@
 					"group": "file"
 				}
 			],
+			"editor/context": [
+				{
+					"command": "mesh.viewSolids",
+					"when": "resourceExtname == .scad",
+					"group": "navigation@9"
+				},
+				{
+					"command": "mesh.slice",
+					"when": "resourceExtname == .scad",
+					"group": "navigation@9"
+				}
+			],
+			"commandPalette": [
+				{
+					"command": "mesh.slice",
+					"when": "resourceExtname == .scad || activeCustomEditorId == mesh.viewer && resourceExtname != .gcode && resourceExtname != .bgcode"
+				},
+				{
+					"command": "mesh.viewSolids",
+					"when": "resourceExtname == .scad"
+				},
+				{
+					"command": "mesh.print",
+					"when": "activeCustomEditorId == mesh.viewer"
+				},
+				{
+					"command": "mesh.printToSD",
+					"when": "activeCustomEditorId == mesh.viewer"
+				},
+				{
+					"command": "mesh.printControl",
+					"when": "false"
+				},
+				{
+					"command": "mesh.headset",
+					"when": "activeCustomEditorId == mesh.viewer || activeCustomEditorId == scad.viewer"
+				},
+				{
+					"command": "svg.openText",
+					"when": "false"
+				}
+			],
 			"editor/title": [
 				{
 					"command": "scad.openPreview",
@@ -369,7 +483,37 @@
 				},
 				{
 					"command": "bitmap.fit",
-					"when": "activeCustomEditorId == bitmap.viewer || activeCustomEditorId == gguf.viewer || activeCustomEditorId == scad.viewer || activeCustomEditorId == mesh.viewer || activeCustomEditorId == svg.viewer",
+					"when": "activeCustomEditorId == bitmap.viewer || activeCustomEditorId == gguf.viewer",
+					"group": "navigation"
+				},
+				{
+					"command": "mesh.fit",
+					"when": "activeCustomEditorId == scad.viewer || activeCustomEditorId == mesh.viewer",
+					"group": "navigation"
+				},
+				{
+					"command": "mesh.slice",
+					"when": "resourceExtname == .scad || activeCustomEditorId == mesh.viewer && resourceExtname != .gcode && resourceExtname != .bgcode",
+					"group": "navigation"
+				},
+				{
+					"command": "mesh.print",
+					"when": "activeCustomEditorId == mesh.viewer && resourceExtname == .gcode",
+					"group": "navigation"
+				},
+				{
+					"command": "mesh.printToSD",
+					"when": "activeCustomEditorId == mesh.viewer && resourceExtname == .gcode",
+					"group": "navigation"
+				},
+				{
+					"command": "mesh.headset",
+					"when": "activeCustomEditorId == mesh.viewer || activeCustomEditorId == scad.viewer",
+					"group": "navigation"
+				},
+				{
+					"command": "svg.fit",
+					"when": "activeCustomEditorId == svg.viewer",
 					"group": "navigation"
 				},
 				{
@@ -471,6 +615,11 @@
 					"command": "bitmap.flattenImage",
 					"when": "activeCustomEditorId == bitmap.viewer",
 					"group": "4_layers@6"
+				},
+				{
+					"command": "bitmap.print",
+					"when": "activeCustomEditorId == bitmap.viewer",
+					"group": "navigation@0"
 				}
 			]
 		},
@@ -483,11 +632,6 @@
 					"minimum": 16,
 					"maximum": 96,
 					"description": "Size in pixels of the icons in the pop-up (cascade) menus of the editors. Applies to editors opened afterwards."
-				},
-				"bitmaps.deepvecfont.modelFolder": {
-					"type": "string",
-					"default": "",
-					"description": "A folder with encoder.onnx and decoder.onnx, DeepVecFont-v2 cut down to the part that draws letters (made by the export script from its checkpoint). The font editor's Fill missing letters uses it to draw the letters a font has no outlines for, in the style of four it has."
 				},
 				"bitmaps.fontFolders": {
 					"type": "array",
@@ -509,6 +653,374 @@
 					"default": false,
 					"description": "Draw the icons of the pop-up (cascade) menus as glass (the picture behind them blurred and bent at their rims) instead of plain buttons."
 				},
+				"bitmaps.cura.userDir": {
+					"type": "string",
+					"default": "",
+					"description": "Cura's folder of the user's settings for one version (the one with cura.cfg in it), used to slice with the active machine's settings. Empty finds the newest version's in Cura's usual place."
+				},
+				"bitmaps.cura.resourcesDir": {
+					"type": "string",
+					"default": "",
+					"description": "Cura's own resources folder (the one with definitions in it). Empty finds it in Cura's usual install places."
+				},
+				"bitmaps.slice.quality": {
+					"type": "string",
+					"markdownDescription": "Cura's quality profile to slice with, by its type (`standard`, `low`, `super`, ...), in place of the one chosen in Cura. Not set, or one Cura doesn't offer the machine: Cura's."
+				},
+				"bitmaps.slice.layerHeight": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0.01,
+					"default": null,
+					"markdownDescription": "Layer height in mm. Not set: Cura's."
+				},
+				"bitmaps.slice.firstLayerHeight": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0.01,
+					"default": null,
+					"markdownDescription": "First layer's height in mm. Not set: Cura's."
+				},
+				"bitmaps.slice.lineWidth": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0.1,
+					"default": null,
+					"markdownDescription": "Bead width in mm. Not set: Cura's."
+				},
+				"bitmaps.slice.walls": {
+					"type": [
+						"integer",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Walls round every outline. Not set: Cura's."
+				},
+				"bitmaps.slice.infillDensity": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"maximum": 100,
+					"default": null,
+					"markdownDescription": "Sparse infill as a percentage. Not set: Cura's."
+				},
+				"bitmaps.slice.infillPattern": {
+					"type": "string",
+					"enum": [
+						"lines",
+						"zigzag",
+						"grid",
+						"triangles",
+						"cubic",
+						"concentric",
+						"gyroid"
+					],
+					"markdownDescription": "Sparse infill's shape. Not set: Cura's (nearest of these)."
+				},
+				"bitmaps.slice.infillAngle": {
+					"type": [
+						"number",
+						"null"
+					],
+					"default": null,
+					"markdownDescription": "Infill angle in degrees. Not set: Cura's."
+				},
+				"bitmaps.slice.infillOverlap": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"maximum": 100,
+					"default": null,
+					"markdownDescription": "How far infill goes into the innermost wall, as a percentage of the bead width. Not set: Cura's."
+				},
+				"bitmaps.slice.topLayers": {
+					"type": [
+						"integer",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Solid layers under a top surface. Not set: Cura's."
+				},
+				"bitmaps.slice.bottomLayers": {
+					"type": [
+						"integer",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Solid layers over a bottom surface. Not set: Cura's."
+				},
+				"bitmaps.slice.resolution": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Outlines are simplified to within this many mm. Not set: Cura's."
+				},
+				"bitmaps.slice.adhesion": {
+					"type": "string",
+					"enum": [
+						"none",
+						"skirt",
+						"brim",
+						"raft"
+					],
+					"markdownDescription": "What holds the first layer down. Not set: Cura's."
+				},
+				"bitmaps.slice.skirtLines": {
+					"type": [
+						"integer",
+						"null"
+					],
+					"minimum": 1,
+					"default": null,
+					"markdownDescription": "Loops of a skirt. Not set: Cura's."
+				},
+				"bitmaps.slice.skirtGap": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Distance in mm from the part to a skirt. Not set: Cura's."
+				},
+				"bitmaps.slice.brimWidth": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Width in mm of a brim (to the nearest whole loop, one at least). Not set: Cura's."
+				},
+				"bitmaps.slice.raftMargin": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Distance in mm a raft reaches out past the part. Not set: Cura's."
+				},
+				"bitmaps.slice.raftAirGap": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Gap in mm left between a raft and the part on it: more comes off more easily, less holds better. Not set: Cura's."
+				},
+				"bitmaps.slice.support": {
+					"type": "boolean",
+					"markdownDescription": "Support under overhangs: on or off. Not set: Cura's."
+				},
+				"bitmaps.slice.supportAngle": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"maximum": 90,
+					"default": null,
+					"markdownDescription": "Degrees from upright past which a side is held up. Not set: Cura's."
+				},
+				"bitmaps.slice.supportDensity": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"maximum": 100,
+					"default": null,
+					"markdownDescription": "Support's density as a percentage. Not set: Cura's."
+				},
+				"bitmaps.slice.supportPlacement": {
+					"type": "string",
+					"enum": [
+						"buildplate",
+						"everywhere"
+					],
+					"markdownDescription": "Whether support stands only on the bed or on the part too. Not set: Cura's."
+				},
+				"bitmaps.slice.supportXYDistance": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Distance in mm from the part sideways. Not set: Cura's."
+				},
+				"bitmaps.slice.supportTopDistance": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Gap in mm between support and the part above it. Not set: Cura's."
+				},
+				"bitmaps.slice.supportBottomDistance": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Gap in mm between support and the part it stands on. Not set: Cura's."
+				},
+				"bitmaps.slice.curvedTops": {
+					"type": "boolean",
+					"default": false,
+					"markdownDescription": "Tops follow the part: where a surface facing up passes through a layer, that layer's beads are laid up to it, thinner, with the nozzle following the surface, rather than the layer stepping. Smooths gentle slopes and domes, and is how a lithophane gets continuous thickness. Z's jerk and acceleration are raised while such a print runs and set back to the printer's at the end (not if it is stopped part way). Not one of Cura's settings."
+				},
+				"bitmaps.slice.overhangs": {
+					"type": "boolean",
+					"markdownDescription": "Walls hanging out over the layer below are laid slower, the fan up while they are: by how much of a bead hangs out (more than a quarter, a half, three quarters), at a share of the wall's speed for each (`overhang` in the printer file; 0.8, 0.5 and 0.35 unless Cura's). Support under a wall counts as holding it. On unless set off, with Cura's Overhanging Wall Angle and Speeds where the profile uses them."
+				},
+				"bitmaps.slice.seam": {
+					"type": "string",
+					"enum": [
+						"nearest",
+						"random",
+						"back",
+						"corner"
+					],
+					"enumDescriptions": [
+						"Each loop begins where the head is: the quickest, but the seams line up wherever that falls",
+						"Anywhere along each loop, scattered",
+						"At Cura's Z Seam Position (User Specified; Back unless set otherwise), or a corner near it as Seam Corner Preference has it",
+						"At each loop's sharpest corner (as Seam Corner Preference has it, or any), else as back"
+					],
+					"markdownDescription": "Where wall loops begin: the seam, a little blob or gap at each, which lines up from layer to layer. Not set: Cura's Z Seam Alignment."
+				},
+				"bitmaps.slice.gapFill": {
+					"type": "boolean",
+					"markdownDescription": "Where walls come too close to lay both (a shell or feature too thin for another wall each side), that wall is left out there and the gap filled by a bead along its middle as wide as the gap, or two side by side where it is over one and a half beads; gaps under a quarter of a bead are left. Off: walls round every outline, over one another where they meet, and gaps left. Not set: on, as Cura's walls always fit the space (it varies their widths; its Print Thin Walls is about features thinner than a bead, which this covers too)."
+				},
+				"bitmaps.slice.pairWalls": {
+					"type": "boolean",
+					"markdownDescription": "Outer walls laid in pairs of layers, one carrying straight on from the other: a layer ends with the loop round its largest island's outline and the next begins with its own from where that stopped, stepping up with no travel or retraction (or, with `#bitmaps.slice.scarf#`, up the next one's ramp), so half the seams. Not where either loop hangs out over the layer below, is on a curved top or would begin more than a bead away, nor in the first layer or where pieces are printed in turn. Not set: off. Not one of Cura's settings."
+				},
+				"bitmaps.slice.scarf": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Outer walls' seams as scarf joints: each loop's first this many mm laid on a ramp from the layer's bottom up to its top, and its end carried on over the ramp at the top, thinning to nothing, so the seam is a long slope rather than a blob and a gap (as Orca's scarf seam). Not on the first layer, a loop begun at a corner, a wall hanging out or a curved top. Not set or 0: off. Not one of Cura's settings."
+				},
+				"bitmaps.slice.bridges": {
+					"type": "boolean",
+					"markdownDescription": "Skin mostly over open air (less than Cura's Bridge Skin Support Threshold, or half, over the layer below) is laid as a bridge: its lines across the gap from one side that holds it to the other, at the bridge's speed, flow and fan (`bridge` in the printer file; 15 mm/s, 60% and full unless Cura's). A cavity closing in too fast for its walls to hold on (the inside of a dome's top) is bridged straight across once it is no more than 20 mm wide and would close within the bottom layers' thickness, so its ceiling is flat there. On unless set off, with Cura's bridge settings where the profile enables them."
+				},
+				"bitmaps.slice.overhangWidth": {
+					"type": [
+						"boolean",
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Where more than half the outer wall's bead hangs out (with `#bitmaps.slice.overhangs#` on), each stretch of it is widened to bring that share well down, so that more of it rests on the layer below; its outside stays on the part's surface and the inner walls and infill behind it move in. Not set or `true`: up to 1.5 times the nozzle (Cura's Nozzle Size); a number: up to that many mm (never more than twice the nozzle); `false`: no wider. Not one of Cura's settings."
+				},
+				"bitmaps.slice.adaptiveLayers": {
+					"type": "boolean",
+					"markdownDescription": "Layer heights by the part (above the first): each as tall as keeps a face facing down from hanging out more than a share of a bead per layer (`#bitmaps.slice.layerHang#`; where even the thinnest would hang out more, the thinnest, unless it would hang out a whole bead, which no layer can help), and with `#bitmaps.slice.layerCusp#` the steps' depth into sloping faces within it; between `#bitmaps.slice.thinnestLayer#` and `#bitmaps.slice.thickestLayer#`. A layer's top falls on each flat face of a mesh or solid (flat tops, ledges, floors). On unless set off, with the range and topography of Cura's Adaptive Layers where the profile uses them."
+				},
+				"bitmaps.slice.thinnestLayer": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0.01,
+					"default": null,
+					"markdownDescription": "Adaptive layers' thinnest, mm. Not set: Cura's (its layer height less its maximum variation), or 0.05 (0.4 of the layer height, if less)."
+				},
+				"bitmaps.slice.thickestLayer": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0.01,
+					"default": null,
+					"markdownDescription": "Adaptive layers' thickest, mm, laid where nothing asks for thinner (steep sides). Not set: Cura's (its layer height plus its maximum variation), or the layer height."
+				},
+				"bitmaps.slice.layerHang": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"maximum": 1,
+					"default": null,
+					"markdownDescription": "Adaptive layers: the share of a bead a layer may hang out past the one under it on a face facing down. Not set: Cura's (Topography Size over the line width), or a half."
+				},
+				"bitmaps.slice.layerCusp": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "Adaptive layers: the most the steps may cut into a sloping face, mm (a layer h thick steps h cos α into a face α from flat); faces facing up are left to curved tops when those are on. Not set: no limit."
+				},
+				"bitmaps.slice.headClearance": {
+					"type": [
+						"number",
+						"null"
+					],
+					"minimum": 0,
+					"default": null,
+					"markdownDescription": "How much higher in mm one piece of a print may get than another before the head would hit it. With Cura's head polygon (the head's footprint, all of it below the gantry) this is the gantry's height above the nozzle, and Cura's `gantry_height` is used when this is not set; without the polygon it is how far the nozzle's tip reaches below the lowest part of the head (heater block, sock or fan duct). Pieces that stand apart are printed in turn, each up through as many layers as fit under that, at the heights where they are apart and where none of their layers would then need slowing for cooling. Not set (and no Cura gantry height): every layer printed whole."
+				},
+				"bitmaps.printer.port": {
+					"type": "string",
+					"default": "",
+					"markdownDescription": "The serial port to print on (`mesh.print`), such as `/dev/cu.usbserial-2120`. Not set: the one port found, or a choice of them. macOS and Linux only."
+				},
+				"bitmaps.printer.baud": {
+					"type": "number",
+					"default": 115200,
+					"markdownDescription": "The printer's baud rate."
+				},
+				"bitmaps.printer.fasterBaud": {
+					"type": "number",
+					"default": 0,
+					"markdownDescription": "A faster baud rate to ask the printer to change to (`M575`; only some firmware has it, and the printer is left at its own rate if it does not take it). 0: not asked. For example 250000."
+				},
+				"bitmaps.printer.lines": {
+					"type": "number",
+					"default": 4,
+					"markdownDescription": "The most lines sent at once before the printer has answered each (more is faster to the SD card if the printer's input buffer holds it; a printer that loses lines asks for them again, which slows it)."
+				},
+				"bitmaps.printer.bytes": {
+					"type": "number",
+					"default": 200,
+					"markdownDescription": "The most bytes sent at once before they are answered."
+				},
+				"bitmaps.printer.file": {
+					"type": "string",
+					"default": "",
+					"markdownDescription": "A JSON file of the printer's values, laid over those from Cura (or the slicer's own with no Cura); a path may start with `~`, or be relative to the first workspace folder. Same shape as binary_meshes' Printer: `bed {x, y}`, `filament`, `nozzle`, `bedTemp`, `first {nozzle, bed}`, `speed {first, outer, inner, solid, sparse, support, interface, adhesion, travel}` (mm/s), `retract {length, speed, min}`, `cooling {first, full, min, max, fanTime, minTime, minSpeed}` (fan 0 to 1, `full` counted from 0), `acceleration`, `start` and `end` (arrays of G-code lines), `zAxis {speed, jerk, accel}` (the firmware's Z limits, which curved tops keep within and set back at the end), `curving {jerk, accel}` (Z's while a print with curved tops runs; default 2 and 300), `overhang {speed, fan}` (walls hanging out: a share of their speed at each level, as a list, and the fan 0 to 1), `bridge {speed, flow, fan}` (mm/s, a share of the bead's flow, the fan). Any part may be left out."
+				},
 				"scad.libraryPath": {
 					"type": "array",
 					"items": {
@@ -524,29 +1036,33 @@
 		"build": "tsc -b . ./web",
 		"web": "node web/serve.js",
 		"build-web": "node web/build.js",
+		"package": "node packaging/package.js",
 		"watch-web": "node web/build.js --watch",
 		"watch": "tsc -b -watch . ./web",
 		"build-link": "tsc -b ./tsconfig.link.json ./web/tsconfig.link.json",
 		"watch-link": "tsc -b -watch ./tsconfig.link.json ./web/tsconfig.link.json",
-		"link": "npm link @isopodlabs/binary @isopodlabs/binary_archives @isopodlabs/binary_bitmaps @isopodlabs/binary_fonts @isopodlabs/binary_meshes @isopodlabs/binary_ml @isopodlabs/dwg @isopodlabs/maths @isopodlabs/tison @isopodlabs/utilities @isopodlabs/vscode_utils",
-		"update": "npm install @isopodlabs/binary@latest @isopodlabs/binary_bitmaps@latest @isopodlabs/binary_ml@latest @isopodlabs/binary_fonts@latest @isopodlabs/binary_meshes@latest @isopodlabs/maths@latest @isopodlabs/utilities @isopodlabs/vscode_utils@latest"
+		"link": "npm link @isopodlabs/binary @isopodlabs/binary_archives @isopodlabs/binary_bitmaps @isopodlabs/binary_fonts @isopodlabs/binary_meshes @isopodlabs/binary_ml @isopodlabs/dwg @isopodlabs/maths @isopodlabs/planar @isopodlabs/tison @isopodlabs/utilities @isopodlabs/vscode_utils @isopodlabs/xml",
+		"update": "npm install @isopodlabs/binary@latest @isopodlabs/binary_bitmaps@latest @isopodlabs/binary_ml@latest @isopodlabs/binary_fonts@latest @isopodlabs/binary_meshes@latest @isopodlabs/maths@latest @isopodlabs/planar@latest @isopodlabs/utilities @isopodlabs/vscode_utils@latest"
 	},
 	"devDependencies": {
 		"@types/node": "^18",
 		"@types/vscode": "^1.75.0",
+		"@types/webxr": "^0.5.24",
 		"puppeteer-core": "^25.12.0",
-		"typescript": "^5.8.0"
+		"typescript": "^6.0.3"
 	},
 	"dependencies": {
-		"@isopodlabs/binary": "^2.0.0",
+		"@isopodlabs/binary": "^3.0.0",
+		"@isopodlabs/binary_archives": "^0.1.0",
 		"@isopodlabs/binary_bitmaps": "^1.9.1",
 		"@isopodlabs/binary_fonts": "^0.7.0",
 		"@isopodlabs/binary_meshes": "^0.1.0",
 		"@isopodlabs/binary_ml": "^0.1.0",
 		"@isopodlabs/dwg": "file:../../packages/dwg",
 		"@isopodlabs/maths": "^1.0.0",
+		"@isopodlabs/planar": "^0.1.0",
 		"@isopodlabs/tison": "^0.1.0",
-		"@isopodlabs/utilities": "^1.10.0",
+		"@isopodlabs/utilities": "^2.0.0",
 		"@isopodlabs/vscode_utils": "^0.7.0",
 		"@isopodlabs/xml": "^1.2.0"
 	}

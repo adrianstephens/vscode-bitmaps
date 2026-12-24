@@ -38,13 +38,13 @@ export interface CascadeItem {
 	face():				string;				// the inside of the icon, as HTML: see svgFace, valueFace, swatchFace
 	caption():			string;				// shown beside the icon while the pointer is on it
 	children?():		CascadeItem[];		// the strip that comes out of this icon
-	active?():			boolean;			// marked, as the current tool or the chosen option is
+	active?():			boolean | undefined;	// marked, as the current tool or the chosen option is; undefined: not known (as a toggle whose things differ), marked as neither
 	// a click on it, or the right button let go on it: true keeps the menu open; up does what the icon it came out of does when chosen
 	// (true, and nothing done, if that does nothing)
 	select?(up: () => boolean | void | Promise<boolean | void>): boolean | void | Promise<boolean | void>;
 	click?():			boolean | void;		// a click on this icon itself (not on one of its strip's that has no `select`): true if it took the click, which closes the menu
 	wheel?(steps: number): number;			// the wheel turned over it (or over one of its strip's without wheel), with up positive; returns how much of steps was used
-	gauge?():			number;				// where a value falls along the strip that comes out of this icon, drawn as a bar through it: in icons, 0 the middle of the first, 1.5 halfway from the second to the third
+	gauge?():			number | undefined;	// where a value falls along the strip that comes out of this icon, drawn as a bar through it: in icons, 0 the middle of the first, 1.5 halfway from the second to the third (undefined: not known, the bar empty)
 	scrub?(position: number): void;			// the pointer dragged to a place along that strip, in the same terms as gauge
 	hover?(on: boolean): void;				// the pointer has come to rest on this icon, or gone from it to another
 	track?:				number;				// a button this many pixels long along its strip, standing for the whole range of its owner's scrub (see sliderItem): a press on it sets the value there
@@ -86,6 +86,10 @@ export const svgFace = (body: string) =>
 export const valueFace = (label: string, value: string) =>
 	`<span class="cascade-value"><small>${label}</small>${value}</span>`;
 
+// a face for a value not known: a dash, as an indeterminate checkbox has
+export const unknownFace = svgFace('<path d="M4 8h8"/>');
+export const UNKNOWN = '–';
+
 export const swatchFace = (colour: string, second?: string) => second
 	? `<span class="cascade-swatch2"><span style="background:${second}"></span><span style="background:${colour}"></span></span>`
 	: `<span class="cascade-swatch" style="background:${colour}"></span>`;
@@ -97,10 +101,10 @@ export const imgFace = (src: string) => {
 	return `<img class="cascade-img" src="${url.replace(/&/g, '&amp;').replace(/"/g, '&quot;')}" draggable="false" alt="">`;
 };
 
-export function opItem(icon: string, caption: string, run: () => boolean|void, id?: string): CascadeItem {
+export function opItem(face: string, caption: string, run: () => boolean|void, id?: string): CascadeItem {
 	return {
 		id,
-		face:		() => svgFace(icon),
+		face:		() => face,
 		caption:	() => caption,
 		select:		run,
 	};
@@ -119,9 +123,22 @@ export function bind<T, K extends keyof T>(obj: T, name: K): Value<T[K]> {
 	};
 }
 
-// what the items that set a value take
-export interface Options<T> extends Value<T> {
+// what an item shows while no value is set (get gives undefined), as when it is a setting that comes from elsewhere unless it is set here
+export interface Default<T> {
+	get():			T;
+	label:			string;			// whose it is, short, for its icon ('Cura')
+	caption:		string;			// and for captions ("Cura's")
+	unset():		void | boolean;	// no value set, the default's again (what it returns is what set's would be)
+}
+
+// what the items that set a value take: get may give undefined for no value set, shown as the default's, greyed, if there is one (with an
+// icon for it, first in the strip, marked while it is the one, and choosing it unsets), and as not known if not (as for the things
+// selected differing)
+export interface Options<T> extends Value<T|undefined> {
+	get():			T | undefined;
+	set(v: T):		void | boolean;					// as Value's
 	caption:		string;
+	default?:		Default<T>;
 	preview?(v: T | undefined): void;
 	main?:			Partial<CascadeItem>;			// in place of what the item would have
 	children?: (v: T) => Partial<CascadeItem>;		// in place of what the preset or choice of v would have
@@ -133,9 +150,33 @@ const setter = <T>(o: Options<T>) => (v: T) => {
 	o.preview?.(v);
 };
 // shown while pointed at
-const hoverer = <T>(o: Options<T>, v: () => T) => o.preview && ((on: boolean) => o.preview!(on ? v() : undefined));
+const hoverer = <T>(o: Options<T>, v: () => T | undefined) => o.preview && ((on: boolean) => o.preview!(on ? v() : undefined));
 // a preset or choice chosen: set, then (unless set says) what the item it came out of does, as the menu has it
 const chooser = <T>(o: Options<T>, v: T) => (up: () => boolean | void) => o.set(v) ?? up();
+
+// the value an item shows: its own, else its default's (undefined: not known)
+const valueOf = <T>(o: Options<T>) => (): T | undefined => {
+	const v = o.get();
+	return v === undefined ? o.default?.get() : v;
+};
+// whether that is its default's
+const isDefault = <T>(o: Options<T>) => !!o.default && o.get() === undefined;
+// a face greyed, and a caption marked, while it is the default's
+const defaultFace		= <T>(o: Options<T>, face: string) => isDefault(o) ? `<span class="cascade-default">${face}</span>` : face;
+const defaultCaption	= <T>(o: Options<T>) => isDefault(o) ? ` (${o.default!.caption})` : '';
+// the icon for the default, first in the strip: shows its value, is marked while no value is set, and unsets
+const defaultItem = <T>(o: Options<T>, show: (v: T) => string): CascadeItem => {
+	const d = o.default!;
+	return {
+		id:			'default',
+		face:		() => valueFace(d.label, show(d.get())),
+		caption:	() => `${o.caption}: ${d.caption}, ${show(d.get())}`,
+		active:		() => o.get() === undefined,
+		hover:		hoverer(o, d.get),
+		select:		up => d.unset() ?? up(),
+	};
+};
+const maybeDefaultItem = <T>(o: Options<T>, show: (v: T) => string): CascadeItem[] => o.default ? [defaultItem(o, show)] : [];
 
 // An item that holds the value it sets, in an object of its own (state), so that the item spread into another ({...item, caption}) still
 // has it; changed is told of each new value (and what it returns is what set does)
@@ -174,7 +215,7 @@ const quantiser = (o: ValueOptionsBase): (v: number) => number => {
 
 export function valueItem(o: ValueOptions): CascadeItem {
 	const shown		= o.format ?? (v => String(Math.round(v)));
-	const format	= o.off ? (v: number) => v === 0 ? 'off' : shown(v) : shown;
+	const format	= (v: number | undefined) => v === undefined ? UNKNOWN : o.off && v === 0 ? 'off' : shown(v);
 	const quant		= quantiser(o);
 	const clamp		= (v: number) => Math.min(o.max, Math.max(o.min, v));
 	const set		= setter(o);
@@ -183,34 +224,50 @@ export function valueItem(o: ValueOptions): CascadeItem {
 	const bound		= o.off ? (v: number) => v < o.min ? 0 : clamp(v) : clamp;
 	const presets	= o.presets && (o.off ? [0, ...o.presets] : o.presets);
 	const least		= o.off ? 0 : o.min;
+	const notch		= o.resolution === 0 ? (o.max - o.min) / 100 : o.resolution ?? 1;
+	const value		= valueOf(o);
+	const lead		= o.default ? 1 : 0;		// (the default's icon before the presets)
 
 	return {
-		face:		() => valueFace(o.label, format(o.get())),
-		caption:	() => `${o.caption} ${format(o.get())} (scroll${presets ? ' or drag' : ''})`,
-		wheel:		o.step ? steps => {
-			const v = o.get();
-			set(bound(o.step!(o.off && v === 0 ? below : v, steps)));
-			return steps;
-		} : steps => {
-			const v = o.get(), from = o.off && v === 0 ? below : v;
-			const v1 = quant(from + steps), to = bound(v1);
+		face:		() => defaultFace(o, valueFace(o.label, format(value()))),
+		caption:	() => `${o.caption} ${format(value())}${defaultCaption(o)} (scroll${presets ? ' or drag' : ''})`,
+		// (from the default's value; a value not known is set by the wheel to the end it turns from: the least going up, max going down)
+		wheel:		steps => {
+			const v = value();
+			if (v === undefined) {
+				set(steps > 0 ? least : o.max);
+				return steps;
+			}
+			if (o.step) {
+				set(bound(o.step(o.off && v === 0 ? below : v, steps)));
+				return steps;
+			}
+			const from = o.off && v === 0 ? below : v;
+			const v1 = quant(from + steps * notch), to = bound(v1);
 			set(to);
 			// (the wheel is all used up at either end, off being one: a step from min to off uses one)
-			return to === v1 || (o.off && to === 0 && v1 >= below) ? v1 - from : steps;
+			return to === v1 || (o.off && to === 0 && v1 >= below) ? (v1 - from) / notch : steps;
 		},
-		hover:		hoverer(o, o.get),
-		gauge:		presets && (() => presetPosition(presets, o.off && o.get() === 0 ? 0 : clamp(o.get()), least, o.max)),
-		scrub:		presets && (p => set(bound(quant(presetValue(presets, p, least, o.max))))),
+		hover:		hoverer(o, value),
+		gauge:		presets && (() => {
+			const v = value();
+			return v === undefined ? undefined : lead + presetPosition(presets, o.off && v === 0 ? 0 : clamp(v), least, o.max);
+		}),
+		// (dragged onto the default's icon, unset)
+		scrub:		presets && (p => lead && p < 0.5 ? o.default!.unset() : set(bound(quant(presetValue(presets, p - lead, least, o.max))))),
 		...o.main,
-		children:	presets && (() => presets.map(v => ({
-			id:			o.off && v === 0 ? 'off' : `preset-${v}`,
-			face:		() => valueFace('', format(v)),
-			caption:	() => `${o.caption} ${format(v)}`,
-			hover:		hoverer(o, () => v),
-			select:		chooser(o, v),
-			active:		() => o.get() === v,
-			...o.children?.(v)
-		}))),
+		children:	(presets || o.default) && (() => [
+			...maybeDefaultItem(o, format),
+			...(presets ?? []).map(v => ({
+				id:			o.off && v === 0 ? 'off' : `preset-${v}`,
+				face:		() => valueFace('', format(v)),
+				caption:	() => `${o.caption} ${format(v)}`,
+				hover:		hoverer(o, () => v),
+				select:		chooser(o, v),
+				active:		() => o.get() === v,
+				...o.children?.(v)
+			})),
+		]),
 	};
 }
 export function valueItemPersist(o: PersistOptions<ValueOptions>) {
@@ -225,37 +282,49 @@ export interface SliderOptions extends ValueOptionsBase {
 // a value like valueItem's, but whose strip is one bar and not a row of presets: the pointer's place along it is the value, linearly
 // from min to max (the same wheel, and a drag as well as a press)
 export function sliderItem(o: SliderOptions): CascadeItem {
-	const format 	= o.format ?? (v => String(Math.round(v)));
+	const shown		= o.format ?? (v => String(Math.round(v)));
+	const format	= (v: number | undefined) => v === undefined ? UNKNOWN : shown(v);
 	const quant		= quantiser(o);
 	const clamp		= (v: number) => Math.min(Math.max(o.min, o.max), Math.max(Math.min(o.min, o.max), v));	// (min may be above max: the bar runs from min to max)
 	const set		= setter(o);
 
 	const markers	= Array.isArray(o.markers) ? o.markers : o.markers ? Array.from({length: o.markers }, (_, i) => i * (o.max - o.min) / (o.markers as number - 1) + o.min) : [];
 	const marks		= markers.map(v => `<span class="cascade-mark" style="--at:${(v - o.min) / (o.max - o.min) * 100}%"><small>${format(v)}</small></span>`).join('');
-	
+	const notch		= o.resolution === 0 ? (o.max - o.min) / 100 : 1;	// (a notch is a unit, or on a smooth slider a hundredth of it)
+	const value		= valueOf(o);
+
+	// (a default is shown, but has no icon of its own: the strip is the bar)
 	return {
-		face:		() => valueFace(o.label, format(o.get())),
-		caption:	() => `${o.caption} ${format(o.get())} (scroll or drag)`,
-		wheel:		o.step ? steps => {
-			set(clamp(o.step!(o.get(), steps)));
-			return steps;
-		} : steps => {
-			// (a notch is a unit, or on a smooth slider a hundredth of it)
-			const v = o.get(), notch = o.resolution === 0 ? (o.max - o.min) / 100 : 1;
+		face:		() => defaultFace(o, valueFace(o.label, format(value()))),
+		caption:	() => `${o.caption} ${format(value())}${defaultCaption(o)} (scroll or drag)`,
+		// (from the default's value; a value not known is set by the wheel to the end it turns from: the lowest going up, the highest going down)
+		wheel:		steps => {
+			const v = value();
+			if (v === undefined) {
+				set(clamp(steps > 0 ? -Infinity : Infinity));
+				return steps;
+			}
+			if (o.step) {
+				set(clamp(o.step(v, steps)));
+				return steps;
+			}
 			const v1 = quant(v + steps * notch);
 			set(clamp(v1));
 			return clamp(v1) !== v1 ? steps : (v1 - v) / notch;		// the wheel is all used up at either end
 		},
-		hover:		hoverer(o, o.get),
-		gauge:		() => (clamp(o.get()) - o.min) / (o.max - o.min) - 0.5,		// one button, so its position is -0.5 at its start and 0.5 at its end
+		hover:		hoverer(o, value),
+		gauge:		() => {		// one button, so its position is -0.5 at its start and 0.5 at its end
+			const v = value();
+			return v === undefined ? undefined : (clamp(v) - o.min) / (o.max - o.min) - 0.5;
+		},
 		scrub:		p => set(clamp(quant(o.min + (p + 0.5) * (o.max - o.min)))),
 		...o.main,
 		children:	() => [{
 			id:			'slider',
 			track:		o.length ?? 160,
 			face:		() => marks,
-			caption:	() => `${o.caption} ${format(o.get())}`,
-			hover:		hoverer(o, o.get),
+			caption:	() => `${o.caption} ${format(value())}`,
+			hover:		hoverer(o, value),
 		}],
 	};
 }
@@ -292,31 +361,46 @@ export const multiplicativeStep = (factor = 1.15) => (v: number, steps: number) 
 
 // one of a few values, which the wheel goes through and whose strip shows them all;
 // a choice chosen keeps the menu open for the next setting unless set returns false
+// (with no value set and no default, a value of undefined that none of the choices has is not known: unknownFace, and none of them marked)
 export type ChoiceOptions<T> = Options<T>;
 
 export function choiceItem<T>(o: ChoiceOptions<T>, choices: {value: T, face: string, caption: string}[]): CascadeItem {
-	const current = () => Math.max(0, choices.findIndex(c => c.value === o.get()));
+	const value = valueOf(o);
+	// the index of a choice, -1 if not known (and the first for any other value that none has)
+	const index = (v: T | undefined) => {
+		const i = choices.findIndex(c => c.value === v);
+		return i < 0 && v !== undefined ? 0 : i;
+	};
+	const current = () => index(value());
 	const set = setter(o);
+	const n = choices.length;
 	return {
-		face:		() => choices[current()].face,
-		caption:	() => `${o.caption}: ${choices[current()].caption}`,
+		face:		() => { const i = current(); return i < 0 ? unknownFace : defaultFace(o, choices[i].face); },
+		caption:	() => { const i = current(); return `${o.caption}: ${i < 0 ? UNKNOWN : choices[i].caption}${defaultCaption(o)}`; },
 		wheel:		steps => {
 			const delta = Math.round(steps);
-			if (delta)
-				set(choices[(current() + delta + choices.length) % choices.length].value);
+			if (delta) {
+				// (from not known, up to the first or down to the last)
+				const i = current(), from = i >= 0 ? i : delta > 0 ? -1 : 0;
+				set(choices[((from + delta) % n + n) % n].value);
+			}
 			return delta;
 		},
-		hover:		hoverer(o, o.get),
+		hover:		hoverer(o, value),
 		...o.main,
-		children:	() => choices.map(c => ({
-			id:			typeof c.value === 'string' ? c.value : undefined,
-			face:		() => c.face,
-			caption:	() => c.caption,
-			active:		() => o.get() === c.value,
-			hover:		hoverer(o, () => c.value),
-			select:		chooser(o, c.value),
-			...o.children?.(c.value),
-		})),
+		children:	() => [
+			...maybeDefaultItem(o, v => choices[Math.max(0, index(v))].caption),
+			...choices.map(c => ({
+				id:			typeof c.value === 'string' ? c.value : undefined,
+				face:		() => c.face,
+				caption:	() => c.caption,
+				active:		() => o.get() === c.value,
+				hover:		hoverer(o, () => c.value),
+				select:		chooser(o, c.value),
+				...o.children?.(c.value),
+			})),
+			...(o.main?.children?.() ?? [])
+		],
 	};
 }
 
@@ -328,11 +412,18 @@ export type ToggleOptions = Options<boolean> & {
 	face:	string;
 }
 export function toggleItem(o: ToggleOptions): CascadeItem {
+	const value = valueOf(o);
+	const show	= (v: boolean | undefined) => v === undefined ? UNKNOWN : v ? 'on' : 'off';
 	return {
-		face:		() => o.face,
-		caption:	() => `${o.caption}: ${o.get() ? 'on' : 'off'}`,
-		active:		o.get,
-		select:		() => { o.set(!o.get()); return true; },
+		// (on marked as always, whether set or the default's; only the face greyed while it is the default's)
+		face:		() => defaultFace(o, o.face),
+		caption:	() => `${o.caption}: ${show(value())}${defaultCaption(o)}`,
+		active:		value,										// (marked as neither while not known)
+		select:		() => { o.set(!value()); return true; },	// (on, from not known)
+		// A strip only for the default's icon, and only while a value is set: a function even while there is none, as the menu asks an open
+		// icon for its strip again when it refreshes (and keeps the icon). The icon only unsets: going on to what this does when chosen would
+		// set it again.
+		children:	o.default && (() => isDefault(o) ? [] : [{...defaultItem(o, show), select: () => o.default!.unset() ?? true}]),
 		wheel:		steps => {
 			const delta = Math.round(steps);
 			if (delta)
@@ -448,6 +539,7 @@ export class Cascade {
 		this.stage.style.setProperty('--cascade-magnify', String(options.magnify));
 	}
 
+	private fromRoot = false;	// the first strip is of `items`
 	constructor(private stage: HTMLElement, private items: () => CascadeItem[]) {
 		this.root.append(this.caption);
 		stage.append(this.root);
@@ -557,6 +649,7 @@ export class Cascade {
 			}
 
 		}, {passive: false});
+		
 		window.addEventListener('keydown', e => {
 			// Escape closes the menu and does nothing else
 			if (this.isOpen && e.key === 'Escape') {
@@ -571,15 +664,11 @@ export class Cascade {
 		return !this.root.classList.contains('hidden');
 	}
 
-	contains(node: Node) {
-		return this.root.contains(node);
-	}
-
 	// the first strip, running down from a point on the screen. Not while the page does not have the focus (a right click on VS Code's window
 	// while another application has it): the pointer's moves would not come to the menu, which could only be closed
-	open(x: number, y: number, items = this.items()) {
-		if (!document.hasFocus())
-			return;
+	open(x: number, y: number, items?: CascadeItem[], root = !items) {
+		this.fromRoot = root;		// (the items are `items()`, which a refresh may ask for again)
+		items ??= this.items();
 		this.closeFrom(0, false);
 		this.root.classList.remove('hidden');
 		this.openedAt = performance.now();
@@ -595,8 +684,6 @@ export class Cascade {
 			else
 				this.backdrop.disable();
 		}
-		//if (this.openBackdrop)
-		//	this.opened?.();
 	}
 
 	close() {
@@ -623,8 +710,11 @@ export class Cascade {
 		}
 	}
 
-	// the icons again, after what they show (or which there are) has changed
-	refresh() {
+	// the icons again, after what they show (or which there are) has changed; `renew` if the first strip's own items are to be asked for again
+	// (they are not otherwise: it is made as the menu opens), when what the menu is of has been replaced (the mode entered)
+	refresh(renew = false) {
+		if (renew && this.fromRoot && this.strips.length && !this.drag && !this.reorder)
+			this.respan(0, this.items());
 		if (!this.drag && !this.reorder)
 			this.restrip();
 		this.openBackdrop?.refresh();
@@ -653,18 +743,19 @@ export class Cascade {
 
 			if (next && children.length && !next.element.classList.contains('tape') && !children.some(i => i.track)) {
 				this.respan(level + 1, children);
-				continue;
+
+			} else {
+				// (closing the strip takes the open icon from the one it came out of, which is still open)
+				const captioned = this.captioned;
+				this.closeFrom(level + 1, !!next && !children.length);
+				s.open = open;
+				s.buttons[open].classList.add('open');
+				this.light(s.items[open]);
+				if (children.length)
+					this.addStrip(children, !s.vertical, this.place(s, open, true), s.items[open]);
+				this.captioned = captioned && captioned.level <= level ? captioned : {level, index: open};
+				this.showCaption(this.captioned);
 			}
-			// (closing the strip takes the open icon from the one it came out of, which is still open)
-			const captioned = this.captioned;
-			this.closeFrom(level + 1, !!next && !children.length);
-			s.open = open;
-			s.buttons[open].classList.add('open');
-			this.light(s.items[open]);
-			if (children.length)
-				this.addStrip(children, !s.vertical, this.place(s, open, true), s.items[open]);
-			this.captioned = captioned && captioned.level <= level ? captioned : {level, index: open};
-			this.showCaption(this.captioned);
 		}
 	}
 
@@ -697,8 +788,11 @@ export class Cascade {
 			Object.assign(b.style, {position: 'absolute', left: `${at[i].x}px`, top: `${at[i].y}px`, pointerEvents: 'none'});
 			b.classList.add('leaving');
 			delete b.dataset.id;
-			b.animate([{opacity: 1, transform: 'none'}, {opacity: 0, transform: 'scale(0.4)'}], {duration: 90, easing: 'ease-in', fill: 'forwards'})
-				.onfinish = () => b.remove();
+			b.animate([
+				{opacity: 1, transform: 'none'},
+				{opacity: 0, transform: 'scale(0.4)'}
+			], {duration: 90, easing: 'ease-in', fill: 'forwards'}
+			).onfinish = () => b.remove();
 		});
 		s.element.append(...buttons);
 		if (s.gauge) {
@@ -718,8 +812,11 @@ export class Cascade {
 		if (s.open >= 0 && this.strips[level + 1])
 			this.strips[level + 1].owner = items[s.open];
 		// (the caption beside what it was, or what this came out of if that has gone)
+		
 		const c = this.captioned, i = c?.level === level ? from.indexOf(c.index) : -1;
-		if (!c || c.level === level && i < 0)
+		if (!level)		// (the first strip has nothing it came out of)
+			this.captioned = c?.level === 0 && i >= 0 ? {level, index: i} : c?.level === 0 && s.open >= 0 ? {level, index: s.open} : c?.level === 0 ? undefined : c;
+		else if (!c || c.level === level && i < 0)
 			this.captioned = {level: level - 1, index: this.strips[level - 1].open};
 		else if (c.level === level)
 			this.captioned = {level, index: i};
@@ -738,8 +835,10 @@ export class Cascade {
 		const [bx, by] = s.vertical ? [bulge, 0] : [0, bulge];
 		x = Math.max(bx, Math.min(x, W - w - bx));
 		y = Math.max(by, Math.min(y, H - h - by));
-		const parent = this.strips[level - 1];
-		({x, y} = this.offOwner(x, y, w, h, s.vertical, s.reverse, this.place(parent, parent.open, true)));
+		const parent = this.strips[level - 1];		// (the first strip has no icon it came out of)
+		if (parent)
+			({x, y} = this.offOwner(x, y, w, h, s.vertical, s.reverse, this.place(parent, parent.open, true)));
+
 		s.placed	= s.placed.add(float2(x - s.x, y - s.y));
 		s.x			= x;
 		s.y			= y;
@@ -751,20 +850,23 @@ export class Cascade {
 			b.style.setProperty('--dy', `${s.base.y - (y + b.offsetTop + b.offsetHeight / 2)}px`);
 		}
 		// (magnified again about the pointer, as its icons' places along it have changed)
-		s.mag = undefined;
+		s.mag		= undefined;
 		this.magnified(level);
 		if (this.pointer)
 			this.track(this.pointer);
-		this.showCaption(this.captioned!);
+		if (this.captioned)
+			this.showCaption(this.captioned);
+		else
+			this.caption.classList.remove('shown');
 
 		buttons.forEach((b, i) => {
-			if (from[i] < 0)
-				return;
-			const was = seen[from[i]], now = b.getBoundingClientRect();
-			const dx = was.left - now.left, dy = was.top - now.top;
-			if (dx || dy) {
-				b.getAnimations().forEach(a => a.cancel());
-				b.animate([{transform: `translate(${dx}px, ${dy}px)`}, {transform: 'none'}], {duration: 140, easing: 'ease-out'});
+			if (from[i] >= 0) {
+				const was	= seen[from[i]], now = b.getBoundingClientRect();
+				const dx	= was.left - now.left, dy = was.top - now.top;
+				if (dx || dy) {
+					b.getAnimations().forEach(a => a.cancel());
+					b.animate([{transform: `translate(${dx}px, ${dy}px)`}, {transform: 'none'}], {duration: 140, easing: 'ease-out'});
+				}
 			}
 		});
 		added.forEach((b, k) =>
@@ -780,7 +882,9 @@ export class Cascade {
 			button.innerHTML = face;
 			button.dataset.face = face;
 		}
-		button.classList.toggle('active', item.active?.() ?? false);
+		const active = item.active?.();
+		button.classList.toggle('active', active === true);
+		button.classList.toggle('unknown', !!item.active && active === undefined);
 		button.classList.toggle('open', open);
 		button.classList.toggle('wheel', !!item.wheel);
 	}
@@ -899,8 +1003,8 @@ export class Cascade {
 			return centres.length > 1 ? centres[i] + (p - i) * (centres[i + 1] - centres[i]) : centres[0] + p * spacing;
 		};
 		const n			= centres.length;
-		const p			= Math.max(-0.5, Math.min(n - 0.5, s.owner.gauge()));
-		const start		= at(-0.5), end = at(n - 0.5), value = at(p);
+		const g0		= s.owner.gauge();
+		const start		= at(-0.5), end = at(n - 0.5), value = g0 === undefined ? start : at(Math.max(-0.5, Math.min(n - 0.5, g0)));
 		const [lo, hi]	= [Math.min(start, end), Math.max(start, end)];
 		const g			= s.gauge, fill = g.firstElementChild as HTMLElement;
 		const [pos, len] = s.vertical ? ['top', 'height'] as const : ['left', 'width'] as const;
@@ -952,9 +1056,8 @@ export class Cascade {
 
 	// the middles of a strip's icons along it, from the strip's start, and how far apart they are (negative in a turned back strip)
 	private centres(s: Strip) {
-		const centres = s.buttons.map((b, i) => (s.vertical ? b.offsetTop + b.offsetHeight / 2 : b.offsetLeft + b.offsetWidth / 2) + (s.mag?.[i].shift ?? 0));
-		const size = s.vertical ? s.buttons[0].offsetHeight : s.buttons[0].offsetWidth;
-		return {centres, spacing: centres.length > 1 ? centres[1] - centres[0] : size};
+		const centres	= s.buttons.map((b, i) => (s.vertical ? b.offsetTop + b.offsetHeight / 2 : b.offsetLeft + b.offsetWidth / 2) + (s.mag?.[i].shift ?? 0));
+		return {centres, spacing: centres.length > 1 ? centres[1] - centres[0] : s.vertical ? s.buttons[0].offsetHeight : s.buttons[0].offsetWidth};
 	}
 
 	// the value of a drag, from the pointer's place along the strip of presets, in icons as gauge has it
@@ -1102,19 +1205,13 @@ export class Cascade {
 		const W		= this.stage.clientWidth, H = this.stage.clientHeight;
 		const csize	= getOffsetSize(c), chsize = csize.scale(0.5);
 		const cpos	= r.centre().sub(chsize);
-		/*
-		const reverse = this.strips[level+1]?.reverse;
-		if (vertical)
-			cpos.x = reverse ? r.max.x + GAP : r.min.x - csize.x - GAP;
-		else
-			cpos.y = reverse ? r.max.y + GAP : r.min.y - csize.y - GAP;
-		c.style.left	= `${clamp(cpos.x, 0, W - csize.x)}px`;
-		c.style.top		= `${clamp(cpos.y, 0, H - csize.y)}px`;
-		return;
-*/
+
 		const icons	= this.strips.flatMap(s => s.buttons.map((_, i) => this.place(s, i).grow(GAP2)));
+		// (each icon passed once: put against an icon's near edge, (x - w) + w can come out a hair past it, which would find it again for ever)
 		const slide = (x: number, y: number, dx: number, dy: number) => {
-			for (let q; (q = icons.find(q => x < q.max.x && x + csize.x > q.min.x && y < q.max.y && y + csize.y > q.min.y));) {
+			const passed = new Set<float2.extent>();
+			for (let q; (q = icons.find(q => !passed.has(q) && x < q.max.x && x + csize.x > q.min.x && y < q.max.y && y + csize.y > q.min.y));) {
+				passed.add(q);
 				if (dx)
 					x = dx < 0 ? q.min.x - csize.x : q.max.x;
 				else

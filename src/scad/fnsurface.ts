@@ -28,17 +28,68 @@ export interface Resolver {
 
 // An image a function can look colours up in: texture("file.png") is called as img(u, v), u and v 0..1 across it, and
 // gives [r, g, b, a]. Its pixels are rows of rgba from the bottom up (v = 0 is the image's last row), and it either
-// repeats or holds its edges beyond 0..1. The shader's texSample (sdflib.frag) reads the same layout from the batch texture.
+// repeats or holds its edges beyond 0..1. Between the pixels' centres it is
+//	linear	bilinear in the four around: through the pixels, creased along their rows and columns
+//	smooth	the cubic B-spline of the sixteen around: smooth to the second derivative, never outside the pixels' values, but
+//			softened, through none of them
+//	cubic	Catmull-Rom of the sixteen: through the pixels and smooth in its slope, overshooting a little at an edge
+// The shader's texSample (sdflib.glsl) reads the same layout from the batch texture, the same way.
+export type Interpolation = 'linear' | 'smooth' | 'cubic';
+export const INTERPOLATIONS: Interpolation[] = ['linear', 'smooth', 'cubic'];
+
+// the cubic weights of the four pixels round t (0..1 from the second to the third), or their rates of change (texCubic in
+// sdflib.glsl is the same)
+function cubicWeights(smooth: boolean, d: boolean, t: number): number[] {
+	const t2 = t * t, t3 = t2 * t, s = 1 - t;
+	return smooth
+		? d ? [-s * s / 2, (3 * t2 - 4 * t) / 2, (-3 * t2 + 2 * t + 1) / 2, t2 / 2]
+			: [s * s * s / 6, (3 * t3 - 6 * t2 + 4) / 6, (-3 * t3 + 3 * t2 + 3 * t + 1) / 6, t3 / 6]
+		: d ? [(-3 * t2 + 4 * t - 1) / 2, (9 * t2 - 10 * t) / 2, (-9 * t2 + 8 * t + 1) / 2, (3 * t2 - 2 * t) / 2]
+			: [(-t3 + 2 * t2 - t) / 2, (3 * t3 - 5 * t2 + 2) / 2, (-3 * t3 + 4 * t2 + t) / 2, (t3 - t2) / 2];
+}
+
 export class Texture {
-	constructor(readonly width: number, readonly height: number, readonly rgba: Float32Array, readonly repeat: boolean) {}
+	constructor(readonly width: number, readonly height: number, readonly rgba: Float32Array, readonly repeat: boolean, readonly interpolate: Interpolation = 'linear') {}
+
+	// a bound on every value read of a channel: its least and greatest pixel, which Catmull-Rom can pass by up to 9/32 of
+	// the gap between them (its negative weights, s(1 - s)/2 along each axis, are 2 * 1/8 * 9/8 at most together)
+	private ranges: [number, number][] = [];
+	range(ch: number): [number, number] {
+		if (!this.ranges[ch]) {
+			let lo = Infinity, hi = -Infinity;
+			for (let k = ch; k < this.rgba.length; k += 4) {
+				lo = Math.min(lo, this.rgba[k]);
+				hi = Math.max(hi, this.rgba[k]);
+			}
+			const over = this.interpolate === 'cubic' ? (hi - lo) * 9 / 32 : 0;
+			this.ranges[ch] = lo <= hi ? [lo - over, hi + over] : [0, 0];
+		}
+		return this.ranges[ch];
+	}
 
 	// the image at (u, v) between the pixels' centres (which = 0), or its rate of change along u (1) or v (2)
 	at(u: number, v: number, which = 0): number[] {
 		const w = this.width, h = this.height;
 		const x = u * w - 0.5, y = v * h - 0.5, i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j;
 		const wrap = (k: number, n: number) => this.repeat ? ((k % n) + n) % n : Math.min(Math.max(k, 0), n - 1);
+		const px = this.rgba;
+		if (this.interpolate !== 'linear') {
+			const smooth = this.interpolate === 'smooth';
+			const wx = cubicWeights(smooth, which === 1, fx).map(f => which === 1 ? f * w : f);
+			const wy = cubicWeights(smooth, which === 2, fy).map(f => which === 2 ? f * h : f);
+			const r = [0, 0, 0, 0];
+			for (let dj = 0; dj < 4; dj++) {
+				const row = wrap(j - 1 + dj, h) * w;
+				for (let di = 0; di < 4; di++) {
+					const a = (row + wrap(i - 1 + di, w)) * 4, f = wx[di] * wy[dj];
+					for (let k = 0; k < 4; k++)
+						r[k] += f * px[a + k];
+				}
+			}
+			return r;
+		}
 		const at = (di: number, dj: number) => (wrap(j + dj, h) * w + wrap(i + di, w)) * 4;
-		const a = at(0, 0), b = at(1, 0), c = at(0, 1), d = at(1, 1), px = this.rgba;
+		const a = at(0, 0), b = at(1, 0), c = at(0, 1), d = at(1, 1);
 		return [0, 1, 2, 3].map(k => {
 			const A = px[a + k], B = px[b + k], C = px[c + k], D = px[d + k];
 			return which === 0 ? (A + (B - A) * fx) * (1 - fy) + (C + (D - C) * fx) * fy
@@ -346,7 +397,7 @@ function write(root: Node | Node[], glsl: boolean, place = NO_TEXTURES): string[
 					if (!s) {
 						fetched.set(key, s = `s${n.id}`);
 						lines.push(glsl
-							? `vec4 ${s} = texSample(${place(t)}, ${t.width}, ${t.height}, ${t.repeat ? 1 : 0}, ${which}, ${u}, ${v});`
+							? `vec4 ${s} = texSample(${place(t)}, ${t.width}, ${t.height}, ${t.repeat ? 1 : 0}, ${INTERPOLATIONS.indexOf(t.interpolate)}, ${which}, ${u}, ${v});`
 							: `const ${s} = T[${place(t)}].at(${u}, ${v}, ${which});`);
 					}
 					lines.push(`${type}${name(n)} = ${s}[${n.ch}];`);
@@ -359,6 +410,114 @@ function write(root: Node | Node[], glsl: boolean, place = NO_TEXTURES): string[
 	if (!Array.isArray(root))
 		return lines.concat([`${glsl ? 'float' : 'const'} res = ${name(root)};`]);
 	return lines.concat(roots.map((r, i) => `${glsl ? 'float' : 'const'} r${i} = ${name(r)};`));
+}
+
+//-----------------------------------------------------------------------------
+// ranges
+//-----------------------------------------------------------------------------
+
+// Every value root can take with each variable anywhere in its interval (interval arithmetic: never too narrow, wider where an
+// operand appears twice). A lookup is within its channel's least and greatest pixel, as bilinear blends and held edges are. The
+// shader and displaceDistance read a NaN as 0, so where an operation can make one (a square root of a negative, a division
+// by an interval about 0) the range takes 0 in.
+export type Range = [number, number];
+const WHOLE: Range = [-Infinity, Infinity];
+export function range(root: Node, vars: Partial<Record<Var['name'], Range>>): Range {
+	let nan = false;
+	const values = new Map<Node, Range>();
+	const of = (n: Node): Range => n.t === 'c' ? [n.v, n.v] : n.t === 'v' ? vars[n.name] ?? WHOLE : values.get(n)!;
+	const hull = (...vs: number[]): Range => {
+		if (vs.some(Number.isNaN)) {
+			nan = true;
+			vs = vs.filter(v => !Number.isNaN(v));
+		}
+		return vs.length ? [Math.min(...vs), Math.max(...vs)] : WHOLE;
+	};
+	const rising = (f: (v: number) => number, [lo, hi]: Range) => hull(f(lo), f(hi));
+	// where the domain is [from, to]: outside it a NaN
+	const within = ([lo, hi]: Range, from: number, to: number): Range => {
+		if (lo < from || hi > to)
+			nan = true;
+		return [Math.max(lo, from), Math.min(hi, to)];
+	};
+	// cos over [lo, hi] degrees: its ends, and 1 or -1 where a whole or half turn is inside
+	const cosine = ([lo, hi]: Range): Range => {
+		if (!(hi - lo < 360))
+			return [-1, 1];
+		const has = (at: number) => Math.ceil((lo - at) / 360) * 360 + at <= hi;
+		const ends = hull(Math.cos(lo * D), Math.cos(hi * D));
+		return [has(180) ? -1 : ends[0], has(0) ? 1 : ends[1]];
+	};
+	const product = (a: Range, b: Range) => hull(a[0] * b[0], a[0] * b[1], a[1] * b[0], a[1] * b[1]);
+	const compare = (yes: boolean, no: boolean): Range => yes ? [1, 1] : no ? [0, 0] : [0, 1];
+	for (const n of order(root)) {
+		const [a, b, c] = n.a.map(of);
+		let r: Range;
+		switch (n.op) {
+			case 'add':		r = [a[0] + b[0], a[1] + b[1]]; break;
+			case 'sub':		r = [a[0] - b[1], a[1] - b[0]]; break;
+			case 'neg':		r = [-a[1], -a[0]]; break;
+			case 'mul':		r = product(a, b); break;
+			case 'div':
+				if (b[0] <= 0 && b[1] >= 0) {
+					r = WHOLE;
+					nan ||= a[0] <= 0 && a[1] >= 0;
+				} else {
+					r = product(a, [1 / b[1], 1 / b[0]]);
+				}
+				break;
+			// the remainder has the dividend's sign and is less than the divisor's size
+			case 'mod': {
+				const m = Math.max(Math.abs(b[0]), Math.abs(b[1]));
+				nan ||= b[0] <= 0 && b[1] >= 0;
+				r = [a[0] < 0 ? -m : 0, a[1] > 0 ? m : 0];
+				break;
+			}
+			// (an integer power is a product by now, see Dag.pow): of a base not below 0, rising or falling in each of the two, so
+			// greatest and least at corners
+			case 'pow':
+				nan ||= a[0] < 0;
+				r = a[1] >= 0 ? hull(...[Math.max(a[0], 0), a[1]].flatMap(x => [b[0], b[1]].map(y => Math.pow(x, y)))) : WHOLE;
+				break;
+			case 'cos':		r = cosine(a); break;
+			case 'sin':		r = cosine([a[0] - 90, a[1] - 90]); break;
+			// rising between its poles, at 90 + 180k
+			case 'tan':		r = Math.floor((a[0] - 90) / 180) === Math.floor((a[1] - 90) / 180) && a[1] - a[0] < 180 ? rising(v => Math.tan(v * D), a) : WHOLE; break;
+			case 'asin':	r = rising(v => Math.asin(v) / D, within(a, -1, 1)); break;
+			case 'acos':	{ const w = within(a, -1, 1); r = [Math.acos(w[1]) / D, Math.acos(w[0]) / D]; break; }
+			case 'atan':	r = rising(v => Math.atan(v) / D, a); break;
+			case 'atan2':	r = [-180, 180]; break;
+			case 'sqrt':	r = rising(Math.sqrt, within(a, 0, Infinity)); break;
+			case 'abs':		r = a[0] >= 0 ? a : a[1] <= 0 ? [-a[1], -a[0]] : [0, Math.max(-a[0], a[1])]; break;
+			case 'sign':	r = rising(Math.sign, a); break;
+			case 'floor':	r = rising(Math.floor, a); break;
+			case 'ceil':	r = rising(Math.ceil, a); break;
+			case 'round':	r = rising(OPS.round.f, a); break;
+			case 'exp':		r = rising(Math.exp, a); break;
+			case 'ln':		r = rising(Math.log, within(a, 0, Infinity)); break;
+			case 'log':		r = rising(OPS.log.f, within(a, 0, Infinity)); break;
+			case 'min':		r = [Math.min(a[0], b[0]), Math.min(a[1], b[1])]; break;
+			case 'max':		r = [Math.max(a[0], b[0]), Math.max(a[1], b[1])]; break;
+			case 'lt':		r = compare(a[1] < b[0], a[0] >= b[1]); break;
+			case 'le':		r = compare(a[1] <= b[0], a[0] > b[1]); break;
+			case 'gt':		r = compare(a[0] > b[1], a[1] <= b[0]); break;
+			case 'ge':		r = compare(a[0] >= b[1], a[1] < b[0]); break;
+			case 'eq':		r = compare(a[0] === a[1] && b[0] === b[1] && a[0] === b[0], a[1] < b[0] || a[0] > b[1]); break;
+			case 'ne':		r = compare(a[1] < b[0] || a[0] > b[1], a[0] === a[1] && b[0] === b[1] && a[0] === b[0]); break;
+			case 'not':		r = compare(a[0] === 0 && a[1] === 0, a[0] > 0 || a[1] < 0); break;
+			case 'and':		r = compare((a[0] > 0 || a[1] < 0) && (b[0] > 0 || b[1] < 0), (a[0] === 0 && a[1] === 0) || (b[0] === 0 && b[1] === 0)); break;
+			case 'or':		r = compare(a[0] > 0 || a[1] < 0 || b[0] > 0 || b[1] < 0, a[0] === 0 && a[1] === 0 && b[0] === 0 && b[1] === 0); break;
+			// the one taken where the condition is surely zero or surely not, else either
+			case 'sel':		r = a[0] === 0 && a[1] === 0 ? c : a[0] > 0 || a[1] < 0 ? b : hull(b[0], b[1], c[0], c[1]); break;
+			case 'tex':		r = n.tex!.range(n.ch!); break;
+			default:		r = WHOLE;
+		}
+		if (Number.isNaN(r[0]) || Number.isNaN(r[1]))
+			r = hull(r[0], r[1]);
+		values.set(n, r);
+	}
+	const r = of(root);
+	return nan ? [Math.min(r[0], 0), Math.max(r[1], 0)] : r;
 }
 
 // A JS function of the point and the normal, of what `write` makes of root, ending with `ret`; the textures it reads are
@@ -585,7 +744,11 @@ export class FieldFn {
 	}
 }
 
-type CV = Node | CV[];
+// A function as a value: a texture() or a function literal, passed as an argument and called through the parameter
+// (`function picture(img, x, y) = img(x, y)`). A literal written inside the function keeps the scope it was written in.
+interface Fn	{ t: 'f'; target: FunctionDefinition | Texture; scope?: Scope }
+type CV = Node | Fn | CV[];
+const isFn = (v: CV): v is Fn => !Array.isArray(v) && v.t === 'f';
 
 class Scope {
 	vars = new Map<string, CV>();
@@ -612,12 +775,18 @@ class Compiler {
 		if (typeof v === 'number')	return this.dag.num(v);
 		if (typeof v === 'boolean')	return this.dag.num(v ? 1 : 0);
 		if (Array.isArray(v))		return v.map(i => this.fromValue(i, what));
+		// a closure of the evaluator's (a variable holding texture() or a function literal)
+		const c = v as {closure?: boolean, texture?: Texture, definition?: FunctionDefinition} | undefined;
+		if (c?.closure && (c.texture ?? c.definition))
+			return {t: 'f', target: (c.texture ?? c.definition)!};
 		throw new FnError(`${what} is not a number or a vector of them`);
 	}
 
-	private scalar(v: CV, what: string): Node {
+	scalar(v: CV, what: string): Node {
 		if (Array.isArray(v))
 			throw new FnError(`${what} is a vector where a number is needed`);
+		if (isFn(v))
+			throw new FnError(`${what} is a function where a number is needed`);
 		return v;
 	}
 
@@ -636,11 +805,11 @@ class Compiler {
 		}
 		if (Array.isArray(a) || Array.isArray(b))
 			throw new FnError(`'${what}' between a vector and a number`);
-		return f(a, b);
+		return f(this.scalar(a, `the left of '${what}'`), this.scalar(b, `the right of '${what}'`));
 	}
 
 	private map(a: CV, f: (n: Node) => Node): CV {
-		return Array.isArray(a) ? a.map(x => this.map(x, f)) : f(a);
+		return Array.isArray(a) ? a.map(x => this.map(x, f)) : f(this.scalar(a, 'an operand'));
 	}
 
 	private dot(a: CV, b: CV): Node {
@@ -736,6 +905,8 @@ class Compiler {
 
 			case 'memberlookup': {
 				const a = this.expr(e.expr, s);
+				if (isFn(a) && a.target instanceof Texture && e.member === 'size')
+					return this.fromValue([a.target.width, a.target.height], 'a texture\'s size');
 				const i = 'xyzw'.indexOf(e.member);
 				if (!Array.isArray(a) || i < 0 || i >= a.length)
 					throw new FnError(`'.${e.member}' of something that has no such component`);
@@ -751,7 +922,7 @@ class Compiler {
 				throw new FnError('a call to something other than a named function');
 
 			case 'funcdef':
-				throw new FnError('a function value inside a function surface');
+				return {t: 'f', target: e, scope: s};
 			case 'range':
 				throw new FnError('a range outside a for');
 			default:
@@ -781,9 +952,9 @@ class Compiler {
 						return l.map(row => this.dot(row, r));
 					return this.dot(l, r);
 				}
-				return Array.isArray(l) ? this.map(l, n => dag.op('mul', n, r as Node))
-					: Array.isArray(r) ? this.map(r, n => dag.op('mul', l, n))
-					: dag.op('mul', l, r);
+				return Array.isArray(l) ? this.map(l, n => dag.op('mul', n, this.scalar(r, "the right of '*'")))
+					: Array.isArray(r) ? this.map(r, n => dag.op('mul', this.scalar(l, "the left of '*'"), n))
+					: dag.op('mul', this.scalar(l, "the left of '*'"), this.scalar(r, "the right of '*'"));
 			}
 			case '/': {
 				const r = this.scalar(right(), 'the divisor');
@@ -905,8 +1076,12 @@ class Compiler {
 	private call(name: string, args: Assignment[], s: Scope): CV {
 		const dag = this.dag;
 
-		// a function of the file's shadows a builtin of the same name, as it does in scad
-		const target = this.resolver.findFunction(name);
+		// a parameter or let holding a function comes first; then a function of the file's, which shadows a builtin of the
+		// same name, as it does in scad
+		const local = s.get(name);
+		if (local !== undefined && !isFn(local))
+			throw new FnError(`'${name}' is called, and is not a function`);
+		const target = local ? local.target : this.resolver.findFunction(name);
 		if (target instanceof Texture) {
 			// img(u, v) or img([u, v]): the four channels there
 			const {pos} = this.args(args, s);
@@ -918,7 +1093,7 @@ class Compiler {
 		}
 		if (target) {
 			const {pos, named} = this.args(args, s);
-			const inner = new Scope();
+			const inner = new Scope(local?.scope);
 			let pi = 0;
 			for (const p of target.parameters)
 				inner.vars.set(p.name, named.get(p.name) ?? (pi < pos.length ? pos[pi++] : p.expr ? this.expr(p.expr, inner) : undefined) as CV);
@@ -1018,9 +1193,10 @@ export function compileField(definition: FunctionDefinition, resolver: Resolver,
 	const c = new Compiler(resolver);
 	const dag = c.dag;
 	const height = options.kind === 'height';
-	const result = c.expr(definition.expr, c.bindParameters(definition.parameters, height ? 2 : 3));
-	if (Array.isArray(result))
+	const value = c.expr(definition.expr, c.bindParameters(definition.parameters, height ? 2 : 3));
+	if (Array.isArray(value))
 		throw new FnError('the function gives a vector where a number is needed');
+	const result = c.scalar(value, 'what the function gives');
 	if (result.t === 'c' && !Number.isFinite(result.v))
 		throw new FnError('the function is not a number');
 
@@ -1120,7 +1296,7 @@ export function compileColor(definition: FunctionDefinition, resolver: Resolver,
 		vars = [...point, ...turned.map(t => dag.op('div', t, len))];
 	}
 	const result = c.expr(definition.expr, c.bindParameters(definition.parameters, count, vars));
-	if (!Array.isArray(result) || result.length < 3 || result.slice(0, 3).some(n => Array.isArray(n)))
+	if (!Array.isArray(result) || result.length < 3 || result.slice(0, 3).some(n => Array.isArray(n) || isFn(n)))
 		throw new FnError('a colour function gives [r, g, b], three numbers');
 	return new ColorFn(result.slice(0, 3) as Node[]);
 }
@@ -1137,6 +1313,12 @@ export class DisplaceFn {
 	value(x: number, y: number, z: number, nx = 0, ny = 0, nz = 0): number {
 		this.js ??= build(this.h, 'return res;');
 		return this.js!(x, y, z, nx, ny, nz);
+	}
+
+	// every h with the point in that box (and the normal anywhere)
+	range(box: {min: {x: number, y: number, z: number}, max: {x: number, y: number, z: number}}): Range {
+		const n: Range = [-1, 1];
+		return range(this.h, {x: [box.min.x, box.max.x], y: [box.min.y, box.max.y], z: [box.min.z, box.max.z], nx: n, ny: n, nz: n});
 	}
 
 	// the length of h's gradient
@@ -1156,9 +1338,10 @@ export function compileDisplacement(definition: FunctionDefinition, resolver: Re
 	const c = new Compiler(resolver);
 	const dag = c.dag;
 	const count = Math.min(Math.max(definition.parameters.length, 3), 6);
-	const h = c.expr(definition.expr, c.bindParameters(definition.parameters, count, [dag.x, dag.y, dag.z, ...count > 3 ? dag.normal() : []]));
-	if (Array.isArray(h))
+	const value = c.expr(definition.expr, c.bindParameters(definition.parameters, count, [dag.x, dag.y, dag.z, ...count > 3 ? dag.normal() : []]));
+	if (Array.isArray(value))
 		throw new FnError('a displacement gives a number, how far the surface moves');
+	const h = c.scalar(value, 'a displacement');
 	const g = [dag.x, dag.y, dag.z].map(v => dag.d(h, v as Var));
 	return new DisplaceFn(h, dag.op('sqrt', g.reduce((s, n) => dag.op('add', s, dag.op('mul', n, n)), dag.zero)), count > 3);
 }

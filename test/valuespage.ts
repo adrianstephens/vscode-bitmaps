@@ -73,7 +73,7 @@ const W = 700, H = 500, N = 16, LO = 5, HI = 11;		// N voxels each way, bone fro
 
 	await inPage(`mode.pan.reset(); mode.unfold(true);`);
 	await pause(1200);
-	check(await inPage(`return mode.target() === undefined && Mode.guidesActive`), 'unfolded, the tools stay off (there is nothing to draw on), the guides are on');
+	check(await inPage(`return mode.target() === undefined && !Mode.guideOverlay.classList.contains('hidden')`), 'unfolded, the tools stay off (there is nothing to draw on), the guides are on');
 
 	// a 2D picture of 16-bit values, a ramp across, with no window of its own
 	const ramp = new Uint16Array(256 * 64).map((_, i) => (i % 256) * 257);
@@ -89,7 +89,7 @@ const W = 700, H = 500, N = 16, LO = 5, HI = 11;		// N voxels each way, bone fro
 	// what the extension is given (to back it up, or write it) is the values as they are, and the window as it is now
 	const raw = await inPage(`const r = mode.raw(); return {channels: r.channels, type: r.data.constructor.name, v: r.data[10 * 256 + 64], ...r.values}`);
 	check(raw.channels === 1 && raw.type === 'Float32Array' && raw.v === 16448 && raw.window.max - raw.window.min < 65535, `and it is given the values, with the window as it is (${JSON.stringify(raw)})`);
-	check(await inPage(`return mode.target() === mode.image && Mode.guidesActive`), 'the tools draw on its values, the guides are on');
+	check(await inPage(`return mode.target() === mode.image && !Mode.guideOverlay.classList.contains('hidden')`), 'the tools draw on its values, the guides are on');
 
 	// 16-bit grey as the extension sends a picture's (floats, 0 black and 1 white): the texels are floats, and it is seen the same
 	await send({command: 'load', image: {data: new Float32Array(ramp).map(v => v / 65535), width: 256, height: 64, channels: 1}});
@@ -103,7 +103,7 @@ const W = 700, H = 500, N = 16, LO = 5, HI = 11;		// N voxels each way, bone fro
 	const one = await inPage(`const r = mode.raw(); return {channels: r.channels ?? 4, type: r.data.constructor.name, px: [0, 64, 255].map(x => r.data[10 * 256 + x])}`);
 	check(one.channels === 1 && one.type === 'Uint8ClampedArray' && String(one.px) === '0,64,255', `grey in bytes stays one channel, each grey as it was (${JSON.stringify(one)})`);
 	check(String(await drawn()) === '0,64,255', `and is seen as it is (${await drawn()})`);
-	check(await inPage(`return Mode.guidesActive && mode.target() === mode.image`), 'and the tools draw on it');
+	check(await inPage(`return !Mode.guideOverlay.classList.contains('hidden') && mode.target() === mode.image`), 'and the tools draw on it');
 
 	// an array of deeper grey, and a grey layer, are made colour: the array through all its values, the layer's bytes as they are
 	await send({command: 'load', image: {data: new Uint16Array(4 * 4 * 2).map((_, i) => i * 1000), width: 4, height: 8, channels: 1, depth: 2, type: '2d-array'}});

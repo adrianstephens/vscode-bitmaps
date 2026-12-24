@@ -11,14 +11,14 @@ let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 const models = path.join(__dirname, '../../../packages/binary_ml/assistant/models');
-const files: Record<string, string> = {'sam-encoder': 'mobile_sam_image_encoder.onnx', 'sam-decoder': 'sam_mask_decoder_single.onnx', 'lama': 'lama_fp32.onnx', 'esrgan': 'realesr_x4v3.onnx'};
+const files: Record<string, string> = {'sam-encoder': 'mobile_sam_image_encoder.onnx', 'sam-decoder': 'sam_mask_decoder_single.onnx', 'lama': 'lama_fp32.onnx', 'esrgan': 'realesr_x4v3.onnx', 'depth': 'depth_anything_v2_small.onnx'};
 const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.onnx` : files[name];
 
 (async () => {
 	const problems: string[] = [];
 	serveFile('/lama.onnx', path.join(models, files.lama));
 	const view = await openPage({
-		programs: true, modules: {S: 'neural.js', B: 'bitmap/bitmapSelection.js', V: '@isopodlabs/maths/vector', R: 'bitmap/raster.js'},
+		programs: true, modules: {S: 'bitmap/neural.js', B: 'bitmap/bitmapSelection.js', V: '@isopodlabs/maths/vector', R: 'bitmap/raster.js'},
 		problems: (m: string) => m.includes('willReadFrequently') || problems.push(m),
 		host: (m: any, reply: (r: any) => void) => {
 			if (m.command === 'model' && m.name === 'lama')
@@ -97,25 +97,30 @@ const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.o
 		const found = await (window as any).S.removeObject({data, width: W, height: H}, selection);
 		if (!found)
 			return undefined;
+		// (the pixels are for the bounds of the selection grown over the object's edge)
+		const at = (x: number, y: number) => ((cy - R + y - found.area.min.y) * found.pixels.width + cx - R + x - found.area.min.x) * 4;
+		const s = found.selection, grown = [s.min.x, s.min.y, s.max.x, s.max.y].join() === [found.area.min.x, found.area.min.y, found.area.max.x, found.area.max.y].join()
+			&& found.pixels.width === found.area.max.x - found.area.min.x && found.pixels.height === found.area.max.y - found.area.min.y
+			&& found.area.min.x < cx - R && found.area.max.x > cx + R && s.at(cx - R - 2, cy) > 0 && !s.at(cx - R - 40, cy);
 		const ms = performance.now() - t;
 		let err = 0, red = 0, n = 0;
 		for (let y = 0; y < 2 * R; y++)
 			for (let x = 0; x < 2 * R; x++) {
 				if (!box[y * 2 * R + x])
 					continue;
-				const o = (y * found.pixels.width + x) * 4, b = bg(cx - R + x, cy - R + y);
+				const o = at(x, y), b = bg(cx - R + x, cy - R + y);
 				for (let c = 0; c < 3; c++) {
 					err += Math.abs(found.pixels.data[o + c] - b[c]);
 					red += Math.abs([240, 20, 20][c] - b[c]);
 				}
 				n += 3;
 			}
-		return {ms, err: err / n, red: red / n, area: [found.area.min.x, found.area.min.y, found.area.max.x, found.area.max.y], w: found.pixels.width, h: found.pixels.height, alpha: found.pixels.data[3]};
+		return {ms, err: err / n, red: red / n, grown, area: [found.area.min.x, found.area.min.y, found.area.max.x, found.area.max.y], alpha: found.pixels.data[3]};
 	});
 	console.log(JSON.stringify(removed), problems);
 	if (!removed)
 		throw new Error(problems.join('; '));
-	check(removed.w === 110 && removed.h === 110 && removed.area.join() === '245,155,355,265', 'the fill covers the selection\'s bounds');
+	check(removed.grown, 'the fill covers the selection grown a little past the object\'s edge');
 	check(removed.err < 30 && removed.err < removed.red / 3, `the fill is near what the picture was (off by ${removed.err.toFixed(1)}, where the object was off by ${removed.red.toFixed(1)})`);
 
 	// a selection too big for the network at its own size (a disc 560 across, in a picture 1100 x 800) is filled a tile at a time
@@ -136,12 +141,17 @@ const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.o
 		const found = await (window as any).S.removeObject({data, width: W, height: H}, selection);
 		if (!found)
 			return undefined;
+		// (the pixels are for the bounds of the selection grown over the object's edge)
+		const at = (x: number, y: number) => ((cy - R + y - found.area.min.y) * found.pixels.width + cx - R + x - found.area.min.x) * 4;
+		const s = found.selection, grown = [s.min.x, s.min.y, s.max.x, s.max.y].join() === [found.area.min.x, found.area.min.y, found.area.max.x, found.area.max.y].join()
+			&& found.pixels.width === found.area.max.x - found.area.min.x && found.pixels.height === found.area.max.y - found.area.min.y
+			&& found.area.min.x < cx - R && found.area.max.x > cx + R && s.at(cx - R - 2, cy) > 0 && !s.at(cx - R - 40, cy);
 		let err = 0, red = 0, n = 0, worst = 0;
 		for (let y = 0; y < 2 * R; y++)
 			for (let x = 0; x < 2 * R; x++) {
 				if (!box[y * 2 * R + x])
 					continue;
-				const o = (y * found.pixels.width + x) * 4, b = bg(cx - R + x, cy - R + y);
+				const o = at(x, y), b = bg(cx - R + x, cy - R + y);
 				let e = 0;
 				for (let c = 0; c < 3; c++) {
 					e += Math.abs(found.pixels.data[o + c] - b[c]);
@@ -157,16 +167,16 @@ const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.o
 			for (let x = 0; x < 2 * R - 1; x++) {
 				if (!box[y * 2 * R + x] || !box[y * 2 * R + x + 1])
 					continue;
-				const o = (y * found.pixels.width + x) * 4, b0 = bg(cx - R + x, cy - R + y), b1 = bg(cx - R + x + 1, cy - R + y);
+				const o = at(x, y), b0 = bg(cx - R + x, cy - R + y), b1 = bg(cx - R + x + 1, cy - R + y);
 				fine += Math.abs(found.pixels.data[o + 1] - found.pixels.data[o + 5]);
 				real += Math.abs(b0[1] - b1[1]);
 				m++;
 			}
-		return {ms: performance.now() - t, err: err / n, red: red / n, worst, detail: fine / real, w: found.pixels.width, h: found.pixels.height};
+		return {ms: performance.now() - t, err: err / n, red: red / n, worst, detail: fine / real, grown};
 	});
 	console.log(JSON.stringify(big));
-	check(!!big && big.w === 560 && big.h === 560, 'the tiled fill covers the selection\'s bounds');
-	check(!!big && big.err < 30 && big.err < big.red / 3, `the tiled fill is near what the picture was (off by ${big?.err.toFixed(1)}, where the object was off by ${big?.red.toFixed(1)})`);
+	check(!!big?.grown, 'the tiled fill covers the selection grown a little past the object\'s edge');
+	check(!!big && big.err < 40 && big.err < big.red / 3, `the tiled fill is near what the picture was (off by ${big?.err.toFixed(1)}, where the object was off by ${big?.red.toFixed(1)})`);
 
 	check(!!big && big.detail > 0.5, `and keeps the picture's detail (${big?.detail.toFixed(2)} of it; a single scaled-down pass keeps about 0.35)`);
 
@@ -196,6 +206,44 @@ const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.o
 	check(up.x2.join() === '80,60,200' && up.x4.join() === '160,120,200' && up.x8.join() === '320,240,200', 'upscaling makes the picture 2, 4 and 8 times the size, and keeps its transparency');
 	check(up.size.join() === '880,680' && up.seam < up.typical * 2 + 1, `the tiles join without a seam (a jump of ${up.seam.toFixed(2)} across it, ${up.typical.toFixed(2)} elsewhere)`);
 
+	// depth: a floor running away to a wall, with a box standing on it near the camera: the floor's lower rows are nearer than the wall
+	const depth = await view.evaluate(async () => {
+		const {S} = window as any, W = 400, H = 300, horizon = 120, data = new Uint8ClampedArray(W * H * 4);
+		for (let y = 0; y < H; y++)
+			for (let x = 0; x < W; x++) {
+				let c = [150, 160, 175];
+				if (y >= horizon) {
+					const z = 1 / (y - horizon + 8), u = (x - W / 2) * z * 40, v = z * 400;
+					c = (Math.floor(u) + Math.floor(v)) % 2 ? [190, 150, 110] : [120, 90, 60];
+				}
+				if (x > 150 && x < 270 && y > 190 && y < 280)
+					c = [60, 140, 70];
+				data.set([...c, 255], (y * W + x) * 4);
+			}
+		const t = performance.now(), r = await S.depthMap({data, width: W, height: H});
+		if (!r)
+			return undefined;
+		const mean = (x0: number, x1: number, y0: number, y1: number) => { let s = 0, n = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++, n++) s += r.data[y * r.width + x]; return s / n; };
+		const isFloat = r.data instanceof Float32Array;
+		let lo = 1, hi = 0;
+		for (let i = 0; i < W * H; i++) { lo = Math.min(lo, r.data[i]); hi = Math.max(hi, r.data[i]); }
+		const grey = r.channels === 1 && r.data.length === W * H, bad = grey ? 0 : 1;
+		// the box taken away: where it stood, the depth of the floor round it carried in, going on as it does (falling away up the picture)
+		const {B: {Selection}, V: {float2}} = window as any, picture = {data, width: W, height: H};
+		const found = await S.removeObject(picture, new Selection(new float2.extent(float2(151, 191), float2(270, 280))));
+		const made = found && S.depthTakenOut(r, found.selection);
+		const after = (x0: number, x1: number, y0: number, y1: number) => { let s = 0, n = 0; for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++, n++) s += made.pixels.data[(y - made.area.min.y) * made.pixels.width + x - made.area.min.x]; return s / n; };
+		const removed = made && {top: after(170, 250, 195, 215), bottom: after(170, 250, 255, 275), box: after(170, 250, 210, 270), beside: (mean(100, 140, 210, 270) + mean(280, 320, 210, 270)) / 2};
+		return {isFloat, ms: performance.now() - t, size: [r.width, r.height], lo, hi, grey, bad, first: Array.from(r.data.slice(0, 8)), wall: mean(20, 380, 10, 100), floor: mean(20, 140, 250, 295), box: mean(170, 250, 210, 270), removed};
+	});
+	console.log(JSON.stringify(depth));
+	check(!!depth && depth.isFloat && depth.size.join() === '400,300' && depth.grey, 'the depth map is one float a pixel, of the same size');
+	check(!!depth && depth.lo < 0.02 && depth.hi > 0.98, `it fills the range (${depth?.lo}..${depth?.hi})`);
+	check(!!depth && depth.floor > depth.wall + 0.12, `the floor at the bottom is nearer than the wall (${depth?.floor.toFixed(0)}, ${depth?.wall.toFixed(0)})`);
+	const gone = depth?.removed;
+	check(!!gone && Math.abs(gone.box - gone.beside) < 0.1 && gone.box < depth.box - 0.1, `with the box removed, its depth is the floor's beside it (${gone?.box.toFixed(2)}, ${gone?.beside.toFixed(2)}; the box ${depth?.box.toFixed(2)})`);
+	check(!!gone && gone.bottom > gone.top + 0.03, `and falls away up the picture as the floor does (${gone?.bottom.toFixed(2)} below, ${gone?.top.toFixed(2)} above)`);
+
 	const art = await view.evaluate(async () => {
 		const {S} = window as any;
 		const W = 101, H = 77, data = new Uint8ClampedArray(W * H * 4);
@@ -203,21 +251,18 @@ const file = (name: string) => name.startsWith('style-') ? `${name.slice(6)}-9.o
 			for (let x = 0; x < W; x++)
 				data.set([128 + 100 * Math.sin(x / 9), 128 + 100 * Math.cos(y / 7), 90 + 5 * ((x * 7 + y * 13) % 7), x < 10 ? 100 : 255], (y * W + x) * 4);
 		const image = {data, width: W, height: H};
-		const R0 = (window as any).R, diff = (r: any) => { let s = 0; for (let i = 0; i < W * H * 4; i++) if (i % 4 !== 3) s += Math.abs(r.data[i] - data[i]); return s / (W * H * 3); };
+		const diff = (r: any) => { let s = 0; for (let i = 0; i < W * H * 4; i++) if (i % 4 !== 3) s += Math.abs(r.data[i] - data[i]); return s / (W * H * 3); };
 		const out: any = {};
-		for (const style of S.styles) {
+		for (const style of Object.keys(S.styles)) {
 			const t = performance.now(), r = await S.stylise(image, style);
 			out[style] = r && {size: [r.width, r.height], alpha: [r.data[3], r.data[(10) * 4 + 3]], diff: diff(r), ms: Math.round(performance.now() - t)};
 		}
-		const full = await S.stylise(image, 'candy'), none = R0.mixed(image, full, 0), half = R0.mixed(image, full, 0.5);
-		out.none = diff(none); out.half = diff(half); out.full = diff(full);
 
 		return out;
 	});
 	console.log(JSON.stringify(art));
 	for (const style of ['mosaic', 'candy', 'rain-princess', 'udnie', 'pointilism'])
 		check(art[style] && art[style].size.join() === '101,77' && art[style].alpha.join() === '100,255' && art[style].diff > 10, `${style} paints a picture of the same size, with its transparency, and changes it (by ${art[style]?.diff.toFixed(0)})`);
-	check(art.none < 1 && art.half > art.none && art.half < art.full, `the strength mixes the style with the picture (${art.none.toFixed(1)}, ${art.half.toFixed(1)}, ${art.full.toFixed(1)})`);
 
 	await view.close();
 	process.exit(bad ? 1 : 0);

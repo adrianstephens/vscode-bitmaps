@@ -143,6 +143,25 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 	check(l.join() === 'tools covered 3,editor end click,editor end click', `presses on the drawing over it and on the element are the same stack's (${l})`);
 	check(await page.$eval('#over', (e: HTMLElement) => e.style.cursor) === 'crosshair', 'and the cursor over the drawing is set on it');
 
+	// the press that focuses an inactive window: the page has the focus when it arrives, but it was made before the focus came
+	await page.evaluate(() => {
+		const w = window as any, focus = new Event('focus');
+		window.dispatchEvent(focus);
+		const press = new PointerEvent('pointerdown', {bubbles: true, button: 0, pointerId: 1, clientX: 200, clientY: 150});
+		Object.defineProperty(press, 'timeStamp', {value: focus.timeStamp - 10});
+		w.log.length = 0;
+		document.getElementById('stage')!.dispatchEvent(press);
+	});
+	l = await log();
+	check(l.length === 0, `a press made before the page gained the focus is not the stack's (${l})`);
+	await page.mouse.click(200, 150);
+	l = await log();
+	check(l.some((s: string) => s.includes('end click')), `a press after it is (${l})`);
+	await page.evaluate(() => { document.hasFocus = () => false; });
+	await page.mouse.click(200, 150);
+	l = await log();
+	check(l.length === 0, `nor is a press while the page has no focus (${l})`);
+
 	await view.close();
 	console.log(bad ? `${bad} FAILED` : 'all passed');
 	process.exit(bad ? 1 : 0);

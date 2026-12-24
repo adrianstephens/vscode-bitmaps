@@ -1,22 +1,33 @@
 // What the bitmap viewer's modes share: the page's canvas and the programs it draws with, the tools, the current mode,
 // and the modes the others are made from (Mode, PanMode, PictureMode)
-import { Tooltip, vscode, RPC, createSVGElement, $ } from '@isopodlabs/vscode_utils/webview/shared.js';
-import { RGBA, asRGBA, clamp } from '../common/colour.js';
-import { ShaderProgram, bitmapToImage, Pixels, createPixels, imageSize, imageRect, getPixel, PixelStorage, resizePixels, Offscreen } from '../common/opengl.js';
+import { Tooltip, vscode, createElement, $, RPC } from '@isopodlabs/vscode_utils/webview/shared.js';
+import { RGBA, RGBtoHex, type RGB } from '../common/colour.js';
+import { ShaderProgram, Offscreen } from '../common/opengl.js';
+import { Pixels, imageSize, imageRect, pixelsFrom, updateRect } from '../common/pixels.js';
+import type { DepthPixels } from './view3d.js';
 
 import { float2, float3, float2x3, float3x3, float4x4 } from '@isopodlabs/maths/vector';
-import { Selection } from './bitmapSelection.js';
-import { Painter, type PaintHost, type CloneSource } from './paint.js';
-import { Transformer, TransformSession } from './transform.js';
-import { Guides, type Guide, type GuideView, gridLines, stripLayout } from '../common/guides.js';
+import { Selection, type SelectMode } from './bitmapSelection.js';
+import { Painter, type PaintHost, menuIcons as paintIcons } from './paint.js';
+import { Guides, type Guide, type GuideView, gridLines, stripLayout, paintOn } from '../common/guides.js';
 import { History } from '../common/history.js';
-import { Cascade, CascadeItem, mergeItems, toggleItem, sliderItem, choiceItem, valueFace, svgFace, icons } from '../common/cascade.js';
-import { canvas3d, shader, warpPixels, drawQuad, alphaExtent, liftSelection, warpSelected } from './raster.js';
-import { carriedBounds, planar } from '../common/transformbox.js';
-import { Pan } from '../common/pan.js';
+import { Cascade, CascadeItem, mergeItems, toggleItem, opItem, sliderItem, choiceItem, colourItems, svgFace, swatchFace, icons } from '../common/cascade.js';
+import { canvas3d, shader, loadShader, warpPixels, thumbnail, drawQuad } from './raster.js';
+import { type Carry, planar } from '../common/transformbox.js';
 import { NavigateHooks, Input, Place, command, InputLayer } from '../common/navigate.js';
-import type { RawImage, MessageOut } from './bitmap.js';
+import type { RawImage, MessageOut, ValuesInfo, SentPixels, ChannelData } from './bitmap.js';
 import { GlassBackdrop } from '../common/glass.js';
+import { Pan } from '../common/pan.js';
+import { Transformer, type TransformSession } from './transform.js';
+
+
+// where the clone stamp copies from: pixels, and the point Alt-clicked as it is on them (a stroke copies the pixel as far from that point
+// as it is from where the stroke began)
+export interface CloneSource {
+	from:		Pixels;
+	at:			float2;
+	offset?:	float2;		// once a stroke has begun, how far the source is from where it paints (on the source's pixels)
+}
 
 /** Something put on a picture (dropped, pasted, traced), tagged with what kind of thing it is: a mode takes the kinds it can. An image is
  *  known here; other kinds only where they are made and used. */
@@ -30,11 +41,13 @@ export interface Dropped extends Put {
 	pixels:		Pixels<4>;
 	left?:		number;
 	top?:		number;
+	visible?:	boolean;	// (shown, unless it says not)
+	nearness?:	DepthPixels;	// how near each of its pixels looks
 }
 export const isImage = (p: Put): p is Dropped => p.kind === 'image';
 
 export let programBG:		ShaderProgram;
-export let programLayer:	ShaderProgram;	// what layers (and slices) are drawn with, in the fan and as one is transformed
+export let programLayer:	ShaderProgram;	// what layers (and slices) are drawn with, in the 3D view and as one is transformed
 export let programTextWarp:	ShaderProgram;	// what carries a picture by a mesh: the flat text to where its warp puts it (text is set as it is typed, so this is here before it)
 
 // the programs the modes draw with, made once as the page starts
@@ -51,7 +64,6 @@ export function postMessage(message: MessageOut) {
 
 // Pixels from a picture as it is sent: colour (bytes of rgba, or floats: 16 bits, or HDR) as it is; grey (one channel) as one channel,
 // bytes as they are and deeper grey (16 bits, a scan's values) as floats
-export type SentPixels = Pixels<1 | 4, Uint8ClampedArray<ArrayBuffer> | Uint8Array<ArrayBuffer> | Int16Array<ArrayBuffer> | Uint16Array<ArrayBuffer> | Float32Array<ArrayBuffer>>
 export function receivedPixels(p: SentPixels): Pixels {
 	const {data, width, height} = p;
 	if (p.channels === 1 && !(data instanceof Uint8Array || data instanceof Uint8ClampedArray))
@@ -62,21 +74,52 @@ export function receivedPixels(p: SentPixels): Pixels {
 	return p.channels === 1 ? Pixels(bytes, width, height, 1) : Pixels(bytes, width, height);
 }
 
+// A channel the picture keeps beside its colour (as a PSD keeps them: an alpha channel, a selection saved or a depth map; or a spot colour's
+// ink): how selected each of its pixels is, 0..1, as big as the picture; and how its file shows it, which is kept for saving it again
+export interface KeptChannel extends Omit<ChannelData, 'data'> {
+	pixels:	Pixels<1, Float32Array<ArrayBuffer>> & {channels: 1};
+	id:		number;		// which it is, whatever is changed of it (which makes another of it), as long as the page has it
+	shown?:	boolean;	// seen over the picture (View > Channels), which is not kept with it
+}
+let channelIds = 0;
+// (as they come from the extension with the picture, and go back with it)
+export const keptChannel	= ({data, ...c}: ChannelData, width: number, height: number): KeptChannel => ({...c, id: ++channelIds, pixels: Pixels(new Float32Array(data), width, height, 1)});
+export const channelData	= ({pixels, shown, id, ...c}: KeptChannel): ChannelData => ({...c, data: pixels.data.slice()});
+
+// (their textures, while they are shown or painted: see PictureMode.drawChannels)
+const channelTextures = new Map<object, WebGLTexture>();
+function channelTexture(c: KeptChannel) {
+	let texture = channelTextures.get(c.pixels);
+	if (!texture)
+		channelTextures.set(c.pixels, texture = canvas3d.createTexture(c.pixels.width, c.pixels.height, c.pixels.data, {format: 'r32f', min: 'nearest', mag: 'nearest'}));
+	return texture;
+}
+
+// one as a face for the menu: it alone, grey (cached for each of its pixels)
+const channelFaces = new WeakMap<object, string>();
+export function channelFace(c: KeptChannel) {
+	let face = channelFaces.get(c.pixels);
+	if (!face) {
+		const {width, height, data} = c.pixels, grey = new Uint8ClampedArray(width * height * 4);
+		for (let i = 0; i < data.length; i++)
+			grey.fill(data[i] * 255, i * 4, i * 4 + 3), grey[i * 4 + 3] = 255;
+		channelFaces.set(c.pixels, face = `<img src="${thumbnail(Pixels(grey, width, height), 40).toDataURL()}" style="width:100%;height:100%;object-fit:contain;border-radius:2px">`);
+	}
+	return face;
+}
+
 //-----------------------------------------------------------------------------
 // matrices
 //-----------------------------------------------------------------------------
 
-function canvasMatrix(size: float2) {
-	return float2x3(float2(2 / size.x, 0), float2(0, -2 / size.y), float2(-1, 1));
-}
-
 // where a picture, drawn by an affine (from its own pixels to the window's, to clip space) after the homography `matrix`, lands: as a
 // 4x4 matrix of (x, y, 0, 1), with the homography's divisor in w
 export function planeMvp(base: float2x3, matrix: float3x3, z = 1) {
-	return float4x4.from2D(float3x3.from2D(base).matmul(matrix), z);
+//	return float4x4.from2D(float3x3.from2D(base).matmul(matrix), z);
+	return base.to3x3().matmul(matrix).to4x4(z);
 }
 
-// The picture as it lies flat on the window, for the fan to open from: the 2D view's matrix, in the model's own measure (the
+// The picture as it lies flat on the window, for the 3D view to open from: the 2D view's matrix, in the model's own measure (the
 // picture's longest side is 1), with every sheet at no depth; the picture's own place in the view is `at` (a slice of the grid).
 export function flatView(base: float2x3, longest: number, at = float2(0, 0)) {
 	return planeMvp(base, float3x3(float3(longest, 0, 0), float3(0, longest, 0), float3(at.x, at.y, 1)), 0);
@@ -99,31 +142,29 @@ export const menuIcon = {
 	apply:	'<rect x="2" y="3" width="12" height="10" rx="1"/><path d="M5.5 8l2 2 3.5-4"/>',
 	pixels:	'<path d="M3 3h10v10H3zM3 6.3h10M3 9.6h10M6.3 3v10M9.6 3v10"/>',
 	link:	'<path d="M6.5 9.5l3-3"/><path d="M7 4.5l1.5-1.5a2.5 2.5 0 0 1 3.5 3.5L10.5 8M9 11.5L7.5 13a2.5 2.5 0 0 1-3.5-3.5L5.5 8"/>',
+	channel:	'<rect x="2" y="2" width="9" height="9" rx="1"/><rect x="5" y="5" width="9" height="9" rx="1" fill="currentColor" fill-opacity="0.45"/>',
+	document:	'<path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/><rect x="5.5" y="7" width="5" height="5" fill="currentColor" fill-opacity="0.45" stroke="none"/>',
+	rename:		'<path d="M2.5 13.5l1-3.5 7.5-7.5 2.5 2.5-7.5 7.5z"/><path d="M9.5 4l2.5 2.5"/>',
+	copy:		'<rect x="2.5" y="2.5" width="8" height="8" rx="1"/><rect x="5.5" y="5.5" width="8" height="8" rx="1"/>',
+	up:			'<path d="M8 13V3M4 7l4-4 4 4"/>',
+	down:		'<path d="M8 3v10M4 9l4 4 4-4"/>',
+	save:	'<path d="M3 2.5h8l2.5 2.5v8.5h-10.5z"/><path d="M5.5 2.5v3.5h5v-3.5M5.5 13.5v-4h5v4"/>',
 };
 
 //-----------------------------------------------------------------------------
 // views
 //-----------------------------------------------------------------------------
 
-// What a picture's values are, if it says: those shown black and white (the lowest white when min > max: MONOCHROME1), their units,
-// and whether they are measured (a scan's) and not a picture's grey (0 black, 1 or 255 white); or, for colour, whether it is linear
-// light (HDR, which may go beyond 1)
-export interface ValuesInfo {
-	window?:	{min: number, max: number};
-	units?:		string;
-	linear?:	boolean;
-	measured?:	boolean;
-}
-
 // How a picture's values are seen and painted, made with it (View.of) and kept as long as it is: what is black and white, how a
 // colour (so many stops brighter, or a value) is put in them and taken back out, them as bytes of colour (grey through the window,
 // linear light made sRGB) and back, what the shaders are told, the View menu's items, a pixel as the tooltip gives it, and what
 // goes back to the extension with them
-export abstract class View {
+export abstract class Values {
 	abstract readonly min:	number;		// what is seen as black and white (a picture of values: its window's, so min > max when inverted; colour: 0 and full)
 	abstract readonly max:	number;
 	units?:		string;
 	linear?:	boolean;	// linear light (HDR): inks go beyond white, and what is made of them is not kept within 0..1
+	hidden		= [false, false, false, false];	// which of red, green, blue and alpha are not shown (View > Channels)
 
 	abstract ink(colour: RGBA, stops: number, value: number | undefined): RGBA;
 	abstract unink(pixel: RGBA): {colour: RGBA, stops: number, value?: number};
@@ -131,15 +172,36 @@ export abstract class View {
 	abstract fromRGBA(bytes: Pixels<4>): Pixels;
 
 	// (every one, as the programs are shared: a colour map's sampler on unit 2, apart from the picture's)
-	uniforms(image: Pixels): Record<string, unknown>	{ return {u_grey: false, u_linear: false, u_exposure: 0, u_tone: 0, u_mapped: false, u_colours: 2}; }
-	items(changed: () => void): CascadeItem[]			{ return []; }
+	uniforms(image: Pixels): Record<string, unknown>	{ return {u_grey: false, u_linear: false, u_exposure: 0, u_tone: 0, u_mapped: false, u_colours: 2, u_hidden: this.hidden.map(Number)}; }
+	items(changed: () => void): CascadeItem[]			{ return [channelsItem(this.hidden, changed)]; }
 	text(pixel: RGBA)									{ return `R:${pixel.r} G:${pixel.g} B:${pixel.b} A:${pixel.a}`; }
 	info(): ValuesInfo | undefined						{ return undefined; }
 	dispose()											{}
 }
 
+// Red, green, blue and alpha each shown or hidden (one alone is seen as grey), or all of them shown; and after them the channels the picture
+// keeps (Mode.channels), each seen over it or not (just these, for a picture of values, whose colour is not shown in parts)
+const CHANNELS = [['Red', '#e53935'], ['Green', '#43a047'], ['Blue', '#1e88e5'], ['Alpha', '']] as const;
+const disc = (colour: string, x: number, y: number, faint: boolean) => `<circle cx="${x}" cy="${y}" r="3.8" fill="${colour}" fill-opacity="${faint ? 0.15 : 0.85}" stroke="none"/>`;
+function channelsItem(hidden: boolean[] | undefined, changed: () => void): CascadeItem {
+	const colour	= hidden ? CHANNELS.filter((_, i) => !hidden[i]).map(c => c[0]) : [];
+	const kept		= Mode.channels.filter(c => c.shown).map(c => c.name);
+	return {
+		id:			'channels',
+		face:		() => hidden ? svgFace(disc(CHANNELS[0][1], 5.8, 6.2, hidden[0]) + disc(CHANNELS[1][1], 10.2, 6.2, hidden[1]) + disc(CHANNELS[2][1], 8, 10, hidden[2])) : svgFace(menuIcon.channel),
+		caption:	() => `Channels: ${[hidden ? (colour.length === 4 ? 'all' : colour.join(', ') || 'none') : '', kept.join(', ')].filter(s => s).join(' + ') || 'none shown'}`,
+		children:	() => [
+			...hidden ? [
+				...CHANNELS.map(([caption, colour], i) => toggleItem({caption, face: colour ? svgFace(disc(colour, 8, 8, false)) : svgFace(menuIcon.alpha), get: () => !hidden[i], set: v => { hidden[i] = !v; changed(); }})),
+				{face: () => svgFace(menuIcon.eye), caption: () => 'All', active: () => !hidden.some(h => h), select: () => { hidden.fill(false); changed(); return true; }},
+			] : [],
+			...Mode.channels.map(c => toggleItem({caption: c.name, face: channelFace(c), get: () => !!c.shown, set: v => { c.shown = v; changed(); }})),
+		],
+	};
+}
+
 // colour in bytes, as the tools paint it
-class ByteView extends View {
+export class ByteValues extends Values {
 	readonly min = 0;
 	readonly max = 255;
 	ink(colour: RGBA)			{ return colour; }
@@ -147,7 +209,7 @@ class ByteView extends View {
 	toRGBA(image: Pixels)		{ return image as Pixels<4, Uint8ClampedArray<ArrayBuffer>>; }
 	fromRGBA(bytes: Pixels<4>)	{ return bytes; }
 }
-export const BYTES = new ByteView;
+export const BYTES = new ByteValues;
 
 //-----------------------------------------------------------------------------
 // modes
@@ -160,10 +222,6 @@ const letGo = () => {
 	panning = undefined;
 };
 window.addEventListener('blur', letGo);
-
-const canvasPoint	= (e: MouseEvent) => mode.toScreen(mode.toImage(e.clientX, e.clientY));
-
-const guideOverlay	= createSVGElement('svg', {id: 'guides', class: 'overlay'});
 
 export function viewItem(children: () => CascadeItem[]): CascadeItem {
 	return {id: 'view', face: () => svgFace(icons.view), caption: () => 'View', children};
@@ -180,28 +238,56 @@ export abstract class Mode implements PaintHost {
 	static history	= new History(label => postMessage({command: 'edited', label}));
 	static tooltip 	= new Tooltip();
 
-	static guidesActive		= false;	// there is a picture the tools can be used on
-	static gridOn			= false;
+	// The guides, with the grid and its strips, drawn on a canvas of their own over the picture. They are there for any flat picture
+	// (see toolsEnabled), while their pointer layers are enabled; those are at the end of this file, as the one on the picture has to be
+	// added after the painter.
+	static guideOverlay	= createElement('canvas', {id: 'guides', className: 'overlay insp-guides'});
+	static gridOn		= false;
 
-	// (an edit of them is a step of the history; the bitmap editor's edits are titled)
+	// (an edit of them is a step of the history, titled)
 	static guides = new Guides((list, label, key) => {
-		const guides = Mode.guides, name = label.replace(/\b[a-z]/g, c => c.toUpperCase());
-		const put = (l: readonly Guide[]) => { guides.set(l); showGuides(); };
-		if (key) {
-			Mode.history.adjust(key, name, () => guides.list, put, list);
-		} else {
-			const before = guides.list;
-			guides.set(list);
-			Mode.history.record(name, () => put(before), () => put(list));
-		}
+		const name	= label.replace(/\b[a-z]/g, c => c.toUpperCase());
+		const put	= (l: readonly Guide[]) => { Mode.guides.set(l); Mode.drawGuides(); };
+		if (key)
+			Mode.history.adjust(key, name, () => Mode.guides.list, put, list);
+		else
+			Mode.history.change(name, put, Mode.guides.list, list);
 	});
 
+	// the view the guides are in, as the current mode shows the picture now (in window pixels, where the mode's are the canvas's)
+	static guideView(): GuideView {
+		const pr	= window.devicePixelRatio || 1;
+		const o		= mode.toScreen(float2(0, 0));
+		const psize	= mode.pictureSize();
+		const view: GuideView = {
+			t:			float2(o.x / pr, o.y / pr),
+			s:			(mode.toScreen(float2(1, 1)).x - o.x) / pr,
+			size:		float2(Mode.canvas.clientWidth, Mode.canvas.clientHeight),
+			grid:		Mode.gridOn && guideStrips.enabled,
+			hug:		true,
+			step:		1,
+			least:		1,
+			area:		() => psize && new float2.extent(float2(0, 0), psize),
+			edges:		() => { const box = mode.selection(); return box && {box, name: "selection's"}; },
+			pointOf:	e => { const c = mode.toScreen(mode.toImage(e.clientX, e.clientY)); return float2(c.x / pr, c.y / pr); },
+		};
+		return view;
+	}
+	// the guides drawn as things are now (not as they were when the view that asked was made: a menu holds on to one while the grid or the
+	// guides are switched) (handed to the guides as it is, so it names Mode, not this)
+	static drawGuides() {
+		const view = Mode.guideView();
+		const paint = paintOn(Mode.guideOverlay, view.size);
+		if (paint && guideStrips.enabled && view.s > 0) {
+			const layout = stripLayout(view);
+			gridLines(paint, view, layout);
+			Mode.guides.lines(paint, view);
+			Mode.guides.strips(paint, view, layout);
+		}
+	}
+
 	static {
-		this.menu.backdrop = new GlassBackdrop(this.canvas, () => RPC<{vert: string, frag: string}>({command: 'getShaders', type: 'glass'}));
-		//this.menu.opened = () => {
-		//	mode.redraw();
-		//	Mode.tooltip.hide();
-		//}
+		this.menu.backdrop = new GlassBackdrop(this.canvas, async () => ({vert: await loadShader('glass.vert'), frag: await loadShader('glass.frag')}));
 
 		new ResizeObserver(() => {
 			const size = canvas3d.resize();
@@ -212,14 +298,11 @@ export abstract class Mode implements PaintHost {
 
 		this.canvas.addEventListener('wheel', event => event.preventDefault(), {passive: false});
 
-		//this.canvas.addEventListener('pointerdown', () => tooltip.hide());	// (hover does not run during a drag)
-
-		this.canvas.after(guideOverlay);		// (under what the tools and a transform draw)
 		this.input.add({
 			menu: e => {
 				const items = mode.menu();
 				if (items.length)
-					this.openMenu(e.clientX, e.clientY, items);
+					this.openMenu(e.clientX, e.clientY, items, true);
 				return true;
 			},
 			key: e => {
@@ -235,43 +318,18 @@ export abstract class Mode implements PaintHost {
 			},
 		}, Place.page);
 
-		// the strips and the marks on them over an editor
-		let guidesCovered	= false;	// something over the strips has the picture (a transform; an editor is under them)
-		this.input.add({
-			press:		e => {
-				if (!this.guidesActive || guidesCovered)
-					return;
-				const view = guideView(), c = view.pointOf(e);
-				if (!this.guides.stripAt(view, c))
-					return;
-				if (e.button === 2)
-					return true;
-				if (e.button === 0)
-					return this.guides.pressStrip(view, c);
-			},
-			hover:		e => {
-				const view = guideView();
-				return this.guidesActive && !guidesCovered ? this.guides.hoverStrip(view, view.pointOf(e)) : undefined;
-			},
-			menu:		e => {
-				const view = guideView(), c = view.pointOf(e), strip = this.guidesActive && !guidesCovered ? this.guides.stripAt(view, c) : undefined;
-				if (!strip)
-					return false;
-				this.openMenu(e.clientX, e.clientY, this.guides.items(view, strip, c));
-				return true;
-			},
-			covered:	by => guidesCovered = by !== undefined,
-		}, Place.guides);
-
+		// (here, before the painter and a transform put their overlays straight after the canvas, so it is over them)
+		this.canvas.after(this.guideOverlay);
 	}
 
 	// the tools and the transforms can be used, or cannot (the picture is in 3D, or there is nothing to edit); the guides too (they only
 	// need a flat picture to be put on, so a picture that is only looked at -- values, a volume of them unfolded -- has them without the tools)
 	static toolsEnabled(on: boolean, guides = on) {
 		painter.enabled(on);
-		this.guidesActive = guides;
-		guideOverlay.classList.toggle('hidden', !guides);
-		showGuides();
+		guideStrips.enabled = guidesOnPicture.enabled = guides;
+		this.guideOverlay.classList.toggle('hidden', !guides);
+		Mode.input.refresh();
+		this.drawGuides();
 		mode.toolsChanged(on);
 	}
 	// another mode is the current one
@@ -281,17 +339,61 @@ export abstract class Mode implements PaintHost {
 		mode = next;
 		painter.host = next;
 		next.activate();
+		this.menu.refresh(true);		// (once it has: the tools it enables are among the menu's items)
 	}
-	// A new picture, in a mode made for it, with the guides its file has: what was done to the last one (and is being done) is dropped
-	static enterPicture(next: Mode, guideList?: Guide[]) {
+	static reset(guideList?: Guide[], channels: readonly KeptChannel[] = []) {
 		this.history.clear();
 		painter.reset();
 		this.guides.reset(guideList);
-		this.enter(next);		// (which shows them)
+		this.channels = channels;
 	}
 
-	static openMenu(x: number, y: number, items?: CascadeItem[]) {
-		this.menu.open(x, y, items);
+	// the channels the picture keeps (see KeptChannel), whichever mode it is in
+	static channels: readonly KeptChannel[] = [];
+	// (another list of them, as an edit)
+	static setChannels(label: string, list: readonly KeptChannel[]) {
+		this.history.change(label, (l: readonly KeptChannel[]) => this.putChannels(l), this.channels, list);
+	}
+	private static putChannels(list: readonly KeptChannel[]) {
+		this.channels = list;
+		if (mode instanceof PictureMode)
+			mode.channelsChanged();
+		this.menu.refresh();
+		mode.redraw();
+	}
+	// a name none of the others has: this, or it numbered
+	static channelName(name: string, except?: number) {
+		const names = new Set(this.channels.filter(c => c.id !== except).map(c => c.name));
+		let unique = name;
+		for (let n = 2; names.has(unique); n++)
+			unique = `${name} ${n}`;
+		return unique;
+	}
+	// (which it is)
+	static addChannel(label: string, name: string, pixels: KeptChannel['pixels'], options?: Omit<Partial<KeptChannel>, 'id' | 'pixels'>) {
+		const id = ++channelIds;
+		this.setChannels(label, [...this.channels, {...options, name: this.channelName(name), pixels, id}]);
+		return id;
+	}
+	// One of them changed, as an edit: one of its options turned a step at a time (`key`) is one edit
+	static editChannel<K extends keyof KeptChannel>(label: string, id: number, field: K, value: KeptChannel[K], key?: string) {
+		const put = (v: KeptChannel[K]) => this.channels.map(c => c.id === id ? {...c, [field]: v} : c);
+		if (key)
+			this.history.adjust(key, label, () => this.channels.find(c => c.id === id)?.[field] as KeptChannel[K], v => this.putChannels(put(v)), value);
+		else
+			this.setChannels(label, put(value));
+	}
+	// them as the picture is carried (by `carry`, from its coordinates onto a canvas of `size` from 0, 0), for an edit of all of it to put
+	static carriedChannels(carry: Carry, size: float2) {
+		return Promise.all(this.channels.map(async c => ({...c, pixels: await warpPixels(c.pixels, carry, float2.extent.fromSize(float2(0, 0), size))})));
+	}
+	// them as they go to the extension with the picture
+	static channelsData() {
+		return this.channels.length ? this.channels.map(channelData) : undefined;
+	}
+
+	static openMenu(x: number, y: number, items?: CascadeItem[], root?: boolean) {
+		this.menu.open(x, y, items, root);
 		mode.redraw();
 		painter.menuOpened(x, y);
 	}
@@ -324,13 +426,13 @@ export abstract class Mode implements PaintHost {
 		if (this.texture)
 			canvas3d.deleteTexture(this.texture);
 		this.texture = undefined;
-		this.view.dispose();
+		this.values.dispose();
 	}
 
 	// the size of the whole picture, which guides and the grid cover
 	abstract pictureSize():	float2 | undefined;
 	// how its values are seen and painted (see View): made with it, as a picture is loaded
-	view: View = BYTES;
+	values: Values = BYTES;
 
 	//Paint Host
 	abstract pick(x: number, y: number): RGBA | undefined;
@@ -343,6 +445,8 @@ export abstract class Mode implements PaintHost {
 	abstract toImage(x: number, y: number): float2;
 	abstract toScreen(p: float2): float2;
 	abstract pixelSize():	number;
+	// what a picture of one channel (which has no transparency) is left with where it loses pixels: the background colour's value
+	protected backgroundValue() { return painter.ink('bg').r; }
 
 	redraw() {
 		Mode.input.draw();
@@ -365,20 +469,25 @@ export abstract class Mode implements PaintHost {
 	// editing
 	
 	menu(): CascadeItem[] {				// more for the tool menu (a View item among them has its strip joined to the page's)
-		const view = guideView();
-		return [...painter.menuItems(), viewItem(() => [
-			...Mode.guidesActive ? [
-				toggleItem({caption: 'Grid', face: svgFace(icons.grid), get: () => Mode.gridOn, set: v => { Mode.gridOn = v; showGuides(); }, main: {id: 'grid'}}),
-				Mode.guides.viewItem(view),
-			] : [],
-			...this.view.items(() => this.redraw()),
-		])];
+		const changed = () => this.redraw();
+		return [...painter.menuItems(), viewItem(() => {
+			const values = this.values.items(changed);
+			return [
+				...guideStrips.enabled ? [
+					toggleItem({caption: 'Grid', face: svgFace(icons.grid), get: () => Mode.gridOn, set: v => { Mode.gridOn = v; Mode.drawGuides(); }, main: {id: 'grid'}}),
+					Mode.guides.viewItem(Mode.drawGuides),
+				] : [],
+				...values,
+				// (a picture of values has no Channels of its own for those the picture keeps to be among)
+				...Mode.channels.length && !values.some(i => i.id === 'channels') ? [channelsItem(undefined, changed)] : [],
+			];
+		})];
 	}
 	snap(p: float2) {					// a point of the picture moved onto the guides near it
-		return Mode.guidesActive ? Mode.guides.snap(guideView(), p) : p;
+		return guideStrips.enabled ? Mode.guides.snap(Mode.guideView(), p) : p;
 	}
 	snapMove(d: float2, box: float2.extent) {	// a move of a box made so that its edges or middle land on guides near them
-		return Mode.guidesActive ? Mode.guides.snapMove(guideView(), d, box) : d;
+		return guideStrips.enabled ? Mode.guides.snapMove(Mode.guideView(), d, box) : d;
 	}
 	cloneSource(at: float2, all: boolean): CloneSource | undefined {	// what the clone stamp copies from: what the tools draw on, as it is then
 		const from = this.target();
@@ -386,22 +495,6 @@ export abstract class Mode implements PaintHost {
 	}
 	changed(changed: Pixels, rect?: float2.extent) {	// pixels of an image have changed
 		this.redraw();
-	}
-	// the transform menu's flips, turns and crop (the whole document is changed, so a transform under way is applied first)
-	// Files dropped on it: the images among them are for it to do with as it will
-	async drop(files: File[], x: number, y: number) {
-		const items: Dropped[] = [];
-		for (const file of files) {
-			if (!file.type.startsWith('image/'))
-				continue;
-			try {
-				items.push({kind: 'image', name: file.name.replace(/\.[^.]*$/, ''), pixels: bitmapToImage(await createImageBitmap(file))});
-			} catch {
-				// not an image the browser can read
-			}
-		}
-		if (items.length)
-			await this.put?.(items, undefined, float2(x, y));
 	}
 	/** Things put on it (images dropped or pasted, shapes traced), for it to do with as it will: layers over a picture, slices of an array,
 	 *  faces of a cube. `at` is where in the window they were dropped. A mode without this takes none. */
@@ -457,32 +550,21 @@ export abstract class PanMode extends Mode implements NavigateHooks {
 	// the 2D view of the picture (for a cube, of its unfolded layout)
 	readonly pan		= new Pan(Mode.canvas, this);
 	protected panInput	= Input.on(Mode.canvas).add(this.pan, Place.view);
-/*	protected tipInput	= Input.on(Mode.canvas).add({
-		hover: e => {
-			const text = this.tooltip(e.clientX, e.clientY);
-			if (text)
-				Mode.tooltip.show(text, e.clientX + 12, e.clientY + 12);
-			else
-				Mode.tooltip.hide();
-			return undefined;
-		},
-		leave: () => Mode.tooltip.hide(),
-	}, Place.view);
-*/
 	// so it can be overridden (by, eg cubemaps)
-	click(clientX: number, clientY: number) {
-	}
+	//click(clientX: number, clientY: number) {
+	//}
 	// a right click that was not a drag (a drag pans): the menu
 	// (an arrow, as it is called without its object)
 	contextMenu(clientX: number, clientY: number) {
 		const items = mergeItems(this.menu());
 		if (items.length)
-			Mode.openMenu(clientX, clientY, items);
+			Mode.openMenu(clientX, clientY, items, true);
 	};
 
 	// the picture's own pixels to clip space, as the 2D view has them
 	protected pictureMatrix() {
-		return canvasMatrix(imageSize(Mode.canvas)).mulAffine(this.pan.matrix());
+		const {width, height} = Mode.canvas;
+		return float2x3(float2(2 / width, 0), float2(0, -2 / height), float2(-1, 1)).mulAffine(this.pan.matrix());
 	}
 
 	override fit() {
@@ -509,6 +591,9 @@ export abstract class PanMode extends Mode implements NavigateHooks {
 //-----------------------------------------------------------------------------
 // PictureMode
 //-----------------------------------------------------------------------------
+
+// the document's entry in a layer strip (under the layers, or the picture), standing for the document itself: see PictureMode.document
+export const DOCUMENT = Symbol('document');
 
 // a 2D picture, in the 2D view: of colour (rgba), or (a plain image) of one channel of values
 export abstract class PictureMode<P extends Pixels = Pixels<4>> extends PanMode {
@@ -537,24 +622,229 @@ export abstract class PictureMode<P extends Pixels = Pixels<4>> extends PanMode 
 	// how the picture is drawn while something of it is transformed (in place of drawing it as it is), if it is
 	protected preview: (() => void) | undefined;
 
+	//-------------------------------------------------------------------------
+	// the document, as the layer strip has it
+	//-------------------------------------------------------------------------
+
+	// What of the document is chosen in the layer strip, in place of a layer (or the picture): the document itself, which has nothing for the
+	// tools to paint (so they are not offered, and a transform is of all of it); or one of the channels it keeps, which they paint in grey
+	// (white selected, or ink), seen alone. (Choosing a layer leaves it.)
+	protected document?: {channel?: number};
+	private pictureValues?: Values;		// (the picture's, while a channel is painted: the tools use its, one channel of floats from 0 to 1)
+	protected abstract channelValues(c: KeptChannel): Values;
+
+	// what a lens blur can take its depth from (see PaintHost): the channels the picture keeps, which are over what the tools draw on when
+	// that is as big as the picture (a picture of layers adds the current layer's own depth)
+	depths(): {name: string, pixels: DepthPixels}[] {
+		const t = this.target();
+		return t ? Mode.channels.filter(c => c.pixels.width === t.width && c.pixels.height === t.height).map(c => ({name: c.name, pixels: c.pixels as DepthPixels})) : [];
+	}
+	paintedChannel() {
+		const id = this.document?.channel;
+		return id === undefined ? undefined : Mode.channels.find(c => c.id === id);
+	}
+	chooseDocument(chosen: {channel?: number} | undefined) {
+		this.targetChanged();
+		this.document = chosen;
+		if (this.pictureValues) {
+			this.values.dispose();
+			this.values = this.pictureValues;
+			this.pictureValues = undefined;
+		}
+		const c = this.paintedChannel();
+		if (c) {
+			this.pictureValues = this.values;
+			this.values = this.channelValues(c);
+		}
+		Mode.menu.refresh();
+		this.redraw();
+	}
+	// (the channel painted may have other pixels now, as it is transformed; or have gone, as an edit is undone: the document itself is left chosen)
+	channelsChanged() {
+		if (this.document?.channel === undefined)
+			return;
+		if (this.paintedChannel())
+			this.targetChanged();
+		else
+			this.chooseDocument({});
+	}
+
+	// (what the tools need of the target while a channel is painted)
+	protected pickChannel(x: number, y: number) {
+		const c = this.paintedChannel(), {width, height, data} = c?.pixels ?? {width: 0, height: 0, data: []};
+		const v = x >= 0 && y >= 0 && x < width && y < height ? data[y * width + x] : undefined;
+		return v === undefined ? undefined : RGBA(v, v, v, 1);
+	}
+	// pixels of one painted, kept from 0 to 1, and its texture and face made again: whether they are one's
+	protected channelChanged(changed: Pixels, rect?: float2.extent) {
+		const c = Mode.channels.find(c => c.pixels === changed);
+		if (!c)
+			return false;
+		rect ??= imageRect(changed);
+		updateRect(c.pixels, rect, v => Math.min(1, Math.max(0, v)));
+		const texture = channelTextures.get(c.pixels);
+		if (texture)
+			canvas3d.updateTexture(texture, c.pixels.data, c.pixels.width, 1, rect);
+		channelFaces.delete(c.pixels);
+		this.redraw();
+		return true;
+	}
+	protected channelShownBy(image: Pixels) {
+		const c = Mode.channels.find(c => c.pixels === image);
+		const base = c && canvas3d.offscreenOn(channelTexture(c), image.width, image.height, undefined, canvas3d.formatOf(image.data, 1));
+		return base && {...base, end: () => { base.end(); channelFaces.delete(c.pixels); this.redraw(); }};
+	}
+
+	// A transform of the channel painted (all of it), seen alone as it is carried
+	protected channelTransform(c: KeptChannel): TransformSession {
+		const whole = imageRect(c.pixels), mvp = () => planeMvp(this.pictureMatrix(), float3x3.identity());
+		return {
+			box: whole, label: 'Free Transform',
+			update: carry => {
+				const [matrix, warp] = planar(carry);
+				this.preview = () => {
+					const texture = channelTexture(c), none = new float2.extent(float2(0, 0), float2(0, 0));
+					drawQuad(canvas3d, programLayer, texture, whole, {mask: {texture, area: none, outside: 0, inverted: false, density: 255}, view: 'alone'}, 1, mvp());
+					drawQuad(canvas3d, programLayer, texture, whole, {mask: {texture, area: whole, outside: 0, inverted: false, density: 255}, view: 'alone'}, 1, planeMvp(this.pictureMatrix(), matrix), undefined, warp);
+				};
+				this.redraw();
+			},
+			end: async carry => {
+				this.preview = undefined;
+				this.redraw();
+				if (carry) {
+					const pixels = await warpPixels(c.pixels, carry, whole);
+					Mode.setChannels('Free Transform', Mode.channels.map(d => d.id === c.id ? {...d, pixels} : d));
+				}
+				return undefined;
+			},
+		};
+	}
+
+	// the document's entry in the layer strip: what it is called and shown as, and what is done there
+	documentName() {
+		const c = this.paintedChannel();
+		return c ? `Document: ${c.name} (its channel, being painted)` : 'Document (its channels; transforms are of all of it)';
+	}
+	documentFace() {
+		const c = this.paintedChannel();
+		return c ? channelFace(c) : svgFace(menuIcon.document);
+	}
+	// A new channel (black: nothing selected), to paint, or the selection saved as one; then each channel it keeps, chosen to paint it, with
+	// what is done to it
+	documentItems(): CascadeItem[] {
+		const list = Mode.channels, selection = this.selection(), {width, height} = this.image;
+		const blank = () => Pixels(new Float32Array(width * height), width, height, 1);
+		const now = (c: KeptChannel) => Mode.channels.find(d => d.id === c.id) ?? c;
+		const kinds = [
+			{value: 'masked' as const,		face: svgFace('<rect x="2.5" y="3.5" width="11" height="9" fill="currentColor" fill-opacity="0.45"/><circle cx="8" cy="8" r="2.5" fill="var(--vscode-editor-background, #000)"/>'), caption: 'Masked areas (what is not selected is coloured, as in a new one)'},
+			{value: 'selected' as const,	face: svgFace('<rect x="2.5" y="3.5" width="11" height="9"/><circle cx="8" cy="8" r="2.5" fill="currentColor" fill-opacity="0.45"/>'), caption: 'Selected areas'},
+			{value: 'spot' as const,		face: svgFace('<circle cx="8" cy="8" r="5" fill="currentColor" fill-opacity="0.45"/>'), caption: 'A spot colour\'s ink'},
+		];
+		const kind = (c: KeptChannel) => c.spot ? 'spot' : c.inverted ? 'selected' : 'masked';
+		const move = (i: number, j: number) => {
+			const l = [...Mode.channels];
+			l.splice(j, 0, ...l.splice(i, 1));
+			Mode.setChannels('Move Channel', l);
+		};
+		return [
+			opItem(svgFace(menuIcon.plus), 'New channel, to paint (black: nothing of it selected)', () => this.chooseDocument({channel: Mode.addChannel('New Channel', 'Alpha', blank())})),
+			...selection ? [opItem(svgFace(menuIcon.save), 'Save the selection as a new channel', () => { Mode.addChannel('Save Selection', 'Alpha', this.savedSelection(selection)); })] : [],
+			...list.map((c, i): CascadeItem => ({
+				face:		() => channelFace(now(c)),
+				caption:	() => `${now(c).name}${c.spot ? ' (a spot colour)' : ''}${this.paintedChannel()?.id === c.id ? ' (being painted)' : ' (click to paint it)'}`,
+				active:		() => this.paintedChannel()?.id === c.id,
+				select:		() => this.chooseDocument({channel: c.id}),
+				children:	() => [
+					toggleItem({caption: 'Seen over the picture (as View > Channels has it)', face: svgFace(menuIcon.eye), get: () => !!now(c).shown, set: v => { now(c).shown = v; this.redraw(); }}),
+					opItem(svgFace(menuIcon.rename), `Rename (it is ${now(c).name})`, () => {
+						RPC<string | undefined>({command: 'askText', prompt: 'The channel\'s name', value: now(c).name}).then(name => {
+							name = name?.trim();
+							if (name && name !== now(c).name)
+								Mode.editChannel('Rename Channel', c.id, 'name', Mode.channelName(name, c.id));
+						});
+					}),
+					choiceItem({caption: 'Its colour shows', get: () => kind(now(c)), set: v => {
+						const {inverted, spot} = {inverted: v === 'selected' || undefined, spot: v === 'spot' || undefined};
+						Mode.setChannels('Channel Options', Mode.channels.map(d => d.id === c.id ? {...d, inverted, spot} : d));
+					}}, kinds),
+					{
+						face:		() => swatchFace(RGBtoHex(this.channelColour(now(c)))),
+						caption:	() => `Colour ${RGBtoHex(this.channelColour(now(c)))}`,
+						children:	() => colourItems(`channel-${c.id}`, () => this.channelColour(now(c)), colour => Mode.editChannel('Channel Colour', c.id, 'colour', [colour.r / 255, colour.g / 255, colour.b / 255], `channel-colour-${c.id}`)),
+					},
+					sliderItem({label: 'opacity', caption: c.spot ? 'Solidity' : 'Opacity', min: 0, max: 100, markers: 5,
+						get: () => Math.round((now(c).opacity ?? 0.5) * 100), set: v => Mode.editChannel('Channel Opacity', c.id, 'opacity', v / 100, `channel-opacity-${c.id}`)}),
+					{
+						face:		() => svgFace(menuIcon.select),
+						caption:	() => 'Selection: click to load it as the selection',
+						select:		() => (this.loadChannel(now(c), 'replace', 'Load Selection'), true),
+						children:	() => this.selectionItems(now(c)),
+					},
+					opItem(svgFace(menuIcon.copy), 'Duplicate', () => {
+						const {pixels, id, shown, ...d} = now(c);
+						Mode.addChannel('Duplicate Channel', `${d.name} copy`, Pixels(pixels.data.slice(), pixels.width, pixels.height, 1), d);
+					}),
+					...i > 0 ? [opItem(svgFace(menuIcon.up), 'Move up (before the one above it)', () => move(i, i - 1))] : [],
+					...i < list.length - 1 ? [opItem(svgFace(menuIcon.down), 'Move down', () => move(i, i + 1))] : [],
+					opItem(svgFace(menuIcon.trash), 'Delete the channel', () => Mode.setChannels('Delete Channel', Mode.channels.filter(d => d.id !== c.id))),
+				],
+			})),
+		];
+	}
+	private channelColour(c: KeptChannel): RGB {
+		const [r, g, b] = c.colour ?? [1, 0, 0];
+		return {r: Math.round(r * 255), g: Math.round(g * 255), b: Math.round(b * 255)};
+	}
+
 	// (the view's uniforms first, as it may bind a texture of its own: unit 0 last, as it is the one left active)
 	protected drawFlat() {
-		const view = this.view.uniforms(this.image);
+		const view = this.values.uniforms(this.image);
 		canvas3d.bindTexture2D(this.texture ?? null);
 		this.program2D.draw({
 			u_texture: 	0,
 			...view,
-			u_size:    	[this.image!.width, this.image!.height],
+			u_size:    	[this.image.width, this.image.height],
 			u_viewport:	[Mode.canvas.width, Mode.canvas.height],
 			u_scale:   	this.pan.scale,
 			u_offset:  	[this.pan.offset.x, this.pan.offset.y],
 		});
+		this.drawChannels();
 	}
 
-	// what a picture of one channel (which has no transparency) is left with where it loses pixels: the background colour's value
-	protected backgroundValue() {
-		return painter.ink('bg').r;
+	// The channels the picture keeps that are shown (View > Channels), as Photoshop shows them: over its colour, each a veil of its own colour
+	// (at its opacity) where it is dark; or with none of the colour shown, one alone in grey (dark where it is), or several veils over white.
+	// (Dark is where it is not selected; or where it is, if its colour shows what is; or where there is ink, for a spot colour's.)
+	// (one painted is seen alone, in grey, white where it is selected or has ink, as it is painted)
+	private drawChannels() {
+		for (const [pixels, texture] of channelTextures) {
+			if (!Mode.channels.some(c => c.pixels === pixels)) {
+				canvas3d.deleteTexture(texture);
+				channelTextures.delete(pixels);
+			}
+		}
+		const painted = this.paintedChannel();
+		const shown = painted ? [painted] : Mode.channels.filter(c => c.shown);
+		if (!shown.length)
+			return;
+		const alone = !!painted || this.values.hidden.every(h => h), area = imageRect(this.image), mvp = planeMvp(this.pictureMatrix(), float3x3.identity());
+		const draw = (c: KeptChannel, view: 'over' | 'alone', density: number) => {
+			const texture = channelTexture(c);
+			const [r, g, b] = c.colour ?? [1, 0, 0];
+			drawQuad(canvas3d, programLayer, texture, area, {
+				mask: {texture, area: imageRect(c.pixels), outside: 0, inverted: c !== painted && !!(c.inverted || c.spot), density: density * 255},
+				view,
+				colour: [r, g, b, 1],
+			}, 1, mvp);
+		};
+		if (alone && shown.length === 1)
+			return draw(shown[0], 'alone', 1);
+		if (alone)
+			draw(shown[0], 'alone', 0);		// (white: nothing of it is taken)
+		for (const c of shown)
+			draw(c, 'over', c.opacity ?? 0.5);
 	}
+
 	override redraw() {
 		canvas3d.initViewport();
 		if (this.preview)
@@ -562,302 +852,68 @@ export abstract class PictureMode<P extends Pixels = Pixels<4>> extends PanMode 
 		else
 			this.drawFlat();
 
-		showGuides();
 		super.redraw();
-		//painter.draw();
+	}
 
-		//this.transformer.draw();
+	// (the channels it keeps are in Select, which the painter has while the tools are on)
+	override menu(): CascadeItem[] {
+		const items = super.menu(), channels = this.channelsItem();
+		// (joined to the painter's Select, whose face and caption it keeps)
+		return channels && items.some(i => i.id === 'select') ? [...items, {id: 'select', face: () => '', caption: () => 'Select', children: () => [channels]}] : items;
+	}
+
+	// Select > Channels, while there are any or a selection to save as one: the selection saved as a new one, and each loaded as the selection
+	// (or added to it, taken from it, or met with it), or the selection saved into it (the rest of what is done to them is the document's, in
+	// the layer strip)
+	private channelsItem(): CascadeItem | undefined {
+		const list = Mode.channels, selection = this.selection();
+		if (!list.length && !selection)
+			return undefined;
+		return {
+			id:			'kept-channels',
+			face:		() => svgFace(menuIcon.channel),
+			caption:	() => `Channels: ${list.length ? list.map(c => c.name).join(', ') : 'none (the selection can be saved as one)'}`,
+			children:	() => [
+				...selection ? [opItem(svgFace(menuIcon.save), 'Save the selection as a new channel', () => { Mode.addChannel('Save Selection', 'Alpha', this.savedSelection(selection)); })] : [],
+				...list.map((c): CascadeItem => ({
+					face:		() => channelFace(c),
+					caption:	() => `${c.name}${c.spot ? ' (a spot colour)' : ''}: click to load it as the selection`,
+					select:		() => (this.loadChannel(c, 'replace', 'Load Selection'), true),
+					children:	() => this.selectionItems(c),
+				})),
+			],
+		};
+	}
+	// a channel loaded as the selection (or added to it, taken from it, or met with it), or the selection saved into it
+	private selectionItems(c: KeptChannel): CascadeItem[] {
+		const selection = this.selection();
+		const item = (face: string, caption: string, select: () => void): CascadeItem => ({face: () => svgFace(face), caption: () => caption, select: () => (select(), true)});
+		return [
+			item(paintIcons.selectNew, 'Load as the selection', () => this.loadChannel(c, 'replace', 'Load Selection')),
+			item(paintIcons.selectAdd, 'Add to the selection', () => this.loadChannel(c, 'add', 'Add Channel to Selection')),
+			item(paintIcons.selectSub, 'Take from the selection', () => this.loadChannel(c, 'subtract', 'Subtract Channel from Selection')),
+			item(paintIcons.selectInt, 'Intersect with the selection', () => this.loadChannel(c, 'intersect', 'Intersect Channel with Selection')),
+			...selection ? [item(menuIcon.save, 'Save the selection into it, in place of what it has', () => Mode.editChannel('Save Selection', c.id, 'pixels', this.savedSelection(selection)))] : [],
+		];
+	}
+	private loadChannel(c: KeptChannel, how: SelectMode, label: string) {
+		const {width} = c.pixels;
+		this.select(Selection.combine(this.selection(), Selection.fromFunc2(imageRect(c.pixels), (x, y) => c.pixels.data[y * width + x] * 255), how), label);
+	}
+	private savedSelection(s: Selection) {
+		const {width, height} = this.image;
+		return pixelsFrom(Float32Array, width, height, (x, y) => s.at(x, y) / 255);
 	}
 
 	override tooltip(clientX: number, clientY: number) {
-		if (!this.image)
-			return undefined;
 		const point = canvas3d.toCanvas(clientX, clientY);
 		const x = Math.floor((point.x - this.pan.offset.x) / this.pan.scale);
 		const y = Math.floor((point.y - this.pan.offset.y) / this.pan.scale);
 		const colour = this.pick(x, y);
-		return colour && `Pixel ${x}, ${y} — ${this.view.text(colour)}`;
+		return colour && `Pixel ${x}, ${y} — ${this.values.text(colour)}`;
 	}
 }
 
-
-//-----------------------------------------------------------------------------
-// AtlasMode
-//-----------------------------------------------------------------------------
-
-export interface Layout { columns: number, gap: number };
-
-// the slices of an atlas, one above another, as images of its pixels (drawn on, they are drawn on it)
-export function sliceAtlas<C extends 1 | 4>(image: Pixels<C>, count: number) {
-	const height = image.height / count, size = image.width * height * (image.channels ?? 4);
-	return Array.from({length: count}, (_, i) => Pixels(image.data.subarray(i * size, (i + 1) * size), image.width, height, (image.channels ?? 4) as C));
-}
-
-// an image of slices, one above another: the faces of a cube, the slices of an array or a volume; the slices the tools draw on, if
-// it has them (of values, a volume's are only looked at)
-export abstract class AtlasMode<P extends {width: number, height: number} = Pixels<4>, Slice extends Pixels<1 | 4> = Pixels<4>> extends PanMode {
-	readonly transformer = new Transformer(Mode.canvas, this, Mode.history);
-	private chosen:	Slice | undefined;
-	count:			number;
-	sliceHeight:	number;
-	layers:		Slice[] = [];
-	columns			= 1;		// slices across in the 2D view, which lays them out in a grid (one column: one above another, as the atlas has them)
-	gap				= 0;		// the space between neighbouring slices in the 2D view (in pixels of the picture)
-
-	// the number of the current slice, or -1 if none is
-	get index()	{ return this.layer ? this.layers.indexOf(this.layer) : -1; }
-
-	// the current slice (or face): the one the tools draw on
-	get layer()	{ return this.chosen; }
-	set layer(layer: Slice | undefined) {
-		if (layer !== this.chosen)
-			this.targetChanged();
-		this.chosen = layer;
-	}
-
-	override resized(size: float2) {
-		this.transformer.resize(size);
-		super.resized(size);
-	}
-	override toolsChanged(on: boolean) {
-		this.transformer.enabled(on);
-		if (on)
-			this.transformer.resize(imageSize(Mode.canvas));
-	}
-	override dispose() {
-		this.transformer.enabled(false);	// (a transform under way is dropped)
-		super.dispose();
-	}
-	override menu() {
-		return [...super.menu(), ...this.transformer.menu(
-			[this.transformer.item('transform-layer', icons.transform, 'Free Transform (Enter applies, Esc cancels)', () => this.beginTransform())]
-		)];
-	}
-
-	// the rectangle of one slice
-	get sliceRect() {
-		return float2.extent.fromSize(float2(0, 0), float2(this.image.width, this.sliceHeight));
-	}
-	constructor(public image: P, count: number, layout: Layout, slices?: Slice[]) {
-		super();
-		this.count		= count;
-		this.sliceHeight = image.height / count;
-		if (slices) {
-			this.layers = slices;
-			this.layer = this.layers[0];
-		}
-		this.layout(layout);
-	}
-
-	// the slices laid out in this many columns in the 2D view, this far apart
-	protected layout({columns, gap} : Layout) {
-		this.columns	= columns;
-		this.gap		= gap;
-		this.pan.width	= columns * (this.image.width + gap) - gap;
-		this.pan.height	= Math.ceil(this.count / columns) * (this.sliceHeight + gap) - gap;
-	}
-	sliceAt(p: float2) {
-		const w = this.image.width + this.gap, h = this.sliceHeight + this.gap;
-		const x = Math.floor(p.x / w), y = Math.floor(p.y / h), i = y * this.columns + x;
-		return x >= 0 && x < this.columns && y >= 0 && i < this.count && p.x - x * w < this.image.width && p.y - y * h < this.sliceHeight ? i : undefined;
-	}
-	cell(i: number) {
-		return float2((i % this.columns) * (this.image.width + this.gap), Math.floor(i / this.columns) * (this.sliceHeight + this.gap));
-	}
-
-	// the slice pressed on, when they are laid out, is the one chosen and drawn on
-	override click(clientX: number, clientY: number) {
-		const face = this.sliceAt(this.pan.toImage(clientX, clientY));
-		if (face !== undefined && this.layers[face] !== this.layer)
-			this.setSlice(this.layers[face]);
-	}
-
-	// how the tools see the slices: the chosen one, where it is in the layout
-	override toImage(clientX: number, clientY: number) {
-		const i = this.index;
-		return i >= 0 ? this.pan.toImage(clientX, clientY).sub(this.cell(i)) : super.toImage(clientX, clientY);
-	}
-	override toScreen(p: float2) {
-		const i = this.index;
-		return i >= 0 ? this.pan.toScreen(p.add(this.cell(i))) : super.toScreen(p);
-	}
-
-	// a slice's pixels, which are part of the atlas as well as of the texture
-	override changed(changed: Pixels<4>, rect?: float2.extent) {
-		const i = this.layers.indexOf(changed as Slice);
-		if (this.texture && i >= 0)
-			this.uploadSlice(i, changed, rect);
-		this.redraw();
-	}
-	override shownBy(image: Pixels) {
-		const i = this.layers.indexOf(image as Slice);
-		if (this.texture && i >= 0) {
-			const base = canvas3d.offscreenOn(this.texture, image.width, image.height, i);
-			return base && {...base,
-				end: () => { base.end(); this.redraw(); }
-			};
-		}
-	}
-
-	setSlice(slice: Slice) {
-		this.layer = slice;
-		this.redraw();
-	}
-
-	override pictureSize() {
-		return this.layer ? imageSize(this.layer) : this.image ? float2(this.image.width, this.sliceHeight) : undefined;
-	}
-	// (a slice of values is looked at, not drawn on)
-	override target() {
-		return this.layer?.channels === 1 ? undefined : this.layer as Pixels<4> | undefined;
-	}
-	override pick(x: number, y: number) {
-		const layer = this.target();
-		return layer && asRGBA(getPixel(layer, x, y));
-	}
-	// the slice it was pointed at on, whichever is drawn on
-	override cloneSource(at: float2, all: boolean): CloneSource | undefined {
-		const from = this.target();
-		return from && {at, from};
-	}
-
-	// the slice (or face) `i` has these pixels on the GPU
-	protected uploadSlice(i: number, image: Pixels<4>, rect?: float2.extent): void {
-		throw new Error('there are no slices to put pixels in');
-	}
-	// where the pixels of slice `i`, carried by this matrix (from its own coordinates), land in clip space (for a warp, the matrix is
-	// the identity: the shader bends the slice first): in its place in the layout
-	protected carriedMvp(i: number, matrix: float3x3): float4x4 {
-		return planeMvp(this.pictureMatrix(), float3x3.translate(this.cell(i)).matmul(matrix));
-	}
-	// what is drawn over the picture while a slice is transformed: the slice, carried
-	protected carried: (() => void) | undefined;
-
-	override redraw() {
-		this.carried?.();
-		showGuides();
-		super.redraw();
-		//painter.draw();
-		//this.transformer.draw();
-	}
-	// A slice is carried by drawing it over the picture, which has its place left empty while it is
-	beginTransform(): TransformSession | undefined {
-		const selection = this.selection();
-		const layer	= this.target();
-		const box	= layer && (selection ? selection.bounds() : alphaExtent(layer));
-		if (!layer || !box)
-			return undefined;
-		const i		= this.layers.indexOf(layer as Slice);
-		// (what is carried is all of the slice, or what is selected of it, and its place is left with the rest)
-		const lifted = selection && liftSelection(layer, selection);
-		const own	= canvas3d.createTextureFromImage(lifted ? lifted.floating : layer);
-		this.uploadSlice(i, lifted ? lifted.rest : createPixels(Uint8ClampedArray, layer.width, layer.height));
-		return {
-			box, label: 'Free Transform', selection,
-			update: carry => {
-				const [matrix, warp] = planar(carry);
-				this.carried = () => {
-					const gl = canvas3d.gl, depth = gl.isEnabled(gl.DEPTH_TEST);
-					gl.disable(gl.DEPTH_TEST);
-					drawQuad(canvas3d, programLayer, own, imageRect(layer), {}, 1, this.carriedMvp(i, matrix), {matrix, size: imageSize(layer)}, warp);
-					if (depth)
-						gl.enable(gl.DEPTH_TEST);
-				};
-				this.redraw();
-			},
-			end: async carry => {
-				this.carried = undefined;
-				canvas3d.deleteTexture(own);
-				this.uploadSlice(i, layer);
-				this.redraw();
-				if (carry) {
-					const layer = this.target();
-					const slice = layer ? this.layers.indexOf(layer as Slice) : -1;
-					if (!layer || slice < 0 || !this.texture)
-						return undefined;
-
-					const	whole	= imageRect(layer);
-					const	before	= layer.data.slice();
-					let		after;
-
-					if (selection) {
-						// (the rest of the slice is as it was)
-						after = await warpSelected(layer, selection, carry);
-					} else {
-						const area = carriedBounds(carry, whole)?.intersect(whole);
-						if (!area || area.empty())
-							return undefined;
-						const warped = await warpPixels(layer, carry, area);
-						after = resizePixels(warped, area.min.x, area.min.y, layer.width, layer.height);
-					}
-
-					// the selection goes with what it selected, if it was that which was transformed: else it does not survive the change
-					const selafter	= selection && await selection.warp(carry, whole);
-
-					const set = (data: PixelStorage, selection?: Selection) => () => {
-						this.setSelection(selection);
-						layer.data.set(data);
-						this.uploadSlice(slice, layer);
-						this.redraw();
-					};
-					set(after.data, selafter)();
-					return {undo: set(before, selection), redo: set(after.data, selafter)};
-				}
-			},
-		};
-	}
-}
-
-//-----------------------------------------------------------------------------
-// the layer strip
-//-----------------------------------------------------------------------------
-
-// A layer or slice is chosen from a strip of them all as thumbnails (the top first), each coming out with more to be done
-// to it, and a layer dragged to another place in the strip is moved there; or by the wheel on the icon, which shows the
-// one chosen. A key with others `inside` it (a group of layers) has their strip come out of it, before what is done to it; the
-// wheel goes through them all, each group after what is in it.
-export function layerChooser<K>(caption: string,
-	keys:		()					=> K[],
-	current:	()					=> K,
-	set:		(k: K)				=> void,
-	name:		(k: K)				=> string,
-	face:		(k: K)				=> string,
-	more:		(k: K)				=> CascadeItem[] | undefined,
-	highlight:	(k: K | undefined)	=> void,
-	drag?:		(k: K)				=> CascadeItem['drag'],
-	extra:		CascadeItem[] = [],
-	topFirst = true,
-	inside?:	(k: K)				=> K[] | undefined,
-): CascadeItem {
-	const id = caption.toLowerCase();
-	const all = (ks: K[]): K[] => ks.flatMap(k => [...all(inside?.(k) ?? []), k]);
-	const strip = (ks: K[]): CascadeItem[] => (topFirst ? ks.slice().reverse() : ks).map(k => {
-		const children = more(k), within = inside?.(k);
-		return {
-			id:			`${id}-${ks.indexOf(k)}`,		// (by its place in its strip, the bottom one 0)
-			face:		() => face(k),
-			caption:	() => name(k),
-			active:		() => all([k]).includes(current()),
-			select:		() => { set(k); },
-			children:	(children || within) && (() => [...within ? strip(within) : [], ...children ?? []]),
-			drag:		drag?.(k),
-			hover:		(on: boolean) => highlight(on ? k : undefined),
-		};
-	});
-	return {
-		id,
-		face:		() => face(current()),
-		caption:	() => `${caption}: ${name(current())} (scroll)`,
-		wheel:		steps => {
-			const ks = all(keys()), was = ks.indexOf(current()), delta = Math.round(steps);
-			const now = clamp(was + delta, 0, ks.length - 1);
-			if (now !== was)
-				set(ks[now]);
-			return now === was + delta ? delta : steps;
-		},
-		children:	() => [...strip(keys()), ...extra],
-	};
-}
 
 //-----------------------------------------------------------------------------
 // the current mode
@@ -867,66 +923,55 @@ export let mode: Mode	= new EmptyMode;
 const painter: Painter	= new Painter(Mode.canvas, mode, Mode.history, Mode.menu);
 
 
+
 //-----------------------------------------------------------------------------
-// the grid and guides
+// the guides' pointer layers
 //-----------------------------------------------------------------------------
 
-// The grid is lines at round numbers of the picture's pixels, as fine as keeps them apart on the screen, with its major lines numbered
-// on white strips against the picture's top and left edges (kept on the screen when an edge is off it). Guides are lines right across
-// the picture (common/guides.ts has what they are and the rules for them): a press on a strip makes one, and one is taken hold of
-// with the hand tool, or any tool with Cmd/Ctrl held. Both are over the tools and an editor, so that a strip, or a guide, is theirs to
-// drag. The tools that draw selections and shapes snap to them, and so does a transform's box. A PSD keeps them.
+// The strips and the marks on them: over an editor, under a transform (which holds the picture).
+let stripsCovered = false;
+const guideStrips = Mode.input.add({
+	press:		e => {
+		if (!stripsCovered && Mode.guides.shown) {
+			const view = Mode.guideView(), c = view.pointOf(e);
+			if (Guides.stripAt(view, c))
+				return e.button === 2 ? true : e.button === 0 ? Mode.guides.pressStrip(view, Mode.drawGuides, c) : undefined;	// (a right press is for the menu)
+		}
+	},
+	hover:		e => {
+		if (!stripsCovered && Mode.guides.shown) {
+			const view = Mode.guideView();
+			return Mode.guides.hoverStrip(view, view.pointOf(e));
+		}
+	},
+	menu:		e => {
+		const view = Mode.guideView(), c = view.pointOf(e), strip = !stripsCovered && Guides.stripAt(view, c);
+		if (strip)
+			Mode.openMenu(e.clientX, e.clientY, Mode.guides.items(view, Mode.drawGuides, strip, c));
+		return !!strip;
+	},
+	covered:	by => stripsCovered = by !== undefined,
+	draw:		() => Mode.drawGuides(),
+}, Place.guides);
 
-// The view the guides are in, as it is now: the canvas in window pixels (the picture's are canvas pixels, which there may be more of)
-function guideView(): GuideView {
-	const o		= mode.toScreen(float2(0, 0));
-	const k		= mode.toScreen(float2(1, 1)).x - o.x;
-	const size	= mode.pictureSize();
-	const pr	= window.devicePixelRatio || 1;
+// The guides on the picture, taken hold of with the hand tool or with Cmd (Ctrl) held. At the painter's place, added after it so over
+// it; under an editor, which has the presses it wants first; not while a transform holds the picture.
+let pictureCovered = false;
+const takesGuide = (e: MouseEvent) => Mode.guides.shown && !pictureCovered && (painter.idle || command(e));
+const guidesOnPicture = Mode.input.add({
+	press:		e => {
+		if (e.button === 0 && takesGuide(e)) {
+			const view = Mode.guideView();
+			return Mode.guides.pressGuide(view, Mode.drawGuides, view.pointOf(e));
+		}
+	},
+	hover:		e => {
+		if (takesGuide(e)) {
+			const view = Mode.guideView();
+			return Mode.guides.hoverGuide(view, view.pointOf(e));
+		}
+	},
+	covered:	by => pictureCovered = by !== undefined && by >= Place.transform,
+}, Place.tools);
 
-	return {
-		t:			float2(o.x / pr, o.y / pr),
-		s:			k / pr,
-		size:		float2(Mode.canvas.clientWidth, Mode.canvas.clientHeight),
-		grid:		Mode.gridOn && Mode.guidesActive,
-		hug:		true,
-		step:		1,
-		least:		1,
-		area:		() => size && new float2.extent(float2(0, 0), size),
-		edges:		() => {
-			const box = mode.selection();
-			return box && {box, name: "selection's"};
-		},
-		pointOf:	e => {
-			const c = canvasPoint(e);
-			return float2(c.x / pr, c.y / pr);
-		},
-		redraw:		showGuides,
-	};
-}
-
-// the grid, the guides, and the strips drawn again (the view moved, the grid was switched, the picture changed, or the guides did), and
-// the cursor as they have it now
-function showGuides() {
-	Mode.input.refresh();
-	const view = guideView(), layout = stripLayout(view);
-	guideOverlay.innerHTML = Mode.guidesActive && view.s > 0 ? gridLines(view, layout) + Mode.guides.lines(view) + Mode.guides.strips(view, layout) : '';
-}
-
-// The guides on the picture, under an editor (for the presses it does not take): with the hand tool, or with Cmd (Ctrl) held. (Added
-// after the painter, at its place in the stack, so over it.)
-{
-	let guidesAside		= false;	// a transform has it, which the guides on the picture are under too (an editor is over them, but has the presses it wants first)
-	const takesGuide = (e: MouseEvent) => Mode.guidesActive && !guidesAside && painter.idle || command(e);
-	Mode.input.add({
-		press:		e => {
-			const view = guideView();
-			return e.button === 0 && takesGuide(e) ? Mode.guides.pressGuide(view, view.pointOf(e)) : undefined;
-		},
-		hover:		e => {
-			const view = guideView();
-			return takesGuide(e) ? Mode.guides.hoverGuide(view, view.pointOf(e)) : undefined;
-		},
-		covered:	by => guidesAside = by !== undefined && by >= Place.transform,
-	}, Place.tools);
-}
+guideStrips.enabled = guidesOnPicture.enabled = false;	// (until there is a picture)

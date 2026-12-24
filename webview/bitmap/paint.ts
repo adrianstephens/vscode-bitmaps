@@ -5,14 +5,16 @@
 import { float2 } from '@isopodlabs/maths/vector';
 import { createElement } from '@isopodlabs/vscode_utils/webview/shared.js';
 
-import { Mode, postMessage, viewItem, type Dropped, type View } from './modes.js';
+import { Mode, postMessage, viewItem, type Dropped, type Values, type CloneSource } from './modes.js';
 import { working } from '../common/work.js';
-import { RGBA, asRGBA, loadRGBA, RGBfromHex, RGBtoHex, clamp, clamp01, RGBAtoFloat, saveRGBA, mixRGBA, divAlpha, mulAlpha } from '../common/colour.js';
-import { Pixels, imageSize, imageRect, unionRect, getPixel, Offscreen, readRect, writeRect, bitmapToImage, PixelStorage, ShadePass, cropPixels, sampleMax, dupPixels } from '../common/opengl.js';
-import { canvas3d, shader, shadeWith, Shape, shade, blurPasses, drawPasses, textureLimit, roundOut, thumbnail } from './raster.js';
+import { RGBA, loadRGBA, RGBfromHex, RGBtoHex, clamp, clamp01, saveRGBA, mixRGBA, divAlpha, mulAlpha } from '../common/colour.js';
+import { Offscreen, rectAbsolute } from '../common/opengl.js';
+import type { DepthPixels } from './view3d.js';
+import { Pixels, imageSize, imageRect, unionRect, readRect, writeRect, PixelStorage, cropPixels, sampleMax, dupPixels } from '../common/pixels.js';
+import { canvas3d, shader, shadeWith, Shape, shade, blurPasses, drawPasses, textureLimit, roundOut, thumbnail, kernelFilter, boxKernel, embossKernel, edgeKernel, type Kernel, type ShadePass, bitmapToImage, createTextureFromImage } from './raster.js';
 import { flattenWith } from './vectorise.js';
 import { Selection } from './bitmapSelection.js';
-import { imageChanged, segment, selectSubject, removeObject, stylise, styleFrom, styles, type Style } from './neural.js';
+import { imageChanged, segment, selectSubject, removeObject, stylise, styleFrom, styles, type Style, depthTakenOut } from './neural.js';
 import { History, type HistoryEntry } from '../common/history.js';
 import { Input, Place, InputLayer, typing, type Drag, type CoordinateInterface } from '../common/navigate.js';
 import { type Value, Cascade, CascadeItem, bind,
@@ -40,14 +42,6 @@ class Region extends Shape {
 	}
 }
 
-// where the clone stamp copies from: pixels, and the point Alt-clicked as it is on them (a stroke copies the pixel as far from that point
-// as it is from where the stroke began)
-export interface CloneSource {
-	from:		Pixels;
-	at:			float2;
-	offset?:	float2;		// once a stroke has begun, how far the source is from where it paints (on the source's pixels)
-}
-
 // what the editor needs of the viewer it is part of
 export interface PaintHost extends CoordinateInterface {
 	target():									Pixels | undefined;			// what the tools draw on: the current layer's pixels (which cover the canvas), or the picture if there is none
@@ -56,12 +50,15 @@ export interface PaintHost extends CoordinateInterface {
 	redraw():									void;
 	shownBy(image: Pixels):						Offscreen | undefined;
 
-	readonly view:								View;						// how the target's values are seen, and colour made into them and back
+	readonly values:							Values;						// how the target's values are seen, and colour made into them and back
 
 	cloneSource?(at: float2, all: boolean):		CloneSource | undefined;	// what the clone stamp copies from, chosen now (what the tools draw on, or all the picture shows) and read as each stroke begins
 	crossTo?(x: number, y: number, last: float2): float2 | undefined;		// the pointer is over another surface, which is the target now: where `last` is on it
 	adjoining?(p: float2, q: float2, size: number): {image: Pixels<4>, p: float2, q: float2, size: number}[];	// a stroke from p to q on the target, as it falls on the other surfaces it reaches
 	put?(items: Dropped[], label?: string): void | Promise<void>;			// images put on the picture (pasted), for it to do with as it will
+
+	nearness?():								DepthPixels | undefined;	// how near each pixel of what the tools draw on looks (its own depth, over its pixels), if it has one
+	depths?():									{name: string, pixels: DepthPixels}[];	// the depths there are for what the tools draw on, over its pixels (0 the farthest, 1 the nearest): its own, and the channels the picture keeps
 	
 	snap?(p: float2): float2;												// a point of the picture moved onto the guides near it
 	tooltip(clientX: number, clientY: number):	string | undefined;			// what is under the pointer, for a tool that shows it
@@ -230,12 +227,13 @@ function stroke(press: PressInterface, label: string, opNew: (region: Region) =>
 	};
 	let op		= opOn(region.image), end = start;
 	press.track(p => {
-		const client = host.toScreen(p);
-		const carried = host.crossTo?.(client.x, client.y, end);
+		// (where the pointer is, in the window's pixels: toScreen gives the canvas's)
+		const client = host.crossTo && rectAbsolute(Mode.canvas.getBoundingClientRect(), host.toScreen(p));
+		const carried = client && host.crossTo?.(client.x, client.y, end);
 		if (carried) {
 			end = carried;
 			op	= opOn(host.target()!);
-			p	= host.toImage(client.x, client.y);
+			p	= host.toImage(client!.x, client!.y);
 		}
 		segment(op, end, p);
 		for (const s of host.adjoining?.(end, p, press.brushSize) ?? [])
@@ -367,7 +365,7 @@ function marquee(press: PressInterface, round: boolean) {
 			press.select(undefined);
 		} else if (round) {
 			const {x: rx, y: ry} = box.size().scale(0.5);
-			const cover = ellipseCover(rx, ry, rx, ry);
+			const cover = ellipseCover(box.min.x + rx, box.min.y + ry, rx, ry);
 			press.select(Selection.fromFunc2(box, (x, y) => cover(x, y) * 255));
 		} else {
 			press.select(new Selection(box));
@@ -618,7 +616,7 @@ Select: {
 		hint:		'click an object to select it (the first use fetches a neural network, and takes a moment)',
 		key:		'w',
 		settings:	['selectMode'],
-		press:		p => segment(p.host.view.toRGBA(p.region.image), Math.floor(p.start.x), Math.floor(p.start.y)).then(found => found && p.select(found)),
+		press:		p => segment(p.host.values.toRGBA(p.region.image), Math.floor(p.start.x), Math.floor(p.start.y)).then(found => found && p.select(found)),
 	},
 },
 Paint: {
@@ -704,8 +702,9 @@ Retouch: {
 		label:		'Patch',
 		hint:		'with a selection made, drag it onto the part to copy from: the selection is filled with that, matched to its surroundings',
 		press:		async press => {		// the patch tool: the selection, dragged onto the part to copy from, filled with that, matched in tone to what is round the selection
+			// (without a selection the region is all the picture, and there is nothing round it to match)
 			const {start, region} = press;
-			if (!region.at(Math.floor(start.x), Math.floor(start.y)))
+			if (region.eq(new Region(region.image)) || !region.at(Math.floor(start.x), Math.floor(start.y)))
 				return;
 
 			const image 	= region.image
@@ -900,7 +899,7 @@ Draw: {
 const allTools: ToolInfo[] = [hand, eyedropper, ...Object.values(toolGroups).flatMap(group => Object.values(group))];
 
 // icons of things in the menu that are not tools
-const menuIcons = {
+export const menuIcons = {
 	selectAll:	'<rect x="2.5" y="2.5" width="11" height="11" stroke-dasharray="2 1.5"/><path d="M5.5 8l2 2 3-4"/>',
 	selectSubject: '<rect x="2.5" y="2.5" width="11" height="11" stroke-dasharray="2 1.5"/><circle cx="8" cy="6.2" r="1.7"/><path d="M4.8 12.2c.4-2.2 1.6-3.2 3.2-3.2s2.8 1 3.2 3.2"/>',
 	deselect:	'<rect x="2.5" y="2.5" width="11" height="11" stroke-dasharray="2 1.5"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5"/>',
@@ -918,6 +917,13 @@ const menuIcons = {
 	paste:		'<rect x="3.5" y="3" width="9" height="11" rx="1"/><path d="M6 3V2h4v1"/><path d="M6 7.5h4M6 10h4"/>',
 	modifySelection: '<rect x="5.5" y="5.5" width="5" height="5" stroke-dasharray="2 1.5"/><path d="M1.5 4.5v-3h3M11.5 1.5h3v3M14.5 11.5v3h-3M4.5 14.5h-3v-3"/>',
 	clipboard:	'<rect x="3.5" y="3" width="9" height="11" rx="1"/><path d="M6 3V2h4v1"/><path d="M5.5 8.5l2 2 3-4"/>',
+	depth:		'<path d="M2.5 13.5h11M3.5 13.5V9.5M6.5 13.5V6.5M9.5 13.5V4M12.5 13.5V2.5"/>',
+	stereo:		'<circle cx="4.5" cy="8.5" r="3"/><circle cx="11.5" cy="8.5" r="3"/><path d="M7.5 8.5h1"/>',
+	anaglyph:	'<circle cx="5.5" cy="8" r="3.5" stroke="#e33"/><circle cx="10.5" cy="8" r="3.5" stroke="#2cc"/>',
+	side:		'<path d="M1.5 4.5h6v7h-6z M8.5 4.5h6v7h-6z"/>',
+	cross:		'<path d="M1.5 4.5h6v7h-6z M8.5 4.5h6v7h-6z"/><path d="M3.5 6.5l9 3M12.5 6.5l-9 3"/>',
+	patternAdd:	'<path d="M1.5 1.5h4v4h-4zM5.5 5.5h4v4h-4zM1.5 9.5h4v4h-4z"/><path d="M12 9v5.5M9.25 11.75h5.5"/>',
+	magic:		'<path d="M1.5 8.5c2-3.5 4.5-5 6.5-5s4.5 1.5 6.5 5c-2 3.5-4.5 5-6.5 5s-4.5-1.5-6.5-5z"/><circle cx="8" cy="8.5" r="2"/><path d="M2 2h.5M6 1.5h.5M10 1.5h.5M14 2h.5" stroke-linecap="round"/>',
 	removeObject: '<circle cx="8" cy="8" r="4.5" stroke-dasharray="2 1.5"/><path d="M6.2 6.2l3.6 3.6M9.8 6.2l-3.6 3.6"/>',
 	swap:		'<path d="M3 6h9l-2.5-2.5M13 10H4l2.5 2.5"/>',
 	picker:		'<path d="M10.5 2.5l3 3-7 7H3.5v-3z"/><path d="M9 4l3 3"/>',
@@ -993,7 +999,7 @@ async function readClipboard(): Promise<{file?: Blob, kept: boolean}> {
 		return {kept: true};
 	}
 }
-async function clipboardPicture() {
+export async function clipboardPicture() {
 	const {file} = await readClipboard();
 	if (file)
 		return bitmapToImage(await createImageBitmap(file));
@@ -1046,7 +1052,7 @@ export class Painter {
 
 	readonly effects: SlowEffects = new SlowEffects(this);	// what the slow effects (its own, and those of tools that registered themselves) have made
 
-	private clip:			{pixels: Pixels, left: number, top: number, shared: boolean} | undefined;	// what was copied last, as it was, and where it was on the picture; whether the clipboard was given it too
+	private clip:			{pixels: Pixels, left: number, top: number, nearness?: DepthPixels, shared: boolean} | undefined;	// what was copied last, as it was, and where it was on the picture (and its depth); whether the clipboard was given it too
 
 	private selected:		Selection | undefined;
 
@@ -1138,27 +1144,26 @@ export class Painter {
 					act('cut', () => this.cut(), {icon: menuIcons.cut, caption: 'Cut (⌘X): what is selected (or all the layer), to the clipboard, and cleared'}),
 					act('paste', () => { readClipboard().then(({file, kept}) => this.paste(file, kept)); },
 						{icon: menuIcons.paste, caption: 'Paste (⌘V): the picture on the clipboard as a new layer', shown: () => !!this.host.put}),
+					act('removeObject', image => {
+						const selection = this.selection;
+						if (selection) {
+							removeObject(this.toRGBA(image), selection).then(found => {
+								if (!found)
+									return;
+								const op = new OperationReplace(new Region(image, found.selection), this.fromRGBA(found.pixels));
+								op.fill(found.area);
+								this.commit([op, ...this.depthOut(found.selection)], 'Remove Object');
+							});
+						}
+					}, {icon: menuIcons.removeObject, caption: 'Remove Object: fills the selection from what is round it (the first use fetches a neural network, and takes a moment)', shown: () => !!this.selection}),
 				]),
 			],
 			// blur and sharpen: clicked they apply, scrolled over (or dragged along their presets) they take the radius, a preset chosen
 			// applies at it, and what each would do is shown while it is pointed at; and so on for the rest
 			filters: [
-				Blur(this), Sharpen(this), LevelsFilter(this), BoxBlur(this), Emboss(this), Edges(this),
+				Blur(this), LensBlur(this), Sharpen(this), LevelsFilter(this), BoxBlur(this), Emboss(this), Edges(this),
 				...Style(this.effects),
 				Flatten(this.effects),
-				// fill the selection with what the picture round it suggests (by a neural network, so after a moment)
-				act('removeObject', image => {
-					const selection = this.selection;
-					if (selection) {
-						removeObject(this.toRGBA(image), selection).then(found => {
-							if (!found)
-								return;
-							const op = new OperationReplace(new Region(image, selection), this.fromRGBA(found.pixels));
-							op.fill(found.area);
-							this.commit(op, 'Remove Object');
-						});
-					}
-				}, {icon: menuIcons.removeObject, caption: 'Remove Object: fills the selection from what is round it (the first use fetches a neural network, and takes a moment)', shown: () => !!this.selection}),
 			],
 			colours: [
 				act('swapColours', () => {
@@ -1183,7 +1188,7 @@ export class Painter {
 				act('brushBigger', () => brushBy(1), {keys: [']']}),
 				// (colour from its full; values about the middle of their window)
 				act('invert', image => {
-					const values = this.host.view, turn = values.max + values.min;
+					const values = this.host.values, turn = values.max + values.min;
 					const op = new OperationComputed(new Region(image, this.selection), (x, y) => {
 						const col = pixelAt(image, x, y)!;
 						return RGBA(turn - col.r, turn - col.g, turn - col.b, col.a);
@@ -1216,7 +1221,7 @@ export class Painter {
 					Mode.tooltip.show(text, e.clientX + 12, e.clientY + 12);
 				else
 					Mode.tooltip.hide();
-				return cursorFor(this.tool);
+				return this.host.target() || this.tool === hand ? cursorFor(this.tool) : undefined;
 			},
 			leave:		() => {
 				Mode.tooltip.hide();
@@ -1307,7 +1312,8 @@ export class Painter {
 		}
 
 		const pixels: Pixels = grey ? Pixels(data, w, h, 1) : Pixels(data, w, h);
-		const clip	= {pixels, left, top, shared: true};
+		const near	= this.host.nearness?.();	// (kept here only: the clipboard's PNG has no depth)
+		const clip	= {pixels, left, top, nearness: near && Pixels(readRect(near, region), w, h, 1) as DepthPixels, shared: true};
 		this.clip	= clip;
 
 		// (the clipboard's is a PNG, of bytes of colour)
@@ -1341,8 +1347,10 @@ export class Painter {
 				} catch {
 					return undefined;		// (not a picture the browser reads)
 				}
+			} else if (clip?.shared && !kept) {
+				clip = undefined;			// (the clipboard was given it, and has had something else put on it since)
 			}
-			if (clip && (!clip.shared || kept)) {
+			if (clip) {
 				await this.host.put!([{
 					kind:	'image',
 					name:	'Pasted',
@@ -1350,6 +1358,7 @@ export class Painter {
 					pixels:	clip.pixels.channels === 1 ? this.toRGBA(clip.pixels) : Pixels(clip.pixels.data.slice(), clip.pixels.width, clip.pixels.height),
 					left:	clip.left,
 					top:	clip.top,
+					nearness: clip.nearness && Pixels(clip.nearness.data.slice(), clip.nearness.width, clip.nearness.height, 1) as DepthPixels,
 				}], 'Paste');
 			}
 		}
@@ -1524,8 +1533,8 @@ export class Painter {
 		};
 		// (on a picture of values, the value it paints, which a colour sets to the grey it is through the window; on linear light, how many
 		// stops brighter than white it paints)
-		const valueOf = (which: 'fg' | 'bg') => this.host.view.ink(this[which], 0, this[`${which}Value`]).r;
-		const greyValues = () => this.host.target()?.channels === 1 ? this.host.view : undefined;
+		const valueOf = (which: 'fg' | 'bg') => this.host.values.ink(this[which], 0, this[`${which}Value`]).r;
+		const greyValues = () => this.host.target()?.channels === 1 ? this.host.values : undefined;
 		const precision = (v: {min: number, max: number}) => Math.abs(v.max - v.min) >= 100 ? 0 : 3;
 		const shown = (which: 'fg' | 'bg') => {
 			const values = greyValues();
@@ -1541,10 +1550,10 @@ export class Painter {
 					format: v => `${+v.toFixed(precision(values))}`,
 					get: () => valueOf(which), set: v => {
 						this[value] = v;
-						this[which] = this.host.view.unink(RGBA(v, v, v, 1)).colour;
+						this[which] = this.host.values.unink(RGBA(v, v, v, 1)).colour;
 						this.menu.refresh();
 					}})] : [])(greyValues()),
-				...this.host.view.linear ? [sliderItem({caption: 'Intensity', label: 'EV', min: -8, max: 8, resolution: 0, format: v => `${v > 0 ? '+' : ''}${+v.toFixed(2)}`,
+				...this.host.values.linear ? [sliderItem({caption: 'Intensity', label: 'EV', min: -8, max: 8, resolution: 0, format: v => `${v > 0 ? '+' : ''}${+v.toFixed(2)}`,
 					get: () => this[stops], set: v => { this[stops] = v; this.menu.refresh(); }})] : [],
 				...colourItems(which, () => this[which], c => {
 					this[which] = {...c, a: 255};
@@ -1568,6 +1577,10 @@ export class Painter {
 			],
 		});
 
+		// (with nothing to draw on, as when a document rather than a layer is chosen, there are no tools: only the hand)
+		const view: CascadeItem = {...viewItem(() => [tool(hand)]), active: () => this.tool === hand};
+		if (!this.host.target())
+			return [view];
 		return [
 			group('Select',		toolGroups.Select, () => items(this.placed.select)),
 			group('Paint',		toolGroups.Paint),
@@ -1587,7 +1600,7 @@ export class Painter {
 				],
 			},
 			// (the mode's View joins this)
-			{...viewItem(() => [tool(hand)]), active: () => this.tool === hand},
+			view,
 		];
 	}
 
@@ -1635,26 +1648,44 @@ export class Painter {
 		this.history.push(entry, label);
 	}
 
-	// what the operation changed shown (if it is not yet), and made an edit, if it changed anything
-	private commit(op: Operation, label: string) {
-		this.flush(op);
-		const tiles = op.commit();
-		if (tiles.length) {
-			const apply = (which: 'before' | 'after') => () => this.changed(op.image, applyPatchTiles(op.image, tiles, which));
+	// what the operations changed shown (if it is not yet), and made one edit, if they changed anything (they may be of different images)
+	private commit(ops: Operation | Iterable<Operation>, label: string) {
+		const made: {image: Pixels, tiles: PatchTile<PixelStorage>[]}[] = [];
+		for (const op of ops instanceof Operation ? [ops] : ops) {
+			this.flush(op);
+			const tiles = op.commit();
+			if (tiles.length)
+				made.push({image: op.image, tiles});
+		}
+		if (made.length) {
+			const apply = (which: 'before' | 'after') => () => {
+				for (const {image, tiles} of made)
+					this.changed(image, applyPatchTiles(image, tiles, which));
+			};
 			this.push({undo: apply('before'), redo: apply('after')}, label);
 		}
 	}
 
+	// The target's depth (if it has one) where what is selected is taken out of it, as an operation: what was there carried in from round it
+	private depthOut(selection: Selection | undefined): Operation[] {
+		const near = selection && this.host.nearness?.(), made = near && depthTakenOut(near, selection);
+		if (!made)
+			return [];
+		const op = new OperationReplace(new Region(near), made.pixels);
+		op.fill(made.area);
+		return [op];
+	}
+
 	// a colour as the target holds it (see PaintHost.ink)
 	ink(which: 'fg' | 'bg') {
-		return this.host.view.ink(this[which], this[`${which}Stops`], this[`${which}Value`]);
+		return this.host.values.ink(this[which], this[`${which}Stops`], this[`${which}Value`]);
 	}
 	// the target's pixels as bytes of colour, for what works only in those, and what such makes as the target holds it
 	toRGBA(image: Pixels): Pixels<4> {
-		return this.host.view.toRGBA(image);
+		return this.host.values.toRGBA(image);
 	}
 	fromRGBA(bytes: Pixels<4>): Pixels {
-		return this.host.view.fromRGBA(bytes);
+		return this.host.values.fromRGBA(bytes);
 	}
 
 	// pixels of an image have changed: shown, and anything kept of the picture (the neural net's embedding) is stale
@@ -1682,12 +1713,13 @@ export class Painter {
 		}
 	}
 
+	// (and the depth there what is round it: what is seen there now, through it or painted on it, is not what was cleared)
 	private clearSelection(label = 'Clear') {
 		const region = this.region();
 		if (region) {
 			const op	= new OperationErase(region, 1, this.ink('bg'));
 			op.fill();
-			this.commit(op, label);
+			this.commit([op, ...this.depthOut(this.selection)], label);
 		}
 	}
 
@@ -1789,7 +1821,7 @@ export class Painter {
 				programmed.then(shader => {
 					const m			= op.shape.mask, box = op.bounds(), whole = imageRect(image);
 					const options	= {min: 'nearest', mag: 'nearest'} as const;
-					const source	= canvas3d.createTextureFromImage(image, options), floats = image.data instanceof Float32Array;
+					const source	= createTextureFromImage(image, options), floats = image.data instanceof Float32Array;
 					const mask		= m ? canvas3d.createTexture(op.shape.width, op.shape.height, m,	{format: 'r8', ...options})
 										: canvas3d.createTexture(1, 1, new Uint8ClampedArray(1),  		{format: 'r8', ...options});
 					const others	= new Map<Pixels, WebGLTexture>();
@@ -1800,7 +1832,7 @@ export class Painter {
 						show: (passes, other) => {
 							let texture = other && others.get(other);
 							if (other && !texture)
-								others.set(other, texture = canvas3d.createTextureFromImage(other, options));
+								others.set(other, texture = createTextureFromImage(other, options));
 								drawPasses(canvas3d, shader, source, whole, area, Array.isArray(passes) ? passes : [{uniforms: passes}], floats, {
 									rect:		area,
 									placed:		true,
@@ -1852,10 +1884,21 @@ export class Painter {
 
 		const	selectMode	= shift && alt ? 'intersect' : shift ? 'add' : alt ? 'subtract' : this.selectMode;
 
+		// What follows the press: the drag the tool asks for with track. That can come after the press has returned (a tool may wait for the
+		// GPU first), so the drag returned forwards to it when it comes; until then where the pointer is is kept (the tool starts there), and a
+		// release ends it as soon as it does.
 		// (every point the pointer passed through, not just where it is when the frame is drawn)
-		let drag: Drag | true = true;
+		let follow: {move(e: PointerEvent): void, end(): void} | undefined, released = false;
+		const drag: Drag = {
+			coalesced: true,
+			move: e => follow ? follow.move(e) : (end = at(e)),
+			end: () => {
+				released = true;
+				follow?.end();
+			},
+		};
 
-		const values = this.host.view;
+		const values = this.host.values;
 		const press: PressInterface = {
 			host:		this.host,
 			region,
@@ -1876,8 +1919,7 @@ export class Painter {
 
 			track: (move, up) => {
 				move(end, shift, alt);	// once at start
-				drag = {
-					coalesced: true,
+				follow = {
 					move: e => {
 						shift	= e.shiftKey;
 						alt		= e.altKey;
@@ -1889,7 +1931,7 @@ export class Painter {
 							Mode.tooltip.hide();
 					},
 					// (what it drew over the picture goes as it is let go)
-					end: _e => {
+					end: () => {
 						const drew = this.pressOverlay;
 						this.pressOverlay = undefined;
 						up();
@@ -1897,29 +1939,14 @@ export class Painter {
 							this.draw();
 					},
 				};
+				if (released)
+					follow.end();
 			},
 			flush:		op => this.flush(op),
 			shade:		(op, program, passes) => this.showOnGPU(() => op, program, passes),
 			commit:		(ops, label) => {
 				this.endPreviewGPU();
-				if (ops instanceof Operation) {
-					this.commit(ops, label);
-				} else {
-					const made: {image: Pixels, tiles: PatchTile<PixelStorage>[]}[] = [];
-					for (const op of ops) {
-						this.flush(op);
-						const tiles = op.commit();
-						if (tiles.length)
-							made.push({image: op.image, tiles});
-					}
-					if (made.length) {
-						const apply = (which: 'before' | 'after') => () => {
-							for (const {image, tiles} of made)
-								this.changed(image, applyPatchTiles(image, tiles, which));
-						};
-						this.push({undo: apply('before'), redo: apply('after')}, label);
-					}
-				}
+				this.commit(ops, label);
 			},
 			select:		shape => {
 				if (shape || selectMode === 'replace')
@@ -1933,7 +1960,7 @@ export class Painter {
 			},
 			redraw:		() => this.draw(),
 			setColour:	(which, pixel) => {
-				const picked = this.host.view.unink(pixel);
+				const picked = this.host.values.unink(pixel);
 				this[which] = picked.colour;
 				this[`${which}Stops`] = picked.stops;
 				this[`${which}Value`] = picked.value;
@@ -1980,8 +2007,8 @@ export class Painter {
 			const loops = s.outline();
 			outline(() => {
 				for (const loop of loops) {
-					for (let i = 0; i < loop.length; i += 2) {
-						const p = screen(float2(loop[i], loop[i + 1]));
+					for (let i = 0; i < loop.length; i ++) {
+						const p = screen(loop[i]);
 						i ? ctx.lineTo(p.x, p.y) : ctx.moveTo(p.x, p.y);
 					}
 					ctx.closePath();
@@ -2003,7 +2030,9 @@ export class Painter {
 			screen,
 			outline,
 		};
-		this.tool.overlay?.(o, this.pointer);
+		// (none of the tool's while there is nothing for it to draw on)
+		if (this.host.target())
+			this.tool.overlay?.(o, this.pointer);
 		this.pressOverlay?.(o);
 	}
 }
@@ -2019,11 +2048,11 @@ function numbers<const K extends string>(params: unknown, ...keys: K[]): Record<
 	return p && typeof p === 'object' && keys.every(k => typeof p[k] === 'number' && Number.isFinite(p[k])) ? p as Record<K, number> : undefined;
 }
 
-interface Filter {program: string, passes: ShadePass[] | Record<string, any>, reach: number}
+interface Filter {program: string, passes: ShadePass[] | Record<string, any>, reach: number, other?: Pixels}	// (other: an image over the same pixels, at unit 3, as u_other)
 
 // what the filter makes of the region's bounds, by the GPU (nothing where there is none)
 async function filtered(r: Region, f: Filter) {
-	return r.empty() ? undefined : shade(canvas3d, await shader(f.program), r.image, r, f.passes, f.reach) as Pixels<4> | undefined;	// (a picture's pixels in, so a picture's out)
+	return r.empty() ? undefined : shade(canvas3d, await shader(f.program), r.image, r, f.passes, f.reach, f.other) as Pixels<4> | undefined;	// (a picture's pixels in, so a picture's out)
 }
 
 // The filter shown on the selection (or the layer) without making an edit, or (without one) what is shown taken away: by the GPU as it
@@ -2055,7 +2084,7 @@ interface Levels {
 // What a filter's settings (0..255, black to white) span as the texture of what the tools draw on has it: colour 0..1 (bytes are sampled
 // so), a picture of values its window; and whether what a filter makes is kept within that (not on linear light, which goes on beyond)
 function filterRange(painter: PainterInterface) {
-	const t = painter.host.target(), v = painter.host.view, scale = t?.data instanceof Float32Array ? 1 : 1 / 255;
+	const t = painter.host.target(), v = painter.host.values, scale = t?.data instanceof Float32Array ? 1 : 1 / 255;
 	return {lo: v.min * scale, hi: v.max * scale, clamp: v.linear ? 0 : 1};
 }
 
@@ -2132,45 +2161,145 @@ function Gaussian(painter: PainterInterface, id: 'blur' | 'sharpen', label: stri
 const Blur		= (painter: PainterInterface) => Gaussian(painter, 'blur', 'Blur', '<circle cx="8" cy="8" r="2"/><circle cx="8" cy="8" r="4" stroke-dasharray="1 1.5"/><circle cx="8" cy="8" r="6" stroke-dasharray="0.5 2"/>', 0, 4, r => `Gaussian blur of ${r} px (scroll or drag to change)`);
 const Sharpen	= (painter: PainterInterface) => Gaussian(painter, 'sharpen', 'Sharpen', '<path d="M8 2.5l5.5 10h-11z"/><path d="M8 6.5l2.5 4.5h-5z" fill="currentColor"/>', 1, 2, r => `Sharpen with a radius of ${r} px (scroll or drag to change)`);
 
-interface Kernel {
-	size:		number;			// odd, up to 7
-	weights:	number[];		// size by size, a row at a time
-	bias?:		number;			// 0..1, added to the result of a kernel that is not smoothing
-	grey?:		boolean;		// from the luminance, to grey
-	smooth?:	boolean;		// a smoothing kernel, whose weights add to 1: it takes the alpha into account
+// A lens blur (lensblur.frag): what is at the focus's depth (and as far either side of it as the band says) stays sharp, and what is nearer
+// or farther is blurred the more the farther it is from it (the most, `radius`, at the end of the depth farthest from it), through an
+// aperture that is a disc or a polygon of blades (curved, turned), its light even across it or brighter at its rim or middle, with bright
+// highlights brightened as they are through a lens; from a depth the host has for what the tools draw on (its own, or a channel the
+// picture keeps). Run with {radius, focus (0..1)}, and any of the rest (band, bright, threshold, curvature: 0..1; blades: 0 or 3..9;
+// rotation: degrees; rim: -1..1; depth: its name, the first there is otherwise).
+interface Lens {radius: number, focus: number, band: number, bright: number, threshold: number, blades: number, curvature: number, rotation: number, rim: number, depth?: string}
+const LENS: Omit<Lens, 'radius' | 'focus'> = {band: 0, bright: 0, threshold: 0.8, blades: 0, curvature: 0, rotation: 0, rim: 0};
+
+// how far an aperture of blades (0: a disc) reaches in a direction, of its radius (as lensblur.frag's extent), and its area at a radius of 1
+function apertureExtent(blades: number, curvature: number, rotation: number, angle: number) {
+	if (blades < 3)
+		return 1;
+	const side = 2 * Math.PI / blades, a = ((angle - rotation) % side + side) % side - side / 2;
+	return Math.cos(side / 2) / Math.cos(a) * (1 - curvature) + curvature;
+}
+function apertureArea(blades: number, curvature: number) {
+	if (blades < 3)
+		return Math.PI;
+	const n = 720;
+	let sum = 0;
+	for (let i = 0; i < n; i++)
+		sum += apertureExtent(blades, curvature, 0, (i + 0.5) * 2 * Math.PI / n) ** 2;
+	return sum * Math.PI / n;		// (half the integral of its extent squared, round all of it)
+}
+// an aperture's outline, for an icon
+function apertureIcon(blades: number, curvature: number, rotation: number) {
+	const points = Array.from({length: 48}, (_, i) => {
+		const a = i * 2 * Math.PI / 48, r = 5.5 * apertureExtent(blades, curvature, rotation, a);
+		return `${(8 + r * Math.cos(a)).toFixed(2)} ${(8 + r * Math.sin(a)).toFixed(2)}`;
+	});
+	return `<path d="M${points.join('L')}z"/>`;
 }
 
-function kernelUniforms(kernel: Kernel) {
-	const weights = new Float32Array(49);
-	weights.set(kernel.weights);
-	return {u_size: kernel.size, u_kernel: weights, u_bias: kernel.bias ?? 0, u_grey: kernel.grey ? 1 : 0, u_smooth: kernel.smooth ? 1 : 0};
+function LensBlur(painter: PainterInterface): ToolOperation<Partial<Lens>> {
+	const icon	= '<circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11" stroke-dasharray="1 1.5"/><circle cx="8" cy="8" r="2" fill="currentColor"/>';
+	const lens: Lens = {radius: 12, focus: 1, ...LENS};
+	const depths	= () => painter.host.depths?.() ?? [];
+	const depthOf	= (name?: string) => { const all = depths(); return all.find(d => d.name === name) ?? all[0]; };
+	const filter	= (l: Lens): Filter | undefined => {
+		const d = depthOf(l.depth), radius = Math.max(1, l.radius), blades = l.blades >= 3 ? Math.round(l.blades) : 0;
+		return d && {
+			program: 'lensblur', other: d.pixels, reach: Math.ceil(radius) + 1,
+			passes: {
+				u_other: 3, u_focus: l.focus, u_band: l.band, u_radius: radius, u_samples: Math.min(512, Math.ceil(Math.PI * radius * radius)),
+				u_blades: blades, u_curvature: l.curvature, u_rotation: l.rotation * Math.PI / 180, u_area: apertureArea(blades, l.curvature),
+				u_rim: l.rim, u_bright: l.bright, u_threshold: l.threshold,
+			},
+		};
+	};
+	const run = async (params: Partial<Lens> | undefined) => {
+		const p = numbers(params, 'radius', 'focus') && {...LENS, ...params} as Lens;
+		const f = p && numbers(p, 'band', 'bright', 'threshold', 'blades', 'curvature', 'rotation', 'rim') && filter(p);
+		if (!f)
+			return false;
+		await applyFilter(painter, 'Lens Blur', f);
+		return true;
+	};
+	const preview	= (v: unknown) => v === undefined ? painter.endPreview() : previewFilter(painter, filter(lens));
+	const percent	= (v: number) => `${Math.round(v)}%`;
+	type Key = Exclude<keyof Lens, 'depth'>;
+	const slider	= (label: string, caption: string, min: number, max: number, key: Key, scale = 1, format?: (v: number) => string) => sliderItem({
+		label, caption, min, max, markers: 5, format,
+		get: () => lens[key] * scale, set: v => { lens[key] = v / scale; },
+		preview,
+	});
+	const aperture	= () => apertureIcon(lens.blades, lens.curvature, lens.rotation * Math.PI / 180);
+	const menu: CascadeItem = {
+		id:			'lensBlur',
+		face:		() => svgFace(icon),
+		caption:	() => {
+			const d = depthOf(lens.depth);
+			return d ? `Lens blur of up to ${lens.radius} px, in focus ${percent(lens.focus * 100)} near (by ${d.name}'s depth): click to apply`
+				: 'Lens blur: it needs a depth (a layer\'s Depth, in the layer strip, or a channel the picture keeps)';
+		},
+		select:		() => { painter.endPreview(); return depths().length ? run(lens) : true; },
+		hover:		on => preview(on && depths().length ? true : undefined),
+		children:	() => {
+			const all = depths();
+			return !all.length ? [] : [
+				slider('px', 'Blur radius', 1, 100, 'radius'),
+				slider('focus', 'In focus (0% the farthest, 100% the nearest)', 0, 100, 'focus', 100, percent),
+				slider('field', 'Depth of field: as sharp this far either side of the focus', 0, 100, 'band', 100, percent),
+				{
+					id:			'lensAperture',
+					face:		() => svgFace(aperture()),
+					caption:	() => `Aperture: ${lens.blades >= 3 ? `${lens.blades} blades, curved ${percent(lens.curvature * 100)}, turned ${Math.round(lens.rotation)}°` : 'round'}`,
+					hover:		on => preview(on ? true : undefined),
+					children:	() => [
+						choiceItem<number>({caption: 'Blades', get: () => lens.blades, set: v => { lens.blades = v; }, preview},
+							[0, 3, 4, 5, 6, 7, 8, 9].map(n => ({value: n, face: svgFace(apertureIcon(n, n ? lens.curvature : 0, lens.rotation * Math.PI / 180)), caption: n ? `${n} blades` : 'Round'}))),
+						slider('curve', 'Blades curved toward a circle', 0, 100, 'curvature', 100, percent),
+						slider('turn', 'Turned', 0, 180, 'rotation', 1, v => `${Math.round(v)}°`),
+					],
+				},
+				slider('rim', 'Light across each disc: -100 brighter in the middle (soft), 100 brighter at the rim (a soap bubble)', -100, 100, 'rim', 100),
+				{
+					id:			'lensHighlights',
+					face:		() => svgFace('<circle cx="8" cy="8" r="2.5" fill="currentColor"/><path d="M8 1.5v2.5M8 12v2.5M1.5 8h2.5M12 8h2.5M3.4 3.4l1.8 1.8M10.8 10.8l1.8 1.8M3.4 12.6l1.8-1.8M10.8 5.2l1.8-1.8"/>'),
+					caption:	() => lens.bright > 0 ? `Highlights brightened ${percent(lens.bright * 100)}, above ${percent(lens.threshold * 100)}` : 'Highlights: as they are',
+					hover:		on => preview(on ? true : undefined),
+					children:	() => [
+						slider('bright', 'Highlights brightened', 0, 100, 'bright', 100, percent),
+						slider('above', 'A highlight is brighter than', 0, 100, 'threshold', 100, percent),
+					],
+				},
+				...all.length > 1 ? [choiceItem<string | undefined>({caption: 'Depth from', get: () => depthOf(lens.depth)?.name, set: v => { lens.depth = v; }, preview},
+					all.map(d => ({value: d.name as string | undefined, face: svgFace(icon), caption: d.name})))] : [],
+			];
+		},
+	};
+	return {id: 'lensBlur', menu: () => menu, run};
 }
-function kernelUniformsReach(kernel: Kernel) {
-	return {passes: kernelUniforms(kernel), reach: kernel.size >> 1};
-}
-
 
 // a convolution by the kernel its parameters make, if they are valid ones
+// (blur.frag's two passes where it is separable, convolve.frag's one where not: raster.ts's kernelFilter)
 function Convolution<P>(painter: PainterInterface, label: string, valid: (params: unknown) => P | undefined, kernel: (p: P) => Kernel) {
-	const filter = (p: P): Filter => {
-		const {passes, reach} = kernelUniformsReach(kernel(p));
-		return {program: 'convolve', passes: {...passes, u_clamp: filterRange(painter).clamp}, reach};
-	};
+	const filter = (p: P): Filter | undefined => kernelFilter(kernel(p), !!filterRange(painter).clamp);
 	return {
 		run:		async (params: P | undefined) => {
-			const p = valid(params);
-			if (p === undefined)
+			const p = valid(params), f = p === undefined ? undefined : filter(p);
+			if (!f)
 				return false;
-			await applyFilter(painter, label, filter(p));
+			await applyFilter(painter, label, f);
 			return true;
 		},
 		preview:	(p: P | undefined) => previewFilter(painter, p === undefined ? undefined : filter(p)),
 	};
 }
 
+// a box blur's side: odd, up to 255
+const boxSide = (params: unknown) => {
+	const p = numbers(params, 'num');
+	return p && Number.isInteger(p.num) && p.num % 2 === 1 && p.num > 0 && p.num < 256 ? p : undefined;
+};
+
 function BoxBlur(painter: PainterInterface): ToolOperation<{num: number}> {
 	const icon = '<rect x="2.5" y="2.5" width="11" height="11"/><path d="M2.5 6.2h11M2.5 9.8h11M6.2 2.5v11M9.8 2.5v11"/>';
-	const {run, preview} = Convolution(painter, 'Box Blur', p => numbers(p, 'num'), p => ({size: p.num, weights: new Array(p.num * p.num).fill(1 / (p.num * p.num)), smooth: true}));
+	const {run, preview} = Convolution(painter, 'Box Blur', boxSide, p => boxKernel(p.num));
 	// the box blur filter's side, in pixels
 	let num = 3;
 	const menu = valueItem({
@@ -2180,10 +2309,10 @@ function BoxBlur(painter: PainterInterface): ToolOperation<{num: number}> {
 			caption:	() => `Box blur ${num} px wide (scroll or drag to change)`,
 			select:		() => run({num}),
 		},
-		label: 'box', caption: 'Box blur size', min: 3, max: 7,
+		label: 'box', caption: 'Box blur size', min: 3, max: 99,
 		get: () => num, set: x => { num = x; },
 		preview: v => preview(v === undefined ? undefined : {num: v}),
-		presets: [3, 5, 7], resolution: 2,
+		presets: [3, 5, 9, 17, 33, 65], resolution: 2,
 	});
 	return {id: 'boxBlur', menu: () => menu, run};
 }
@@ -2191,7 +2320,7 @@ function BoxBlur(painter: PainterInterface): ToolOperation<{num: number}> {
 // (emboss and edges take nothing, so any parameters, or none, will do)
 function Emboss(painter: PainterInterface): ToolOperation<{}> {
 	const icon = '<path d="M3 13l4-9 6 9z"/><path d="M7 4l-4 9" stroke-width="2.4"/>';
-	const {run, preview} = Convolution(painter, 'Emboss', () => ({}), () => ({size: 3, weights: [-2, -1, 0, -1, 0, 1, 0, 1, 2], bias: 0.5, grey: true}));
+	const {run, preview} = Convolution(painter, 'Emboss', () => ({}), () => embossKernel);
 	const menu: CascadeItem = {
 		id:			'emboss',
 		face:		() => svgFace(icon),
@@ -2204,7 +2333,7 @@ function Emboss(painter: PainterInterface): ToolOperation<{}> {
 
 function Edges(painter: PainterInterface): ToolOperation<{}> {
 	const icon = '<path d="M2.5 2.5h5v5h-5zM8.5 8.5h5v5h-5z" stroke-dasharray="2 1.2"/>';
-	const {run, preview} = Convolution(painter, 'Detect Edges', () => ({}), () => ({size: 3, weights: [-1, -1, -1, -1, 8, -1, -1, -1, -1], grey: true}));
+	const {run, preview} = Convolution(painter, 'Detect Edges', () => ({}), () => edgeKernel);
 	const menu: CascadeItem = {
 		id:			'edges',
 		face:		() => svgFace(icon),

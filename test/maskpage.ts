@@ -211,7 +211,7 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 
 	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255])]}});
 	await pause(700);
-	const editorShown = () => page.$eval('.pathedit-host', (e: HTMLElement) => e.style.display !== 'none').catch(() => false);
+	const editorShown = () => page.$eval('.pathedit-host', (e: any) => e.style.display !== 'none').catch(() => false);
 	const knots = () => ((r.layers?.[1]?.blocks?.vmsk?.paths ?? []) as any[]).filter(k => k.anchor).length;
 	await step(['Add vector mask']);
 	check(halves() === 'red/red' && !!r.layers?.[1]?.blocks?.vmsk && last() === 'Add Vector Mask', `a vector mask added hides nothing (${halves()}; ${last()})`);
@@ -256,20 +256,21 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 
 	const seen = async (x: number, y: number) => (await view.shot()).at(...screen(x, y).map(Math.round) as [number, number]).join();
 	const plain = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
-	// (in the View item, for the current layer)
-	const viewStep = async (id: string) => {
-		await items.choose(page, ['View', id]);
+	// (the channels in the View item: the current layer's masks are one of them, seen alone when red, green, blue and alpha are not)
+	const viewStep = async (...ids: string[]) => {
+		for (const id of ids)
+			await items.choose(page, ['View', 'Channels', id]);
 		await pause(300);
 		r = await raw();
 	};
-	await viewStep('Show the masks over');
+	await viewStep('Mask');
 	const over = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	const pink = (c: string) => { const [r, g, b] = c.split(',').map(Number); return r > 240 && g > 100 && g < 160 && b > 100 && b < 160; };
 	check(over[0] === RED && pink(over[1]) && pink(over[2]), `over the picture, what the mask hides is veiled in red (${plain.join(' ')} -> ${over.join(' ')})`);
-	await viewStep('Show the masks alone');
+	await viewStep('Red', 'Green', 'Blue', 'Alpha');
 	const alone = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	check(alone.join(' ') === '255,255,255 0,0,0 0,0,0', `alone, it is white where it shows the layer and black elsewhere (${alone.join(' ')})`);
-	await viewStep('Show the masks alone');
+	await viewStep('All', 'Mask');
 	const after = [await seen(40, 40), await seen(60, 40), await seen(10, 10)];
 	check(after.join(' ') === plain.join(' '), `seen no more, the picture is as it was (${after.join(' ')})`);
 	check(!r.layers?.[1]?.mask?.disabled && edits.length === edits.filter(e => e).length, 'seeing the mask is not an edit');
@@ -304,7 +305,7 @@ const W = 700, H = 700;		// (tall enough for the menu's first strip, which is lo
 	await send({command: 'load', image: {data: filled(100, 80, [255, 255, 255, 255]), width: 100, height: 80, layers: [back, lay('square', 30, 25, 40, 30, [255, 0, 0, 255], {blocks: {vmsk: vmsk(2)}})]}});
 	await pause(700);
 	const carry = async () => {
-		await menu(page, at, bt, ['transform', 'transform-layer']);
+		await menu(page, at, bt, ['transform', 'transform-image']);
 		const [x0, y0] = screen(45, 40);
 		await page.mouse.move(x0, y0);
 		await page.mouse.down();

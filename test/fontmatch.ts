@@ -5,16 +5,18 @@ const {openPage} = require('./pagehost');
 // face it was set in should be the first the search lists.
 const FACES: [family: string, postscript: string][] = [['Times New Roman', 'TimesNewRomanPSMT'], ['Courier New', 'CourierNewPSMT'], ['Georgia', 'Georgia'], ['Impact', 'Impact'], ['Verdana', 'Verdana']];
 const CANDIDATES = ['Arial', 'Times New Roman', 'Courier New', 'Georgia', 'Impact', 'Verdana', 'Trebuchet MS', 'Comic Sans MS', 'Palatino', 'Helvetica'];
+// (listed, but none the page can draw the text in: drawn in another font in its place, it is not to be compared as that)
+const UNDRAWABLE = ['No Such Font', 'Noto Sans Vai'];
 
 let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
 
 (async () => {
 	const view = await openPage({
-		modules: {t: 'bitmap/layers/textedit.js?internals'}, programs: true,
+		modules: {t: 'bitmap/layers/layertext.js?internals'}, programs: true,
 		host: (m: any, reply: (r: unknown) => void) => {
 			if (m.command === 'installedFonts')
-				reply(CANDIDATES.map(family => ({family, style: 'Regular', postscript: family.replace(/ /g, '') + '-Regular'})));
+				reply([...CANDIDATES, ...UNDRAWABLE].map(family => ({family, style: 'Regular', postscript: family.replace(/ /g, '') + '-Regular'})));
 			else if (m.command === 'fontData')
 				reply(undefined);		// (all are the machine's: drawn by name)
 		},
@@ -33,6 +35,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 			return last;
 		}, postscript);
 		check(ranked[0] === family, `${family}: ${ranked.slice(0, 3).join(', ')}`);
+		check(ranked.length === CANDIDATES.length && !ranked.some(f => UNDRAWABLE.includes(f)), `none is a font the text cannot be drawn in (${ranked.length})`);
 	}
 	await view.close();
 	process.exit(bad ? 1 : 0);

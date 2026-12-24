@@ -66,7 +66,7 @@ const programs: Partial<Record<TensorShader, ShaderProgram>> = {};
 
 async function load(type: TensorShader) {
 	const {vert, frag} = await RPC<{vert: string, frag: string}>({command: 'getShaders', type});
-	programs[type] = canvas3d.createProgram({vert, frag}, rectGeometry);
+	programs[type] = canvas3d.createProgram(vert, frag, rectGeometry);
 }
 
 //-----------------------------------------------------------------------------

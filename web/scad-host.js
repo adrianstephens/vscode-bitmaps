@@ -1,10 +1,10 @@
 // Stands in for the extension on a plain web page, for the OpenSCAD viewer, and makes it shadertoy-like: the text is edited beside the
-// render, and every pause in typing evaluates it again, with the evaluator (src/scad/render.ts, bundled for the browser by web/build.js)
+// render, and every pause in typing evaluates it again, with the evaluator (src/scad/field.ts, bundled for the browser by web/build.js)
 // running here in the page. The text is edited in CodeMirror (loaded from esm.sh; a plain text box when that is not to be had), is kept in
 // the page's storage, can be given as ?src=url or in the link Share makes, and is saved with Ctrl/Cmd+S. The numbers at the top of the
 // text have sliders, an example can be opened from the bar, and the files the text reads (use, include, surface(), import()) are the ones
 // dropped on the page.
-import {send, download, installHost, digitAtlas, takeHandoff} from './common.js';
+import {send, download, installHost, digitAtlas, takeHandoff, shaderText} from './common.js';
 
 const DEBOUNCE = 250;		// ms of quiet before a keystroke is evaluated
 const STORE = 'scad-source';
@@ -25,10 +25,12 @@ difference() {
 
 // the examples of the bar, which are files of web/examples
 const examples = [
-	['Rounded box', 'rounded-box.scad'], ['Gear', 'gear.scad'], ['Spiral staircase', 'spiral-stair.scad'], ['Bolt', 'bolt.scad'],
+	['Rounded box', 'rounded-box.scad'],
+	['Gear', 'gear.scad'], ['Spiral staircase', 'spiral-stair.scad'], ['Bolt', 'bolt.scad'],
 	['Functional surfaces', 'functional-surfaces.scad'], ['Mandelbulb', 'mandelbulb.scad'],
 	['Displacement', 'displace.scad'],
 	['Mandelbrot', 'mandelbrot.scad'],
+	['Beegle', 'dodecahedron.scad'],
 ];
 
 const $ = id => document.getElementById(id);
@@ -45,6 +47,13 @@ async function makeEditor() {
 		set: text => { box.value = text; },
 		replace: (from, to, text) => { box.setRangeText(text, from, to, 'preserve'); changed(); },
 		onChange: f => listeners.push(f),
+		// the caret put at a line and column (both from 1), and shown
+		reveal: (line, col) => {
+			const lines = box.value.split('\n').slice(0, line - 1);
+			const at = lines.reduce((n, l) => n + l.length + 1, 0) + col - 1;
+			box.focus();
+			box.setSelectionRange(at, at);
+		},
 	};
 	box.addEventListener('input', changed);
 	box.addEventListener('keydown', e => {		// Tab is for the text
@@ -85,6 +94,11 @@ async function makeEditor() {
 			set: text => { quiet = true; view.dispatch({changes: {from: 0, to: view.state.doc.length, insert: text}}); quiet = false; },
 			replace: (from, to, text) => view.dispatch({changes: {from, to, insert: text}}),
 			onChange: f => listeners.push(f),
+			reveal: (line, col) => {
+				const doc = view.state.doc, at = doc.line(Math.min(Math.max(1, line), doc.lines)).from + col - 1;
+				view.dispatch({selection: {anchor: Math.min(at, doc.length)}, scrollIntoView: true});
+				view.focus();
+			},
 		};
 	} catch (error) {
 		console.warn('the code editor could not be loaded, so the text is in a plain box:', error.message ?? error);
@@ -142,22 +156,25 @@ const files = new MemoryFiles();
 
 // ---- evaluating
 
-let renders = 0, bundle;
+let rendering, bundle, field;		// rendering: the latest render's AbortController, aborted when another starts
 async function render() {
-	const which = ++renders, stale = () => which !== renders;
+	rendering?.abort();
+	const {signal} = rendering = new AbortController();
 	try {
 		bundle ??= await import('../out/web/scad.js');
-		const {run: running, names, drawn, warnings, model} = await bundle.renderScad(editor.get(), name, files, run, stale);
+		const {run: running, names, drawn, warnings, camera, model, field: rendered} = await bundle.renderScad(editor.get(), name, files, run, signal);
 		run = running;
-		const offered = {command: 'modules', names: !drawn || run ? names : [], running: run};
-		showModules(offered);
-		send(offered);
 		if (model)
-			send({command: 'sdf', ...model});
-		else if (!stale())
+			field = rendered;
+		const offered = {names: !drawn || run ? names : [], running: run};
+		showModules(offered);
+		// the field drawn by the mesh viewer's page, as the extension sends a .scad file's (see MeshViewer.tsx's upload)
+		if (model)
+			send({command: 'model', meshes: [], instances: [], textures: [], info: '', warnings: model.warnings, unit: 'mm', up: 'z', field: model, follows: {file: name, modules: offered, camera}});
+		else if (!signal.aborted)
 			send({command: 'error', message: `nothing is drawn${warnings.length ? `:\n  ${warnings.join('\n  ')}` : ''}`});
 	} catch (error) {
-		if (which === renders)
+		if (!signal.aborted)
 			send({command: 'error', message: `${error?.message ?? error}`});
 	}
 }
@@ -302,9 +319,8 @@ const laterParameters = () => { clearTimeout(parameterTimer); parameterTimer = s
 // ---- the page's side of the conversation
 
 const shaders = async () => {
-	const text = async file => { const r = await fetch(`../assets/${file}`); if (!r.ok) throw new Error(`${file}: ${r.status}`); return r.text(); };
-	const [vert, lib, frag, floor, pick] = await Promise.all(['sdf.vert', 'sdflib.frag', 'sdf.frag', 'floor.frag', 'sdfpick.frag'].map(text));
-	return {vert, lib, frag: frag.replace('//@floor', floor), pick};
+	const [vert, frag, beadVert, beadFrag, solidVert, solidFrag, floorVert, floorFrag, fieldFrag] = await Promise.all(['mesh.vert', 'mesh.frag', 'bead.vert', 'bead.frag', 'solid.vert', 'solid.frag', 'sdf.vert', 'meshfloor.frag', 'sdf.frag'].map(shaderText));
+	return {vert, frag, beadVert, beadFrag, solidVert, solidFrag, floorVert, floorFrag, fieldFrag};
 };
 
 async function command(message) {
@@ -313,12 +329,21 @@ async function command(message) {
 			await load();
 			break;
 		case 'getShaders':
-			return shaders();
+			return message.type === 'glass' ? {vert: await shaderText('glass.vert'), frag: await shaderText('glass.frag')} : message.type === 'xrdepth' ? {frag: await shaderText('xrdepth.frag')} : shaders();
+		case 'getSlice':			// (no slicer here)
+			return null;
 		case 'getGlyphs':
 			return digitAtlas();
 		case 'run':
 			run = message.name;
 			render();
+			break;
+		case 'partsAt':
+			return field ? bundle.partsAt(field, message.p) : [];
+		case 'reveal':
+			// only the text being edited is here to show (a used library is a file dropped on the page)
+			if (message.loc.filename === name)
+				editor.reveal(message.loc.line, message.loc.col);
 			break;
 		case 'error':
 			console.error(message.message);
@@ -382,4 +407,4 @@ addEventListener('keydown', e => {
 	}
 });
 
-await import('../out/webview/sdf.js');
+await import('../out/webview/meshEditor.js');

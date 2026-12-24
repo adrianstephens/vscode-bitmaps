@@ -9,7 +9,7 @@ import { Shape } from './raster.js';
 import { History, type HistoryEntry } from '../common/history.js';
 import { Input, Place, InputLayer, type Drag, type CoordinateInterface } from '../common/navigate.js';
 import { CascadeItem, svgFace, choiceItem, icons as cascadeIcons } from '../common/cascade.js';
-import { TransformMode, HANDLE, BoxTransform, modeChoices, type Carry } from '../common/transformbox.js';
+import { TransformMode, HANDLE, BoxTransform, modeChoices, transformIcons, type Carry, type TransformLimit } from '../common/transformbox.js';
 
 // A transform under way, as the viewer has it: what is being transformed, and the showing of it as it is carried
 export interface TransformSession {
@@ -17,6 +17,8 @@ export interface TransformSession {
 	label:		string;						// what the edit it comes to is called
 	selection?:	Shape;						// the selection which what is transformed is the part of, if it is
 	pinned?:	boolean;					// the box itself is not to be moved (the whole document is where it is, whatever is done to it)
+	grows?(from: float2, to: float2): number | undefined;	// how much bigger what stands at `from` looks standing at `to` (nearer or farther): the box moved
+											// is made so much bigger about its foot, the middle of its bottom edge
 	update(carry: Carry): void;				// it is carried by this, from canvas coordinates: the viewer shows it so (and draws the tools again)
 	end(carry?: Carry, keep?: float2.extent): HistoryEntry | undefined | Promise<HistoryEntry | undefined>;	// it is no longer carried; if it is to be left carried by `carry`, that is done (which may change the picture's size: to what is
 																		// carried of `keep`, if a session of the whole picture is given it), and how to undo and redo it
@@ -68,9 +70,10 @@ export class Transformer {
 	// the menu
 	//-------------------------------------------------------------------------
 
-	// the Transform item, of what begins a transform (nothing, if there is nothing to transform)
-	menu(children: CascadeItem[]): CascadeItem[] {
-		return this.active && children.length ? [{
+	// the Transform item, of what begins a transform (nothing, if there is nothing to transform; and nothing while transforms are off, unless
+	// `shown`: what it has is then what needs no box, as the caller says)
+	menu(children: CascadeItem[], shown = this.active): CascadeItem[] {
+		return shown && children.length ? [{
 			id:			'transform',
 			face:		() => svgFace(cascadeIcons.transform),
 			caption:	() => 'Transform',
@@ -80,21 +83,22 @@ export class Transformer {
 	}
 
 	// An item which begins a transform (of what `begin` makes a session of), and has its mode chosen in its strip. Choosing a mode starts
-	// the transform unless it is already under way (a text layer's own transform cannot distort or warp: those modes are not offered it,
-	// which needs it made into pixels); a warp that has been bent is applied before another mode is begun
-	item(id: string, icon: string, caption: string, begin: () => TransformSession | undefined, affine = false): CascadeItem {
+	// the transform unless it is already under way (what is `limit`ed is not offered the modes beyond it: a text layer's own transform can be
+	// distorted, with perspective, but not warped, which needs it made into pixels); a warp that has been bent is applied before another mode is begun
+	item(id: string, icon: string, caption: string, begin: () => TransformSession | undefined, limit: TransformLimit = 'any'): CascadeItem {
+		const active = this.xf?.id === id;
 		const mode = choiceItem({caption: 'Mode', get: () => this.mode, set: v => {
 			this.mode = v;
-			if (this.xf?.id !== id || !this.xf.box.setMode(v))
-				this.start(id, begin, affine);
+			if (!active || !this.xf!.box.setMode(v))
+				this.start(id, begin, limit);
 			return false;
-		}}, modeChoices(affine));
+		}}, modeChoices(limit));
 		return {
 			id,
-			face:		() => svgFace(icon),
+			face:		() => svgFace(active ? transformIcons[this.mode] : icon),
 			caption:	() => caption,
-			active:		() => this.xf?.id === id,
-			select:		() => this.start(id, begin, affine),
+			active:		() => active,
+			select:		() => this.start(id, begin, limit),
 			children:	mode.children,
 		};
 	}
@@ -103,12 +107,12 @@ export class Transformer {
 	// free transform
 	//-------------------------------------------------------------------------
 
-	private async start(id: string, begin: () => TransformSession | undefined, affine: boolean) {
+	private async start(id: string, begin: () => TransformSession | undefined, limit: TransformLimit) {
 		await this.end(true);	// (made an edit before the next is begun, which takes its pixels)
 		const session = begin();
 		if (!session)
 			return;
-		const box = new BoxTransform(session.box, this.mode, affine);
+		const box = new BoxTransform(session.box, this.mode, limit);
 		this.mode = box.mode;
 		this.xf = {id, session, box};
 		this.input = Input.on(this.canvas).add({holds: true, press: e => this.press(e), hover: e => this.hover(e), key: e => this.key(e), draw: () => this.draw()}, Place.transform);
@@ -116,24 +120,34 @@ export class Transformer {
 	}
 
 	// apply it (as an edit) or not, and give the pointer back to the tools
-	// The whole document flipped, turned, or cropped to `keep` (as the matrices of them carry it, of a picture of `size`), at once and as one
-	// edit called `op`, by a session of the whole picture that `begin` makes (after a transform under way, which is applied first)
-	async document(op: string, begin: () => TransformSession | undefined, size: float2, keep?: float2.extent) {
-		const W = size.x, H = size.y;
+	// What a session that `begin` makes is of, flipped or turned, or cropped to `keep` (only a session of the whole picture can be), at once and
+	// as one edit called `op` (after a transform under way, which is applied first). The whole picture (a session that is pinned) is turned
+	// onto a canvas turned with it; anything else (a layer, what is selected, a channel) about the middle of its box, kept to whole pixels.
+	async atOnce(op: string, begin: () => TransformSession | undefined, keep?: float2.extent) {
+		const turn = op === 'rotateClockwise' || op === 'rotateAnticlockwise';
+		if (!(turn || op === 'flipHorizontal' || op === 'flipVertical' || (op === 'crop' && keep)))
+			return false;
+		await this.end(true);
+		const session = begin();
+		if (!session)
+			return false;
+		if (op === 'crop' && !session.pinned) {
+			await session.end();
+			return false;
+		}
+		// (the box's own coordinates, from its corner, carried to the corner it then has)
+		const {min} = session.box, {x: W, y: H} = session.box.size();
+		const c = session.box.centre().sub(float2(H / 2, W / 2)), corner = !turn || session.pinned ? min : float2(Math.round(c.x), Math.round(c.y));
 		const carry
 			= op === 'flipHorizontal'		? float3x3(float3(-1, 0, 0), float3(0, 1, 0), float3(W, 0, 1))
 			: op === 'flipVertical'			? float3x3(float3(1, 0, 0), float3(0, -1, 0), float3(0, H, 1))
 			: op === 'rotateClockwise'		? float3x3(float3(0, 1, 0), float3(-1, 0, 0), float3(H, 0, 1))
 			: op === 'rotateAnticlockwise'	? float3x3(float3(0, -1, 0), float3(1, 0, 0), float3(0, W, 1))
-			: op === 'crop' && keep			? float3x3.translate(keep.min.neg())
-			: undefined;
-		if (!carry)
-			return false;
-		await this.end(true);
-		const entry = await begin()?.end(carry, op === 'crop' ? keep : undefined);
+			: float3x3.translate(keep!.min.neg());
+		const entry = await session.end(op === 'crop' ? carry : float3x3.translate(corner).matmul(carry).matmul(float3x3.translate(min.neg())), op === 'crop' ? keep : undefined);
 		if (entry)
 			this.history.push(entry, op);
-		return !!entry;
+		return true;
 	}
 
 	// (the transform is over at once, and its edit made when the pixels are carried, which takes a while the first time)
@@ -186,12 +200,21 @@ export class Transformer {
 		const q			= xf.box.quad;
 		const handle	= part.kind === 'corner' ? q[part.i] : part.kind === 'edge' ? q[part.i].add(q[(part.i + 1) % 4]).scale(0.5) : part.kind === 'grid' ? xf.box.grid?.[part.i] : undefined;
 		const off		= handle?.sub(start);	// (the handle is what lands on a guide, not the pointer)
+		// (a box moved that stands somewhere: made bigger or smaller about its foot as it goes nearer or farther)
+		const grows		= part.kind === 'inside' && !xf.box.grid ? xf.session.grows : undefined;
+		const foot		= (q: float2[]) => q[2].add(q[3]).scale(0.5);
+		const from		= foot(q);
 		return {move: e => {
 			let p = this.host.toImage(e.clientX, e.clientY);
 			if (off && this.host.snap)
 				p = this.host.snap(p.add(off)).sub(off);
-			if (to(p, e))
+			if (to(p, e)) {
+				if (grows) {
+					const at = foot(xf.box.quad), s = grows(from, at) ?? 1;
+					xf.box.quad = xf.box.quad.map(c => at.add(c.sub(at).scale(s)));
+				}
 				xf.session.update(xf.box.carry);
+			}
 		}};
 	}
 

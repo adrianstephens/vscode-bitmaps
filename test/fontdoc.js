@@ -20,7 +20,7 @@ Module._load = function (r, ...a) {
 	return r === 'vscode' ? vscode : r === '@isopodlabs/vscode_utils/webview' ? {Panel: class {}, Assets: class {}} : r === './extension' || r === './BitmapViewer' ? {} : origLoad.call(this, r, ...a);
 };
 const { FontDocument } = require('../out/src/FontViewer.js');
-const { ON_CURVE } = require('@isopodlabs/binary_fonts');
+const { ON_CURVE } = require('@isopodlabs/planar');
 
 const { glyphDetail } = require('../out/src/fontmodel.js');
 

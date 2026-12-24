@@ -6,7 +6,7 @@
 import type { psd } from '@isopodlabs/binary_bitmaps';
 import { CascadeItem, valueItem, sliderItem, toggleItem, svgFace, valueFace, swatchFace, colourItems } from '../../common/cascade.js';
 import { clamp01, fromHsl, RGBtoHex, type RGB } from '../../common/colour.js';
-import { Colour, solidFillSpec, gradientSpec, gradientDefaults } from './shapeedit.js';
+import { Colour, solidFillSpec, gradientSpec, gradientDefaults, solidColour } from './layershape.js';
 import { LayerBlocks, writeWith, put, Bool, Double, Long, Default, Optional, readSpec, E } from './psdblocks.js';
 
 //=============================================================================
@@ -278,6 +278,9 @@ export function adjustmentIcon(blocks: LayerBlocks | undefined) {
 /** The colour an adjustment layer gives what is below it, if it has one: a colorizing hue/saturation's (what it makes of a middle
  *  grey, as the compositor does), or a black and white's tint. */
 export function adjustmentColour(blocks: LayerBlocks | undefined): RGB | undefined {
+	const col = solidColour(blocks);
+	if (col)
+		return col;
 	if (blocks?.hue2?.colorize) {
 		const {hue, saturation, lightness} = blocks.hue2.colorization, z = lightness / 100;
 		return fromHsl(((hue / 360) % 1 + 1) % 1, clamp01(saturation / 100), z < 0 ? 0.5 * (1 + z) : 0.5 + 0.5 * z);

@@ -1,4 +1,5 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 // The bead an extruded move lays down, found along the pixel's ray from the camera within the move's box (drawn by its back
 // faces, so the box's far side is where to stop, and a camera inside the box still sees it). The bead is what a round
 // nozzle leaves: the move's centre line, half the height below its top, widened to a flat strip and then grown by half
@@ -25,6 +26,9 @@ uniform float	u_instance;
 uniform float	u_shade;		// 2 unlit
 uniform float	u_plain;
 out vec4		fragColor;
+
+#include "roomdepth.glsl"
+#include "lights.glsl"
 
 const vec2 NONE		= vec2(1e30, -1e30);
 const vec2 ALWAYS	= vec2(-1e30, 1e30);
@@ -130,7 +134,8 @@ void main() {
 	vec3 hit	= a + o + dir * best;
 	vec4 world	= u_model * vec4(hit, 1.0);
 	vec4 clip	= u_viewProj * world;
-	gl_FragDepth = clip.z / clip.w * 0.5 + 0.5;
+	float depth	= clip.z / clip.w * 0.5 + 0.5;
+	gl_FragDepth = depth;
 
 	if (u_pick > 1.5 && u_pick < 2.5) {
 		fragColor = vec4(v_index, 0.0, 0.0, 1.0);
@@ -142,15 +147,12 @@ void main() {
 	}
 	vec4 base = u_plain > 0.5 ? vec4(0.72, 0.76, 0.82, 1.0) : v_color;
 	if (u_pick > 2.5 || u_shade > 1.5) {
-		fragColor = base;
+		fragColor = u_pick > 2.5 ? base : roomed(base, depth);
 		return;
 	}
 	// lit as mesh.frag lights a mesh
 	vec3	nw		= normalize(u_normals * normal);
 	vec3	view	= normalize(u_origin - world.xyz);
-	vec3	key		= normalize(u_basis * vec3(-0.4, 0.6, 0.7));
-	vec3	fill	= normalize(u_basis * vec3(0.7, -0.2, 0.5));
-	float	diffuse	= 0.25 + 0.85 * (max(dot(nw, key), 0.0) + 0.35 * max(dot(nw, fill), 0.0));
-	float	spec	= 0.25 * pow(max(dot(nw, normalize(key + view)), 0.0), 40.0);
-	fragColor = vec4(base.rgb * diffuse + vec3(spec), 1.0);
+	float	spec	= 0.25 * u_keyLight.w * pow(max(dot(nw, normalize(keyTowards() + view)), 0.0), 40.0);
+	fragColor = roomed(vec4(base.rgb * diffuseLight(nw) + vec3(spec), 1.0), depth);
 }

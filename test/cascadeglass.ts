@@ -1,6 +1,7 @@
-// The icon menu (cascade.ts) drawn as glass (glass.ts, assets/glass.frag) over a picture, in headless Chrome: the glass is where the
-// icons are, also while they are magnified; what shows through it is the picture behind (red on one side, blue on the other); and
-// nothing is drawn away from the icons. The picture is a WebGL canvas that keeps its drawing buffer, as the viewer's does for this.
+// The icon menu (cascade.ts) drawn as glass (GlassBackdrop in glass.ts, assets/glass.frag) over a picture, in headless Chrome: the glass
+// is where the icons are, also while they are magnified; what shows through it is the picture behind (red on one side, blue on the
+// other); and nothing is drawn away from the icons. The picture is a WebGL canvas, taken by the glass when the page says it has drawn
+// it (openBackdrop.draw(), as the viewers call it from their draw): here it keeps its buffer, so it can say so at any time.
 // Run: npx tsc -b, then npx ts-node -T test/cascadeglass.ts
 const fs = require('fs');
 const {openPage, pause} = require('./pagehost');
@@ -9,7 +10,7 @@ const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL
 const shaders = {vert: fs.readFileSync(__dirname + '/../assets/glass.vert', 'utf8'), frag: fs.readFileSync(__dirname + '/../assets/glass.frag', 'utf8')};
 
 (async () => {
-	const view = await openPage({modules: {c: 'common/cascade.js'}}), {page} = view;
+	const view = await openPage({modules: {c: 'common/cascade.js', g: 'common/glass.js'}}), {page} = view;
 
 	await page.evaluate((shaders: any) => {
 		const w = window as any;
@@ -28,7 +29,7 @@ const shaders = {vert: fs.readFileSync(__dirname + '/../assets/glass.vert', 'utf
 		const icon = '<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>';
 		const items = [0, 1, 2, 3, 4, 5].map(i => ({id: 'i' + i, face: () => w.c.svgFace(icon), caption: () => 'I' + i, select: () => {}}));
 		w.menu = new w.c.Cascade(stage, () => items);
-		w.menu.over(picture, async () => shaders);
+		w.menu.backdrop = new w.g.GlassBackdrop(picture, async () => shaders);
 		w.menu.setOptions({size: 32, magnify: 1.6, glass: true});
 		w.stage = stage;
 	}, shaders);
@@ -72,9 +73,17 @@ const shaders = {vert: fs.readFileSync(__dirname + '/../assets/glass.vert', 'utf
 		return result;
 	};
 
-	// open over the red half, near the left of the strip
+	// the menu opened, and the picture drawn as the page draws it then
+	const open = (x: number, y: number) => page.evaluate((x: number, y: number) => {
+		const menu = (window as any).menu;
+		menu.open(x, y);
+		menu.openBackdrop?.draw();
+	}, x, y);
+
+	// open over the red half, near the left of the strip (once the glass is made: setOptions began it)
+	await pause(300);
 	await page.mouse.move(60, 40);
-	await page.evaluate(() => (window as any).menu.open(60, 40));
+	await open(60, 40);
 	await pause(500);
 	let s: any = await snapshot();
 	check(!!s && /glass/.test(s.cascadeClass), `the menu is drawn as glass (${s?.cascadeClass})`);
@@ -94,7 +103,7 @@ const shaders = {vert: fs.readFileSync(__dirname + '/../assets/glass.vert', 'utf
 	// over the blue half
 	await page.evaluate(() => (window as any).menu.close());
 	await pause(100);
-	await page.evaluate(() => (window as any).menu.open(330, 40));
+	await open(330, 40);
 	await pause(500);
 	s = await snapshot();
 	check(s.boxes.every((b: any) => b.mid[2] > b.mid[0] + 40), `over blue the glass is blue (${s.boxes.map((b: any) => b.mid.slice(0, 3)).join(' | ')})`);

@@ -2,38 +2,14 @@
 // are answered here, and what the extension would send is posted back to the page as a window message.
 // Files are opened by picker, drop, paste or ?src=url; what the browser can decode itself (PNG, JPEG, GIF, WebP) is loaded through
 // createImageBitmap, and the rest is read by @isopodlabs/binary_bitmaps. Ctrl/Cmd+S saves.
-import {send, download, request, installHost, openers, takeHandoff, handOff, saveControls} from './common.js';
-
-// the shader pair of each kind of program (as BitmapViewer.tsx's table)
-const shaders = {
-	'bg':		['bitmap.vert',		'background.frag'],
-	'2d':		['bitmap.vert',		'bitmap.frag'],
-	'array2d':	['bitmap.vert',		'array2d.frag'],
-	'cube':		['cube.vert',		'cube.frag'],
-	'cube2d':	['bitmap.vert',		'cube2d.frag'],
-	'3d':		['volume.vert',		'volume.frag'],
-	'3d2d':		['bitmap.vert',		'volume2d.frag'],
-	'layer':	['layer.vert',		'layer.frag'],
-	'composite':['bitmap.vert',		'composite.frag'],
-	'planes':	['planes.vert',		'planes.frag'],
-	'warp':		['bitmap.vert',		'warp.frag'],
-	'blur':		['bitmap.vert',		'blur.frag'],
-	'levels':	['bitmap.vert',		'levels.frag'],
-	'gradient':	['bitmap.vert',		'gradient.frag'],
-	'mix':		['bitmap.vert',		'mix.frag'],
-	'glass':	['glass.vert',		'glass.frag'],
-	'convolve':	['bitmap.vert',		'convolve.frag'],
-	'flatten':	['bitmap.vert',		'flatten.frag'],
-	'ink':		['bitmap.vert',		'ink.frag'],
-	'effect':	['bitmap.vert',		'effect.frag'],
-	'textwarp':	['layer.vert',		'textwarp.frag'],
-};
+import {send, download, request, installHost, openers, takeHandoff, handOff, saveControls, shaderText} from './common.js';
 
 // the networks the AI tools run, by name (as src/models.ts); fetched once and kept by the browser's cache
 const models = {
 	'sam-encoder':	'https://huggingface.co/Acly/MobileSAM/resolve/main/mobile_sam_image_encoder.onnx',
 	'sam-decoder':	'https://huggingface.co/Acly/MobileSAM/resolve/main/sam_mask_decoder_single.onnx',
 	'lama':			'https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx',
+	'depth':		'https://huggingface.co/onnx-community/depth-anything-v2-small/resolve/main/onnx/model.onnx',
 	'esrgan':		'https://huggingface.co/CoderViking/realesr-general-x4v3-onnx/resolve/main/realesr-general-x4v3.onnx',
 	// (github.com/.../raw redirects here, but sends an empty Access-Control-Allow-Origin on the way, which a page rejects)
 	...Object.fromEntries(['mosaic', 'candy', 'rain-princess', 'udnie', 'pointilism'].map(style =>
@@ -41,9 +17,9 @@ const models = {
 	// GitHub's release downloads send no CORS headers, so a page can't fetch them: web/serve.js fetches them for it
 	'adain-vgg':	'/models/vgg_normalised.pth',
 	'adain-decoder':	'/models/decoder.pth',
+	'glyph-reader':		'https://huggingface.co/isopodlabs/font-models/resolve/main/glyph-reader.onnx',
+	'glyph-writer':		'https://huggingface.co/isopodlabs/font-models/resolve/main/glyph-writer.onnx',
 };
-
-const text	= async name => { const r = await fetch(`../assets/${name}`); if (!r.ok) throw new Error(`${name}: ${r.status}`); return r.text(); };
 
 let isOpen = false;
 let current = {name: 'image.png', type: 'image/png'};	// what the open file is called, for saving
@@ -129,6 +105,8 @@ async function decode(blob, ext, files = []) {
 		throw new Error(`Unsupported file type: ${ext}`);
 	const image		= await format.load(data);
 	let layers;
+	// (the channels a PSD keeps beside its colour, as amounts 0..1)
+	const keptChannels = image.channels && await Promise.all(image.channels.map(async ({getPixels, ...c}) => ({...c, data: new Float32Array(await getPixels(Float32Array))})));
 
 	if (ext === '.psd') {
 		// layers can be edited and put back if they are plain 8-bit RGB
@@ -141,13 +119,14 @@ async function decode(blob, ext, files = []) {
 					...await pixelsOf(layer),
 					name, left, top, opacity, visible, blend: blendMode, clipped, blocks,
 					mask: layer.mask && withoutFunctions({...layer.mask, data: toBuffer(await layer.mask.getPixels())}),
+					nearness: layer.nearness && await layer.nearness.getPixels(),
 					vectorMaskDensity: layer.vectorMaskDensity, vectorMaskFeather: layer.vectorMaskFeather,
 				});
 			}
 		}
 	}
 
-	return {command: 'load', image: {...await pixelsOf(image), type: image.type, depth: image.depth, layers}};
+	return {command: 'load', image: {...await pixelsOf(image), type: image.type, depth: image.depth, layers, keptChannels}};
 }
 
 async function open(blob, name = 'image', files = []) {
@@ -186,10 +165,8 @@ const fonts = await import('../out/web/fonts.js');
 // the extension's side of the conversation
 async function command(message) {
 	switch (message.command) {
-		case 'getShaders': {
-			const [vert, frag] = shaders[message.type];
-			return {vert: await text(vert), frag: await text(frag)};
-		}
+		case 'getShader':
+			return { asset: await shaderText(message.name) };
 		case 'model': {
 			const r = await fetch(models[message.name]);
 			if (!r.ok)
@@ -197,11 +174,15 @@ async function command(message) {
 			return r.arrayBuffer();
 		}
 		case 'installedFonts':
-			return fonts.installedFonts();
+			return fonts.installedFonts(message.local);
+		case 'askText':
+			return prompt(message.prompt, message.value) ?? undefined;
 		case 'glyphOutlines':
 			return fonts.glyphOutlines(message.runs);
 		case 'fontData':
 			return fonts.fontData(message.family, message.bold, message.italic, message.text);
+		case 'makeFont':
+			return fonts.makeFont(message.font);
 		case 'loadFonts':
 			return fonts.fontStylesheets(message.families);
 		case 'ready': {
@@ -223,6 +204,13 @@ async function command(message) {
 		case 'saveSvg':
 			download(new Blob([message.text], {type: 'image/svg+xml'}), current.name.replace(/\.\w+$/, '') + '.svg');
 			break;
+		case 'openImage': {
+			// (a picture made from this one, a stereo pair: downloaded, as a PNG)
+			const canvas = new OffscreenCanvas(message.width, message.height);
+			canvas.getContext('2d').putImageData(new ImageData(new Uint8ClampedArray(message.data), message.width, message.height), 0, 0);
+			download(await canvas.convertToBlob({type: 'image/png'}), current.name.replace(/\.\w+$/, '') + message.suffix + '.png');
+			break;
+		}
 		default:
 			throw new Error(`'${message.command}' is not available on the web yet`);
 	}
@@ -249,10 +237,15 @@ function rawImage(bitmaps, raw, sliced = false) {
 			const {data, ...mask} = l.mask;
 			layer.mask = {...mask, getPixels: async () => new Uint8Array(data)};
 		}
+		if (l.nearness) {
+			const near = l.nearness;
+			layer.nearness = {getPixels: async () => near};
+		}
 		return layer;
 	});
 	image.getLayer	= i => typeof i === 'number' ? layers?.[i] ?? slices?.[i] : undefined;
 	image.depth		= count ?? layers?.length;
+	image.channels	= raw.keptChannels?.map(({data, ...c}) => ({...c, getPixels: async (array = Uint8Array) => bitmaps.toArray({plane: 'A', width: raw.width, height: raw.height, pixels: data}, array).pixels}));
 	return image;
 }
 
@@ -277,7 +270,7 @@ async function encode(ext) {
 	const raw		= await request({command: 'getTexture', type: 'image/x-rgba'});
 	// (JPEG's second argument is its options; PSD's, a yielder, which the others ignore)
 	const image		= raw && rawImage(bitmaps, raw, how.format === 'DDS');
-	return image && new Blob([await (how.format === 'JPEG' ? bitmaps.JPEG.save(image) : bitmaps[how.format].save(image, bitmaps.Yielder()))]);
+	return image && new Blob([await (how.format === 'JPEG' ? bitmaps.JPEG.save(image) : bitmaps[how.format].save(image, progress()))]);
 }
 
 // Save: to the file the person chose, in the format its extension names (Save as… and the dialog's types choose it), or where there

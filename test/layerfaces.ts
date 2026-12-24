@@ -2,9 +2,10 @@ const {openPage, pause} = require('./pagehost');
 import * as items from './menuitems';
 
 // The layers' icons in the layer strip of the bitmap viewer's page, in headless Chrome (npx tsc -b first, then
-// TS_NODE_TRANSPILE_ONLY=1 npx ts-node test/layerfaces.ts): an adjustment is its icon, a solid fill layer its swatch and a gradient fill its gradient, until it has a
+// TS_NODE_TRANSPILE_ONLY=1 npx ts-node test/layerfaces.ts): a layer is what it draws itself (a fill its colour or gradient) where its
+// masks leave it, with its kind's icon at the corner and a mask badge. An adjustment draws nothing: it is its icon, until it has a
 // colour (a colorizing hue/saturation) or a mask that hides some of it; then it is a picture of that colour (or of the mask's grey)
-// where the mask leaves it, with its icon at the corner and no mask badge. A text layer's picture has a T at its corner.
+// where the mask leaves it, with its icon at the corner and no mask badge.
 
 let bad = 0;
 const check = (ok: boolean, msg: string) => { console.log(`${ok ? 'ok  ' : 'FAIL'} ${msg}`); if (!ok) bad++; };
@@ -81,7 +82,8 @@ const W = 700, H = 700;
 
 	check(imgs(f[hue.name]) === 0 && f[hue.name].includes('<svg') && !kind(f[hue.name]), `a hue/saturation with no mask is its icon (${f[hue.name].slice(0, 60)})`);
 	check(imgs(f[nvrt.name]) === 0 && !kind(f[nvrt.name]), 'and so is an invert');
-	check(f[soco.name].includes('cascade-swatch') && imgs(f[soco.name]) === 0, 'a solid fill with no mask is its swatch');
+	const solid = await look(f[soco.name]);
+	check(imgs(f[soco.name]) === 1 && kind(f[soco.name]) && solid.every(p => p === '255,255,255,255'), `a solid fill with no mask is its colour all over, with its icon (${solid.join(' ')})`);
 	const grad = await look(f[gradient.name]);
 	check(f[gradient.name].includes('cascade-thumb') && kind(f[gradient.name]) && grad.every(p => p.endsWith(',255')),
 		`a gradient fill with no mask is its gradient as it is drawn, with its icon (${grad.join(' ')})`);
@@ -114,10 +116,10 @@ const W = 700, H = 700;
 	check(p.join(' ') === '0,0,0,255 255,255,255,255' && kind(f['invert masked']) && imgs(f['invert masked']) === 1, `an invert with a mask is the mask's grey, with its icon (${p.join(' ')})`);
 	check(imgs(f['invert off']) === 1 && !kind(f['invert off']) && !f['invert off'].includes('cascade-thumb'), 'with its mask off, it is its icon with the mask badge');
 	p = await look(f['fill masked']);
-	check(CLEAR(p[0]) && p[1] === '255,255,255,255' && kind(f['fill masked']) && imgs(f['fill masked']) === 1, `a fill with a mask is its fill where the mask leaves it, with its icon (${p.join(' ')})`);
+	check(CLEAR(p[0]) && p[1] === '255,255,255,255' && kind(f['fill masked']) && imgs(f['fill masked']) === 2, `a fill with a mask is its fill where the mask leaves it, with its icon and the mask badge (${p.join(' ')})`);
 
 	p = await look(f['gradient masked']);
-	check(CLEAR(p[0]) && p[1].endsWith(',255') && kind(f['gradient masked']) && imgs(f['gradient masked']) === 1, `and so is a gradient fill (${p.join(' ')})`);
+	check(CLEAR(p[0]) && p[1].endsWith(',255') && kind(f['gradient masked']) && imgs(f['gradient masked']) === 2, `and so is a gradient fill (${p.join(' ')})`);
 
 	check(!problems.length, `no problems in the page (${problems.slice(0, 3).join(' | ')})`);
 	console.log(bad ? `${bad} failed` : 'all passed');

@@ -9,7 +9,7 @@ let bad = 0;
 const check = (ok: boolean, what: string) => { if (!ok) { bad++; console.log('FAIL', what); } };
 
 (async () => {
-	const view = await openPage({modules: {t: 'bitmap/layers/textedit.js?internals'}});
+	const view = await openPage({modules: {t: 'bitmap/layers/layertext.js?internals'}});
 	for (const file of process.argv.slice(2)) {
 		const psd = await bitmap.PSD.load(new Uint8Array(fs.readFileSync(file)));
 		let n = 0;

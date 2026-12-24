@@ -9,12 +9,12 @@
 import { createSVGElement } from '@isopodlabs/vscode_utils/webview/shared.js';
 import { Cascade, CascadeItem, icons as cascadeIcons, svgFace, valueFace, valueItem, toggleItem, choiceItem } from './cascade.js';
 import { CssBackdrop } from './glass.js';
-import { Input, Navigate, Place, type NavigateHooks, type InputLayerHooks, type Drag, command, ctrlClick } from './navigate.js';
+import { Input, Navigate, Place, type NavigateHooks, type InputLayerHooks, type Drag, command, ctrlClick, type At } from './navigate.js';
 import { TransformMode, BoxTransform, modeChoices, transformIcons, HANDLE, carryPoint } from './transformbox.js';
 import { float2, float2x3, float3x3, lerp, mid } from '@isopodlabs/maths/vector';
-import { bezier2, bezier3, bezierClosest } from '@isopodlabs/maths/geometry';
-import { parseCurve, curveVertex, curveSimplify, reverseCurve, ON_BEGIN, ON_CURVE, ON_END, OFF_BEZ2, OFF_BEZ3 } from '@isopodlabs/binary_fonts/curves';
-import { type Guides, type GuideView, type Strip, stripLayout, gridLines, gridSpacing } from './guides.js';
+import { bezier2, bezier3 } from '@isopodlabs/maths/geometry';
+import { parseCurve, curveVertex, curveSimplify, reverseCurve, ON_BEGIN, ON_CURVE, ON_END, OFF_BEZ2, OFF_BEZ3 } from '@isopodlabs/planar';
+import { Guides, type GuideView, type Strip, stripLayout, gridLines, gridSpacing, paintOn } from './guides.js';
 
 
 export type ShapeKind = 'rect' | 'ellipse' | 'line';
@@ -257,12 +257,14 @@ const WARP_CUTS = 4;	// what each piece of an outline is cut into for a warp, so
 
 export interface View {t: float2, s: number};
 
+const op = (id: string, icon: string, caption: string, run: () => void): CascadeItem => ({id, face: () => svgFace(icon), caption: () => caption, select: () => { run(); }});
 
 export abstract class PathEditor {
 	readonly svg	= createSVGElement('svg');
 	protected readonly back		= createSVGElement('g');
 	protected readonly content	= createSVGElement('g');
 	protected readonly front	= createSVGElement('g');
+	private readonly guideCanvas = Object.assign(document.createElement('canvas'), {className: 'insp-guides'});	// the grid, guides and rulers, over the svg
 
 	// the view: the editor's own, or the page's if it has one (a picture's)
 	protected readonly own = new ViewPan(this.svg, {redraw: () => this.draw()});
@@ -316,7 +318,7 @@ export abstract class PathEditor {
 		this.cascade = new Cascade(host, () => this.only() ?? this.items());
 		this.cascade.backdrop = new CssBackdrop;		// (as glass over the drawing, if the setting says)
 		this.svg.append(this.back, this.content, this.front);
-		host.appendChild(this.svg);
+		host.append(this.svg, this.guideCanvas);
 		new ResizeObserver(() => this.draw()).observe(host);
 	}
 
@@ -469,7 +471,7 @@ export abstract class PathEditor {
 	}
 	// a move of a box (in world units), made so that its edges or middle land on guides near them
 	private snapMove(d: float2, box: float2.extent) {
-		return this.guides ? this.guides.snapMove(this.guideView(), d, box) : d;
+		return this.shownGuides()?.snapMove(this.guideView(), d, box) ?? d;
 	}
 
 	//--- the view -----------------------------------------------------------------
@@ -510,7 +512,7 @@ export abstract class PathEditor {
 	//--- drawing ------------------------------------------------------------------
 
 	draw() {
-		this.svg.style.display = this.active() ? '' : 'none';
+		this.svg.style.display = this.guideCanvas.style.display = this.active() ? '' : 'none';
 		this.svg.classList.toggle('drawing', this.tool !== 'select' && this.active() && this.canDraw());
 		this.svg.dataset.tool = this.tool;
 		if (!this.active())
@@ -536,8 +538,10 @@ export abstract class PathEditor {
 		this.updateContent(this.content);
 
 		const g = `<g transform="translate(${num(t.x)} ${num(t.y)}) scale(${s}) matrix(${svgMatrix(this.matrix)})">`;
-		const gv = this.guideView(this.view, w, h);
-		const out: string[] = [...this.bands().map(b => b.lines(gv)), this.hasGuides() ? this.guides!.lines(gv) : ''];
+		const gv = this.guideView(this.view, w, h), layout = stripLayout(gv);
+		if (layout)
+			this.gridStep = {step: layout.step, every: layout.every};
+		const out: string[] = [];
 		if (points) {
 			const n = points.length;
 			// (what was selected and is no longer there is not)
@@ -597,16 +601,23 @@ export abstract class PathEditor {
 				}
 			}
 		}
-		out.push(this.shapePreview(), this.overlay(), this.transformMarkup(), this.marqueeMarkup(), this.hasGuides() ? this.guides!.strips(gv) + this.bands().map(b => b.marks(gv)).join('') : '');
+		out.push(this.shapePreview(), this.overlay(), this.transformMarkup(), this.marqueeMarkup());
 		this.front.innerHTML = out.join('');
+		this.paintGuides(gv, layout);
 		this.report();
 	}
 
 	//--- the rulers and guides --------------------------------------------------------
 
-	// whether the editor has rulers and guides to make: it has some, and a grid to show them with
-	private hasGuides() {
+	// whether the editor has rulers (and the bands, and the guides when they are shown, to make and take hold of on them): it has guides,
+	// and a grid to show them with. (Whether the guides are shown is theirs: hidden, they are not drawn, made, taken hold of or snapped to,
+	// but the rulers stay, with the bands and the menus that show them again.)
+	private hasRulers() {
 		return !!this.guides && this.options.has('grid');
+	}
+	// the guides when they are shown
+	private shownGuides() {
+		return this.guides?.shown ? this.guides : undefined;
 	}
 
 	/** The view, as guides have it: as it is, or as a page has it (the rulers are along its edges). */
@@ -621,22 +632,30 @@ export abstract class PathEditor {
 			area:		() => this.bounds(),
 			edges:		() => this.guideEdges(),
 			pointOf:	e => this.local(e),
-			redraw:		() => this.draw(),
 		};
 	}
 
 	/** How much of the view's left and top edges the rulers take (none without the grid), for what a page writes against them. */
 	rulerSize(view: View, w: number, h: number) {
-		const r = this.hasGuides() ? stripLayout(this.guideView(view, w, h)) : undefined;
+		const r = this.hasRulers() ? stripLayout(this.guideView(view, w, h)) : undefined;
 		return float2(r?.left.size().x ?? 0, r?.top.size().y ?? 0);
 	}
 
-	/** The grid's lines, for a page's paper (under what it draws over them), which points snap to while snapping is on. */
-	protected gridMarkup(view: View, w: number, h: number) {
-		const v = this.guideView(view, w, h), layout = stripLayout(v);
-		if (layout)
-			this.gridStep = {step: layout.step, every: layout.every};
-		return gridLines(v, layout);
+	// The grid, the guides across the view, and the rulers (with the marks of the guides on them), drawn on the canvas over the svg: so
+	// over the outline and its points too, which a press goes through to (the canvas takes none).
+	private paintGuides(gv: GuideView, layout: ReturnType<typeof stripLayout>) {
+		const paint = paintOn(this.guideCanvas, gv.size);
+		if (paint) {
+			gridLines(paint, gv, layout);
+			if (this.hasRulers()) {
+				for (const b of this.bands())
+					b.lines(paint, gv);
+				this.guides!.lines(paint, gv);
+				this.guides!.strips(paint, gv, layout);
+				for (const b of this.bands())
+					b.marks(paint, gv, layout);
+			}
+		}
 	}
 
 	// the box of the on-curve points selected (or of the outline), which guides can be put round: a well made outline has points at its
@@ -656,35 +675,10 @@ export abstract class PathEditor {
 			|| (this.tool === 'select' && !this.xf && this.hoverCursor(sp) === undefined && this.pointAt(sp) < 0 && !target.closest?.('[data-contour]') && !this.draggable(target));
 	}
 
-	// the guides there are to take hold of and snap to: the page's bands, and the guides where they are shown
+	// the guides there are to take hold of and snap to: the page's bands, and the guides when they are shown
 	private guideSets() {
-		return [...this.bands(), ...this.hasGuides() ? [this.guides!] : []];
-	}
-
-	// whether a point of the view is on a ruler
-	private onRuler(view: GuideView, sp: float2) {
-		return this.hasGuides() && !!this.guides!.stripAt(view, sp);
-	}
-
-	// the cursor over a ruler, or a guide that a press would take hold of
-	private guideHover(e: PointerEvent, sp: float2) {
-		const view = this.guideView(), sets = this.guideSets();
-		if (this.onRuler(view, sp))
-			return sets.map(g => g.hoverMark(view, sp)).find(Boolean) ?? this.guides!.hoverStrip(view, sp);
-		if (this.takesGuide(e, sp))
-			return sets.map(g => g.hoverGuide(view, sp)).find(Boolean);
-	}
-
-	// a press on a ruler: a guide or band moved by its mark, or else a new guide there, measured by it (the top one's are vertical);
-	// or a guide or band taken hold of
-	private guidePress(e: PointerEvent, sp: float2): Drag | undefined {
-		const view = this.guideView(), ruler = this.onRuler(view, sp), takes = !ruler && this.takesGuide(e, sp);
-		for (const g of this.guideSets()) {
-			const drag = ruler ? g.pressMark(view, sp) : takes ? g.pressGuide(view, sp) : undefined;
-			if (drag)
-				return drag;
-		}
-		return ruler ? this.guides!.pressStrip(view, sp) : undefined;
+		const guides = this.shownGuides();
+		return [...this.bands(), ...guides ? [guides] : []];
 	}
 
 	private report() {
@@ -1373,8 +1367,7 @@ export abstract class PathEditor {
 			case 'join': {
 				// the two run on into one: the first ending at k, the other beginning at t, each turned round if it runs the other way
 				const B = this.contourOf(t), take = (c: {s: number, e: number}) => p.slice(c.s, c.e).map(v => ({...v}));
-				const turned = (q: curveVertex[]) => (reverseCurve(q), q);
-				const first = k === A.s ? turned(take(A)) : take(A), then = t === B.e - 1 ? turned(take(B)) : take(B);
+				const first = k === A.s ? reverseCurve(take(A)) : take(A), then = t === B.e - 1 ? reverseCurve(take(B)) : take(B);
 				first.pop();
 				then[0].flags = ON_CURVE;
 				const [lo, hi] = A.s < B.s ? [A, B] : [B, A];
@@ -1466,7 +1459,7 @@ export abstract class PathEditor {
 		const here = this.toLocal(sp);
 		let best: {piece: Piece, t: number} | undefined, bestD = 8 * 8;
 		for (const piece of this.pieces()) {
-			const bez = curveOf(piece), {t} = bezierClosest(here, bez);
+			const bez = curveOf(piece), t = bez.closestParam(here);
 			const d = this.toScreen(bez.evaluate(t)).sub(sp).lensq();
 			if (d < bestD && t > 0.001 && t < 0.999) {
 				bestD = d;
@@ -1563,9 +1556,22 @@ export abstract class PathEditor {
 			return this.holdView(e);
 		if (e.button !== 0)
 			return;
-		const guide = this.guidePress(e, this.local(e));
-		if (guide)
-			return guide;
+
+		const sp = this.local(e);
+		if (this.hasRulers()) {
+			const view = this.guideView(), redraw = () => this.draw();
+			const ruler = Guides.stripAt(view, sp);
+			const takes = !ruler && this.takesGuide(e, sp);
+			for (const g of this.guideSets()) {
+				const drag = ruler ? g.pressStrip(view, redraw, sp, false) : takes ? g.pressGuide(view, redraw, sp) : undefined;
+				if (drag)
+					return drag;
+			}
+			const guide = ruler ? this.shownGuides()?.pressStrip(view, redraw, sp) : undefined;		// (a new one)
+			if (guide)
+				return guide;
+		}
+
 		if (e.ctrlKey)
 			return;
 		this.pressed(e);
@@ -1743,13 +1749,21 @@ export abstract class PathEditor {
 	// whole contour; an arrow over something the page can drag (a fill); a hand elsewhere, which moves the view
 	private hovered(e: PointerEvent) {
 		const here = this.local(e);
-		const guide = this.guideHover(e, here);
-		if (guide) {
-			if (this.hover >= 0) {
-				this.hover = -1;
-				this.draw();
+		if (this.hasRulers()) {
+			let guide: string | undefined;
+			const view = this.guideView(), sets = this.guideSets();
+			if (Guides.stripAt(view, here))
+				guide = sets.map(g => g.hoverStrip(view, here, false)).find(Boolean) ?? this.shownGuides()?.hoverStrip(view, here);
+			else if (this.takesGuide(e, here))
+				guide = sets.map(g => g.hoverGuide(view, here)).find(Boolean);
+
+			if (guide) {
+				if (this.hover >= 0) {
+					this.hover = -1;
+					this.draw();
+				}
+				return guide;
 			}
-			return guide;
 		}
 		if (this.xf) {
 			const xf = this.xf;
@@ -1827,7 +1841,7 @@ export abstract class PathEditor {
 		const here = this.local(e);
 		this.menuCurve = undefined;
 		// (on a ruler, the menu is the guides')
-		this.menuRuler = this.hasGuides() ? this.guides!.stripAt(this.guideView(), here) : undefined;
+		this.menuRuler = this.hasRulers() ? Guides.stripAt(this.guideView(), here) : undefined;
 		if (this.menuRuler) {
 			this.menuAt = here;
 			return;
@@ -1868,7 +1882,7 @@ export abstract class PathEditor {
 					this.startTransform();
 			},
 			main: {id: 'transform-mode'}
-		}, modeChoices(affine));
+		}, modeChoices(affine ? 'affine' : 'any'));
 	}
 	private xfMode: TransformMode = 'free';
 
@@ -1891,7 +1905,7 @@ export abstract class PathEditor {
 			this.refuse('there is no area to transform');
 			return;
 		}
-		const xf		= new BoxTransform(box, mode, !!element);
+		const xf		= new BoxTransform(box, mode, element ? 'affine' : 'any');
 		if (element)
 			return {box: xf, at: [], orig: [], element};
 		if (xf.mode === 'warp' && this.canStructure()) {
@@ -1983,8 +1997,7 @@ export abstract class PathEditor {
 					continue;
 				const contour = moved.slice(i, i + e - s);
 				if (contour[contour.length - 1]?.flags !== ON_END && contour.every(v => v)) {
-					reverseCurve(contour as curveVertex[]);
-					moved.splice(i, e - s, ...contour);
+					moved.splice(i, e - s, ...reverseCurve(contour as curveVertex[]));
 				}
 			}
 		}
@@ -2075,16 +2088,15 @@ export abstract class PathEditor {
 
 	//--- the menu -------------------------------------------------------------------
 
-	private readonly op = (id: string, icon: string, caption: string, run: () => void): CascadeItem => ({id, face: () => svgFace(icon), caption: () => caption, select: () => { run(); }});
 
 	// the menu when it is the whole menu: the guides' on a ruler, a transform under way, or what the page makes of where it came up (a gradient's)
 	protected only(): CascadeItem[] | undefined {
 		if (this.menuRuler) {
-			const view = this.guideView(), horizontal = this.menuRuler === 'left', w = this.toWorld(this.menuAt);
+			const view = this.guideView(), redraw = () => this.draw(), horizontal = this.menuRuler === 'left', w = this.toWorld(this.menuAt);
 			return [
-				...this.bands().flatMap(b => b.markItems(view, this.menuRuler!, this.menuAt)),
+				...this.bands().flatMap(b => b.markItems(view, redraw, this.menuRuler!, this.menuAt)),
 				...this.rulerItems(horizontal, horizontal ? w.y : w.x),
-				...this.guides!.items(view, this.menuRuler, this.menuAt),
+				...this.guides!.items(view, redraw, this.menuRuler, this.menuAt),
 			];
 		}
 		const only = this.menuOnly(this.menuAt);
@@ -2092,8 +2104,8 @@ export abstract class PathEditor {
 			return only;
 		if (this.xf)
 			return [
-				this.op('transform-apply', icons.transform, 'Apply the transform (Enter)', () => this.endTransform(true)),
-				this.op('transform-cancel', icons.deletePoint, 'Cancel the transform (Esc)', () => this.endTransform(false)),
+				op('transform-apply', icons.transform, 'Apply the transform (Enter)', () => this.endTransform(true)),
+				op('transform-cancel', icons.deletePoint, 'Cancel the transform (Esc)', () => this.endTransform(false)),
 				this.modeItem(),
 			];
 	}
@@ -2101,7 +2113,7 @@ export abstract class PathEditor {
 	/** The editor's items: the page's, the tools, the editing of points and the View item. They are the menu on a page of its own, or
 	 *  are merged into the page's (see mergeItems). */
 	items(): CascadeItem[] {
-		const at = this.menuAt, op = this.op;
+		const at = this.menuAt;
 		if (!this.active())
 			return [];
 
@@ -2178,12 +2190,12 @@ export abstract class PathEditor {
 
 	private viewItem(): CascadeItem {
 		return {id: 'view', face: () => svgFace(icons.view), caption: () => 'View', children: () => [
-			this.op('fit', icons.fit, 'Fit (0)', () => this.fit()),
+			op('fit', icons.fit, 'Fit (0)', () => this.fit()),
 			...this.options.keys.map(n => ({
 				...toggleItem({caption: this.options.label(n), face: this.options.icon(n), get: () => this.option(n), set: v => { this.options.set(n, v); this.draw(); }}),
 				id: 'view-' + n,
 			})),
-			...this.hasGuides() ? [this.guides!.viewItem(this.guideView())] : [],
+			...this.hasRulers() ? [this.guides!.viewItem(() => this.draw())] : [],
 		]};
 	}
 
@@ -2227,7 +2239,7 @@ export abstract class PathEditor {
 			case '-':			this.zoom(1 / 1.5); return true;
 			case '0':			this.fit(); 		return true;
 		}
-		return false;
+		return false;	
 	}
 }
 
@@ -2245,12 +2257,12 @@ class ViewPan extends Navigate<float2, NavigateHooks, SVGSVGElement> implements 
 		return this.local({clientX, clientY}).sub(this.t).scale(1 / this.s);
 	}
 	protected grab(anchor: float2) {
-		return (e: PointerEvent) => {
+		return (e: At) => {
 			this.t = this.local(e).sub(anchor.scale(this.s));
 			this.hooks.redraw();
 		};
 	}
-	protected zoom(anchor: float2, factor: number, event: {clientX: number, clientY: number}) {
+	protected zoom(anchor: float2, factor: number, event: At) {
 		this.s = Math.max(0.005, Math.min(this.s * factor, 4000));
 		this.t = this.local(event).sub(anchor.scale(this.s));
 	}

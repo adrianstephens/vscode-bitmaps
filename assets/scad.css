@@ -43,3 +43,46 @@
   background: var(--vscode-editorWidget-background);
   border: 1px solid var(--vscode-editorWidget-border);
 }
+
+/* the names of the parts over the picture, each with a line to the point on it they hang from; dimmed where the model hides that point */
+#scad-labels {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+#scad-labels.hidden {
+  display: none;
+}
+#scad-labels svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  /* a dark edge, so the lines show on a pale model as well as on the floor */
+  filter: drop-shadow(0 0 1px var(--vscode-editor-background, #000));
+}
+#scad-labels line {
+  stroke: var(--vscode-foreground, #ccc);
+  stroke-width: 1;
+  opacity: 0.8;
+}
+#scad-labels circle {
+  fill: var(--vscode-foreground, #ccc);
+}
+.scad-label {
+  position: absolute;
+  padding: 1px 6px;
+  font-size: 11px;
+  font-family: var(--vscode-font-family, sans-serif);
+  white-space: nowrap;
+  border-radius: 3px;
+  color: var(--vscode-foreground, #ccc);
+  background: var(--vscode-editorWidget-background, #252526);
+  border: 1px solid var(--vscode-editorWidget-border, #454545);
+  pointer-events: auto;
+  cursor: pointer;
+}
+#scad-labels .occluded-part {
+  opacity: 0.35;
+}

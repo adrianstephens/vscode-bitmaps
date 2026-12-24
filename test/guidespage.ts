@@ -1,6 +1,7 @@
 const {openPage, pause} = require('./pagehost');
 const {menu, strips} = require('./cascadehost');
 import { choose } from './menuitems';
+import { lines, GUIDE } from './guideink';
 
 // Guides in the bitmap viewer (the grid and guides section of webview/bitmap/modes.ts, over common/guides.ts), in headless Chrome (npx tsc -b first, then TS_NODE_TRANSPILE_ONLY=1 npx ts-node
 // test/guidespage.ts): with the grid on, a right click on its strips brings up the guides' menu (a guide there, dividing the picture, the
@@ -120,7 +121,8 @@ const W = 700, H = 500;
 	check(await guides() === 'x55 y20 y30 y40' && lastEdit() === 'Delete Guide', `dragged onto the top strip, deleted (${await guides()}; ${lastEdit()})`);
 
 	// the guides are drawn: a vertical line right down the view at x 55
-	const shown = await page.$$eval('#guides .insp-guide:not(.dashed)', (ps: Element[]) => ps.flatMap(p => [...(p.getAttribute('d') ?? '').matchAll(/M(-?[\d.]+),0V/g)].map(m => +m[1])));
+	// (found along rows that horizontal guides are not on)
+	const shown = [...await lines(page, '#guides', {y: H / 2 - 77}, GUIDE), ...await lines(page, '#guides', {y: H / 2 + 111}, GUIDE)];
 	check(shown.some(x => Math.abs(x - at(55, 0).x) < 1), `the guide is drawn (${shown.join(' ')})`);
 
 	// the marquee snaps to them: a drag from near (55, 20) to (70, near 30) selects from (55, 20) to (70, 30) (the snap reaches 6
@@ -137,7 +139,7 @@ const W = 700, H = 500;
 	check(await cursorAt(at(55, 70).x, at(55, 70).y) !== 'col-resize', 'with another tool, a guide is not taken hold of');
 
 	// a layer moved by its transform snaps: its left edge (from 10) goes to the guide at 55, from a drag that would leave it at 54.4
-	await menu(page, 600, 450, ['transform', 'transform-layer']);
+	await menu(page, 600, 450, ['transform', 'transform-image']);
 	await pause(200);
 	await drag(at(15, 15), at(59.4, 15));
 	await page.keyboard.press('Enter');

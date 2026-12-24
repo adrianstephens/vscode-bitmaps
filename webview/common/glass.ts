@@ -156,7 +156,7 @@ export class GlassBackdrop implements Backdrop {
 						height:		r.height,
 						radius:		corner * Math.min(r.width, r.height),
 						opacity,
-						tint:		b.classList.contains('active') ? accent : b.classList.contains('open') ? [1,1,1,0.14] : undefined,
+						tint:		b.classList.contains('active') ? accent : b.classList.contains('unknown') ? [...accent.slice(0, 3), 0.15] : b.classList.contains('open') ? [1,1,1,0.14] : undefined,
 					});
 			}
 			const key = JSON.stringify(rects);

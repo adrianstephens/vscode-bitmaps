@@ -55,6 +55,8 @@ const inPage = `async (ids, what, arg) => {
 			return chain[i].wheel(arg);
 		}
 		case 'select':
+			if (!item.select && item.click)		// (a click on the icon itself, as the font's, which brings up a list)
+				return item.click();
 			if (!item.select)
 				throw new Error(ids.join('/') + ' cannot be chosen');
 			return item.select(up(chain.length - 1));

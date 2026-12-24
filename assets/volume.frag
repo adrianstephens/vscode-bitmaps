@@ -1,28 +1,30 @@
 #version 300 es
+#extension GL_GOOGLE_include_directive : enable	// for shader-validator only: readShader removes it
 precision highp float;
 precision highp int;
 precision highp sampler3D;
-in vec3 v_world;
-flat in mat3 v_hullInverse;	// world -> unit cube of the bounding hull (see volume.vert)
+
+#include "colour.glsl"
+
+in vec3				v_world;		// where the pixel's ray crosses the camera's near plane (see volume.vert)
+flat in vec3		v_hullInverse;	// world -> unit cube of the bounding hull (see volume.vert)
+
 uniform sampler3D	u_texture;
+
 uniform vec3		u_size;		// voxels across, down and deep
 uniform vec3		u_half;		// the volume is the box from -u_half to u_half
 uniform float		u_opacity;
 uniform vec3		u_origin;
 uniform vec3		u_light;		// direction towards the light
 uniform float		u_flatten;
+uniform bool		u_spheres;	// each voxel a sphere (folded only: else a smooth field, sampled along the ray between voxels)
+
+uniform float		u_clear;	// the colour map is clear up to this value
+
 uniform int			u_columns;	// the unfolded slices are laid out this many across
 uniform float		u_gap;		// with this many voxels between them
-uniform bool		u_spheres;	// each voxel a sphere (folded only: else a smooth field, sampled along the ray between voxels)
-uniform bool		u_grey;		// u_texture is of values (in red), seen through u_window (black at its x, white at its y), as opaque as bright
-uniform vec2		u_window;
-uniform bool		u_linear;	// the colour is linear light (HDR, which may go beyond 1): shown sRGB, after these
-uniform float		u_exposure;	// stops brighter it is shown
-uniform int			u_tone;		// how colour beyond white comes in: 0 clipped, 1 Reinhard (by luminance), 2 ACES (Narkowicz's fit)
-uniform bool		u_mapped;	// (values) voxels coloured by u_colours, not grey (in 3D: unfolded they become grey)
-uniform sampler2D	u_colours;	// the colour map: one texel a unit, from u_hu.x for u_hu.y units
-uniform vec2		u_hu;
-uniform float		u_clear;	// the colour map is clear up to this value
+
+
 out vec4 fragColor;
 
 // Each voxel is a sphere (an ellipsoid in the world, where voxels are not cubes, but lit as the sphere it is in voxel space: an
@@ -35,39 +37,15 @@ out vec4 fragColor;
 
 vec3 light;			// direction towards the light, in voxel space
 
-// (as bitmap.frag shows linear light)
-vec3 srgb(vec3 c) {
-	return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(0.0031308, c));
-}
-vec3 shown(vec3 c) {
-	if (!u_linear)
-		return c;
-	c = max(c * exp2(u_exposure), 0.0);
-	if (u_tone == 1)
-		c /= 1.0 + dot(c, vec3(0.2126, 0.7152, 0.0722));
-	else if (u_tone == 2)
-		c = c * (2.51 * c + 0.03) / (c * (2.43 * c + 0.59) + 0.14);
-	return srgb(clamp(c, 0.0, 1.0));
-}
-
 // the volume at uv as the 2D view shows it (straight alpha): a voxel's at its centre, between voxels interpolated
 vec4 pictureAt(vec3 uv) {
 	vec4	texel	= textureLod(u_texture, uv, 0.0);
-	return u_grey ? vec4(clamp((texel.r - u_window.x) / (u_window.y - u_window.x), 0.0, 1.0)) : vec4(shown(texel.rgb), texel.a);
-}
-// and as 3D shows it: through the colour map, if it has one, becoming the picture as it unfolds
-vec4 voxelAt(vec3 uv) {
-	if (!u_mapped || u_flatten >= 1.0)
-		return pictureAt(uv);
-	float	value	= textureLod(u_texture, uv, 0.0).r;
-	if (value <= u_clear && u_flatten <= 0.0)
-		return vec4(0);			// (most of a scan: air and whatever the map leaves out; skipping the map's lookup is worth it)
-	vec4	mapped	= textureLod(u_colours, vec2((value - u_hu.x + 0.5) / u_hu.y, 0.5), 0.0);
-	return u_flatten > 0.0 ? mix(mapped, pictureAt(uv), u_flatten) : mapped;
+	return picture(texel);
 }
 // what the voxels' surfaces are between: values when they are mapped to colours, else opacity (scaled to be like them)
-float densityAt(vec3 p) {
-	return u_mapped ? textureLod(u_texture, p / u_size, 0.0).r : pictureAt(p / u_size).a * 1000.0;
+float densityAt(vec3 p) {		// (p in voxels)
+	vec4	texel	= textureLod(u_texture, p / u_size, 0.0);
+	return (u_mapped ? texel.r : u_grey ? clamp(through(texel.r, u_window), 0.0, 1.0) : texel.a) * 1000.0;
 }
 
 vec2 intersectBox(vec3 ro, vec3 rd) {
@@ -108,9 +86,10 @@ void main() {
 	light			= normalize(u_light * toVoxels);
 
 	// trace within the bounding hull of the unfolded slices; it is an affine image of the cube, so t is the same along the world ray
-	vec3	rayWorld	= normalize(v_world - u_origin);
+	vec3	toNear		= v_world - u_origin;
+	vec3	rayWorld	= normalize(toNear);
 	vec2	bounds	= intersectBox(v_hullInverse * u_origin, v_hullInverse * rayWorld);
-	bounds.x		= max(bounds.x, 0.0);
+	bounds.x		= max(bounds.x, length(toNear));		// (from the near plane: that is the near clip)
 	if (bounds.x > bounds.y)
 		discard;
 
@@ -124,52 +103,60 @@ void main() {
 	vec3	tDelta	= 1.0 / abs(rdSafe);				// ray distance to cross a voxel along each axis
 	ivec3	stp		= ivec3(sgn);
 
-	if (unfold <= 0.0 && !u_spheres) {
-		// Not unfolded, and smooth: sampled every half voxel along the ray (from a point jittered per pixel, so the steps
-		// make no rings), each sample as opaque as its stretch of ray, lit where the density changes by the way it changes
-		const float	STEP	= 0.5;
-		vec3	origin	= (ray0 + u_half) * toVoxels;
-		float	end		= length((ray1 - ray0) * toVoxels);
-		float	t		= STEP * fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
-		vec3	halfDir	= normalize(u_light - rayWorld);
+	if (unfold <= 0.0) {
+		
+		if (u_spheres) {
+			// as spheres: one lattice; walk its voxels (Amanatides & Woo) front to back.
+			vec3	origin	= (ray0 + u_half) * toVoxels;
+			ivec3	voxel	= ivec3(clamp(floor(origin), vec3(0.0), u_size - 1.0));
+			vec3	tMax	= (vec3(voxel) + step(0.0, sgn) - origin) * sgn * tDelta;	// ray distance to the next voxel boundary on each axis
 
-		for (int i = 0; i < 16384 && t < end && accum.a < 0.98; ++i, t += STEP) {
-			vec3	p		= origin + rd * t;
-			vec4	samp	= voxelAt(p / u_size);
-			float	alpha	= 1.0 - pow(max(1.0 - samp.a * u_opacity, 0.0), STEP);
-			if (alpha <= 0.0)
-				continue;
-			// the gradient of density, a voxel either way; its surface's normal is the world's (the voxels are not cubes)
-			vec3	grad	= vec3(
-				densityAt(p + vec3(1, 0, 0)) - densityAt(p - vec3(1, 0, 0)),
-				densityAt(p + vec3(0, 1, 0)) - densityAt(p - vec3(0, 1, 0)),
-				densityAt(p + vec3(0, 0, 1)) - densityAt(p - vec3(0, 0, 1))
-			) * 0.5;
-			vec3	normal	= -normalize(grad * toVoxels + 1e-9);
-			normal	*= dot(normal, rayWorld) > 0.0 ? -1.0 : 1.0;		// facing the viewer
-			float	lit		= 0.25 + 0.75 * max(dot(normal, u_light), 0.0);
-			float	shine	= 0.3 * pow(max(dot(normal, halfDir), 0.0), 32.0);
-			float	surface	= smoothstep(10.0, 100.0, length(grad));		// (as sharply as it changes, in units a voxel)
-			accum	+= (1.0 - accum.a) * vec4(mix(samp.rgb, samp.rgb * lit + shine, surface), 1) * alpha;
-		}
+			for (int i = 0; i < 8192 && accum.a < 0.95; ++i) {
+				vec3	q		= origin - (vec3(voxel) + 0.5);
+				float	b		= dot(q, rd);
+				float	disc	= b * b - dot(q, q) + 0.5 * 0.5;
+				if (disc >= 0.0 && -b + sqrt(disc) > 0.0) {
+					vec4	texel	= textureLod(u_texture, (vec3(voxel) + 0.5) / u_size, 0.0);
+					if (!u_mapped || texel.r > u_clear)
+						sphere(accum, q, rd, picture(texel));
+				}
+				int		axis	= tMax.x < tMax.y && tMax.x < tMax.z ? 0 : tMax.y < tMax.z ? 1 : 2;
+				voxel[axis] += stp[axis];
+				tMax[axis]	+= tDelta[axis];
+				if (voxel[axis] < 0 || voxel[axis] >= isize[axis])
+					break;
+			}
+		} else {
+			// smooth: sampled every half voxel along the ray (from a point jittered per pixel, so the steps
+			// make no rings), each sample as opaque as its stretch of ray, lit where the density changes by the way it changes
+			const float	STEP	= 0.5;
+			vec3	origin	= (ray0 + u_half) * toVoxels;
+			float	end		= length((ray1 - ray0) * toVoxels);
+			float	t		= STEP * fract(sin(dot(gl_FragCoord.xy, vec2(12.9898, 78.233))) * 43758.5453);
+			vec3	halfDir	= normalize(u_light - rayWorld);
 
-	} else if (unfold <= 0.0) {
-		// Not unfolded, as spheres: one lattice; walk its voxels (Amanatides & Woo) front to back.
-		vec3	origin	= (ray0 + u_half) * toVoxels;
-		ivec3	voxel	= ivec3(clamp(floor(origin), vec3(0.0), u_size - 1.0));
-		vec3	tMax	= (vec3(voxel) + step(0.0, sgn) - origin) * sgn * tDelta;	// ray distance to the next voxel boundary on each axis
-
-		for (int i = 0; i < 8192; ++i) {
-			vec3	q		= origin - (vec3(voxel) + 0.5);
-			float	b		= dot(q, rd);
-			float	disc	= b * b - dot(q, q) + 0.5 * 0.5;
-			if (disc >= 0.0 && -b + sqrt(disc) > 0.0)
-				sphere(accum, q, rd, voxelAt((vec3(voxel) + 0.5) / u_size));
-			int		axis	= tMax.x < tMax.y && tMax.x < tMax.z ? 0 : tMax.y < tMax.z ? 1 : 2;
-			voxel[axis] += stp[axis];
-			tMax[axis]	+= tDelta[axis];
-			if (accum.a >= 0.95 || voxel[axis] < 0 || voxel[axis] >= isize[axis])
-				break;
+			for (int i = 0; i < 16384 && t < end && accum.a < 0.98; ++i, t += STEP) {
+				vec3	p		= origin + rd * t;
+				vec4	texel	= textureLod(u_texture, p / u_size, 0.0);
+				if (u_mapped && texel.r <= u_clear)
+					continue;
+				vec4	samp	= picture(texel);
+				float	alpha	= 1.0 - pow(max(1.0 - samp.a * u_opacity, 0.0), STEP);
+				if (alpha <= 0.0)
+					continue;
+				// the gradient of density, a voxel either way; its surface's normal is the world's (the voxels are not cubes)
+				vec3	grad	= vec3(
+					densityAt(p + vec3(1, 0, 0)) - densityAt(p - vec3(1, 0, 0)),
+					densityAt(p + vec3(0, 1, 0)) - densityAt(p - vec3(0, 1, 0)),
+					densityAt(p + vec3(0, 0, 1)) - densityAt(p - vec3(0, 0, 1))
+				) * 0.5;
+				vec3	normal	= -normalize(grad * toVoxels + 1e-9);
+				normal	*= dot(normal, rayWorld) > 0.0 ? -1.0 : 1.0;		// facing the viewer
+				float	lit		= 0.25 + 0.75 * max(dot(normal, u_light), 0.0);
+				float	shine	= 0.3 * pow(max(dot(normal, halfDir), 0.0), 32.0);
+				float	surface	= smoothstep(10.0, 100.0, length(grad));		// (as sharply as it changes, in units a voxel)
+				accum	+= (1.0 - accum.a) * vec4(mix(samp.rgb, samp.rgb * lit + shine, surface), 1) * alpha;
+			}
 		}
 
 	} else {
@@ -235,7 +222,7 @@ void main() {
 				float	b		= dot(q, rd);
 				float	disc	= b * b - dot(q, q) + 0.5 * 0.5;
 				if (disc >= 0.0 && -b + sqrt(disc) > 0.0)
-					sphere(accum, q, rd, voxelAt(((vec3(vec2(cell), k)) + 0.5) / u_size));
+					sphere(accum, q, rd, pictureAt(((vec3(vec2(cell), k)) + 0.5) / u_size));
 
 				int axis = tMax.x < tMax.y ? 0 : 1;
 				sCur	= tMax[axis];
